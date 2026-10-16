@@ -17,7 +17,7 @@ async fn sparse_private_outputs_do_not_disclose_a_secret_return() {
         stoffel_vm_types::compiled_binary::MpcBackend::HoneyBadger,
         stoffel_vm_types::compiled_binary::MpcBackend::Avss,
     ] {
-        let source = "def main() -> Share:\n  var a = ClientStore.take_share(1, 0)\n  var b = ClientStore.take_share(2, 0)\n  MpcOutput.send_to_client(1, a)\n  return b\n";
+        let source = "def main() -> Share:\n  var a = ClientStore.take_share(1, 0)\n  var b = ClientStore.take_share(0, 0)\n  MpcOutput.send_to_client(1, a)\n  return b\n";
         let compiled = stoffellang::compile(
             source,
             "veria-routing.stfl",
@@ -32,7 +32,7 @@ async fn sparse_private_outputs_do_not_disclose_a_secret_return() {
             stoffellang::convert_to_binary(&compiled),
         )
         .client_input(1, [11])
-        .client_input(2, [22])
+        .client_input(0, [22])
         .timeout(Duration::from_secs(120))
         .build()
         .unwrap()
@@ -53,7 +53,7 @@ async fn coordinator_boolean_inputs_are_checked_before_execution() {
         stoffel_vm_types::compiled_binary::MpcBackend::Avss,
     ] {
         for bit in [0, 1, 2] {
-            let source = "def main() -> int64:\n  var bit = ClientStore.take_share_bool(1, 0)\n  MpcOutput.send_to_client(1, bit)\n  return 0\n";
+            let source = "def main() -> int64:\n  var bit = ClientStore.take_share_bool(0, 0)\n  MpcOutput.send_to_client(0, bit)\n  return 0\n";
             let compiled = stoffellang::compile(
                 source,
                 "veria-boolean.stfl",
@@ -67,7 +67,7 @@ async fn coordinator_boolean_inputs_are_checked_before_execution() {
                 env!("CARGO_BIN_EXE_stoffel-run"),
                 stoffellang::convert_to_binary(&compiled),
             )
-            .client_input(1, [bit])
+            .client_input(0, [bit])
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap()

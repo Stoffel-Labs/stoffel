@@ -5,30 +5,29 @@
 //! drives, so a program behaves the same under `--local` and on a mesh.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stoffel_vm::net::session::ExecutionId;
-use stoffel_vm::net::{
-    encode_execution_frame, ExecutionMessageKind, MpcBackendKind, EXECUTION_CLIENT_ROUTE_HELLO_V1,
+use stoffel_mpc_coordinator_off_chain::ExecutionRequest;
+use stoffel_mpc_coordinator_shared::{
+    AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable, PreRegisteredClient, SpkiDer,
 };
-use stoffelnet::transports::quic::QuicNetworkManager;
+use stoffel_vm::net::session::ExecutionId;
+use stoffel_vm::net::MpcBackendKind;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::execution_stream::{StandingProgram, StandingProgramCatalog};
 use crate::local_runner::{
     run_avss_offchain_client_for_curve, run_honeybadger_offchain_client, LocalClientIdentity,
     LocalClientRunContext,
 };
-use crate::standing_control::{StandingProgram, StandingProgramCatalog};
 use crate::{
-    AdmitTimeouts, ClientOutputRecord, LocalClientInput, LocalCoordinatorRunnerError,
-    StandingAdmitError, StandingClientAdmissionV1, StandingMeshInfo,
+    ClientOutputRecord, LocalClientInput, LocalCoordinatorRunnerError, StandingAdmitError,
+    StandingMeshInfo,
 };
 
-const ROUTE_ATTEMPTS: usize = 10;
-const ROUTE_RETRY_DELAY: Duration = Duration::from_millis(250);
+const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StandingRunError {
@@ -42,7 +41,7 @@ pub enum StandingRunError {
     Client {
         execution_id: ExecutionId,
         #[source]
-        source: LocalCoordinatorRunnerError,
+        source: Box<LocalCoordinatorRunnerError>,
     },
     #[error("execution {execution_id}: {detail}")]
     Result {
@@ -60,15 +59,16 @@ pub type StandingRunResult<T> = Result<T, StandingRunError>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StandingRunTimeouts {
-    pub admission: AdmitTimeouts,
-    /// From admission until every client has its outputs.
+    /// For the coordinator to accept (or abort) the execution.
+    pub admission: Duration,
+    /// From admission until every client has its outputs and every party its result.
     pub execution: Duration,
 }
 
 impl Default for StandingRunTimeouts {
     fn default() -> Self {
         Self {
-            admission: AdmitTimeouts::default(),
+            admission: Duration::from_secs(30),
             execution: Duration::from_secs(180),
         }
     }
@@ -108,77 +108,130 @@ pub async fn run_on_standing_mesh(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let program = load_program(info, request.program_id)?;
     let clients = plan_clients(info, &program, &request)?;
-    let roster = clients
-        .iter()
-        .map(|client| StandingClientAdmissionV1 {
-            certificate: format!("client{}.crt", client.client_slot),
-            manifest_slot: client.client_slot as usize,
-        })
-        .collect();
+    let execution = ExecutionRequest {
+        program_hash: request.program_id,
+        entry: request.entry.clone(),
+        client_slots: client_slot_table(&clients)?,
+        admission: AdmissionPolicy::PreRegistered {
+            clients: clients
+                .iter()
+                .map(|client| {
+                    Ok(PreRegisteredClient {
+                        identity: SpkiDer::from_certificate_der(&client.cert_der)
+                            .map_err(|error| {
+                                StandingRunError::Program(format!(
+                                    "{}: {error}",
+                                    client.cert_path.display()
+                                ))
+                            })?
+                            .client_identity(),
+                        client_slot: ClientIndex(client.client_slot as u32),
+                    })
+                })
+                .collect::<StandingRunResult<Vec<_>>>()?,
+        },
+        deadlines: None,
+    };
 
     let admitter = info.admitter();
-    let execution_id = admitter
-        .admit(
-            request.program_id,
-            &request.entry,
-            roster,
-            request.timeouts.admission,
-        )
+    let coord_spki = admitter.coordinator_spki()?;
+    let (execution_id, node_roster) = admitter
+        .admit(execution, request.timeouts.admission)
         .await?;
     eprintln!("[stoffel] admitted execution {execution_id}");
 
-    let deadline = Instant::now() + request.timeouts.execution;
-    let result = async {
-        let client_outputs = drive_clients(
-            info,
-            &program,
-            execution_id,
-            clients,
-            deadline,
-            request.timeouts,
-        )
-        .await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        admitter
-            .wait_until_completed(execution_id, remaining)
-            .await?;
-        let returned_value = collect_returned_value(info, execution_id)?;
-        Ok(StandingRunOutput {
+    let context = LocalClientRunContext {
+        execution_id,
+        node_rpc_addrs: info.node_rpc.clone(),
+        coord_port: info.coordinator.port(),
+        coord_spki,
+        node_roster,
+        deadline: Instant::now() + request.timeouts.execution,
+        timeout: request.timeouts.execution,
+    };
+    // The clients and the parties' results are awaited together, so that a party that fails
+    // ends the run at once instead of leaving the clients to time out.
+    let result = tokio::try_join!(
+        drive_clients(&program, clients, context.clone()),
+        collect_returned_value(info, &context),
+    );
+    match result {
+        Ok((client_outputs, returned_value)) => Ok(StandingRunOutput {
             execution_id,
             returned_value,
             client_outputs,
-        })
+        }),
+        Err(error) => {
+            let _ = admitter
+                .cancel(execution_id, request.timeouts.admission)
+                .await;
+            Err(error)
+        }
     }
-    .await;
-    if result.is_err() {
-        let _ = admitter
-            .cancel(execution_id, request.timeouts.admission.acknowledgement)
-            .await;
-    }
-    result
 }
 
-/// Read the VM return every party recorded for `execution_id`, require them to
-/// agree, and remove the records.
-fn collect_returned_value(
+/// The program's client slots as the coordinator registers them. Slots must be `0..k`.
+fn client_slot_table(clients: &[LocalClientIdentity]) -> StandingRunResult<ClientSlotTable> {
+    let mut slots = Vec::with_capacity(clients.len());
+    for (position, client) in clients.iter().enumerate() {
+        if client.client_slot != position as u64 {
+            return Err(StandingRunError::Program(format!(
+                "the program's client slots must be 0..{}; slot {position} is missing",
+                clients.len()
+            )));
+        }
+        if client.input.values.is_empty() && client.output_count == 0 {
+            return Err(StandingRunError::Inputs(format!(
+                "the program does not say how many outputs client slot {position} receives; set \
+                 it with --client-output-count {position}=<count>"
+            )));
+        }
+        slots.push(ClientSlotSpec {
+            input_count: client.input.values.len() as u64,
+            output_count: client.output_count,
+        });
+    }
+    Ok(ClientSlotTable::new(slots))
+}
+
+/// Wait for the VM return every party records for the execution, require them to agree, and
+/// remove the records. Fails as soon as any party records an error instead.
+async fn collect_returned_value(
     info: &StandingMeshInfo,
-    execution_id: ExecutionId,
+    context: &LocalClientRunContext,
 ) -> StandingRunResult<String> {
-    let mut returned = Vec::with_capacity(info.parties);
-    for party in 0..info.parties {
-        let path = info
-            .layout
+    let execution_id = context.execution_id;
+    let record = |party: usize, extension: &str| {
+        info.layout
             .result_dir(party)
-            .join(format!("{execution_id}.txt"));
-        let value = std::fs::read_to_string(&path).map_err(|error| StandingRunError::Result {
-            execution_id,
-            detail: format!(
-                "party {party} recorded no result at {}: {error}",
-                path.display()
-            ),
-        })?;
-        let _ = std::fs::remove_file(&path);
-        returned.push(value);
+            .join(format!("{execution_id}.{extension}"))
+    };
+    let returned = loop {
+        let mut returned = Vec::with_capacity(info.parties);
+        for party in 0..info.parties {
+            if let Ok(error) = std::fs::read_to_string(record(party, "error")) {
+                return Err(StandingRunError::Result {
+                    execution_id,
+                    detail: format!("party {party} failed: {error}"),
+                });
+            }
+            if let Ok(value) = std::fs::read_to_string(record(party, "txt")) {
+                returned.push(value);
+            }
+        }
+        if returned.len() == info.parties {
+            break returned;
+        }
+        if Instant::now() >= context.deadline {
+            return Err(StandingRunError::Timeout {
+                execution_id,
+                timeout: context.timeout,
+            });
+        }
+        tokio::time::sleep(RESULT_POLL_INTERVAL).await;
+    };
+    for party in 0..info.parties {
+        let _ = std::fs::remove_file(record(party, "txt"));
     }
     if returned.iter().any(|value| *value != returned[0]) {
         return Err(StandingRunError::Result {
@@ -186,7 +239,7 @@ fn collect_returned_value(
             detail: format!("parties returned different values: {returned:?}"),
         });
     }
-    Ok(returned.swap_remove(0))
+    Ok(returned.into_iter().next().unwrap_or_default())
 }
 
 fn load_program(
@@ -206,10 +259,8 @@ fn load_program(
     })
 }
 
-/// One client per manifest slot, in slot order, which is also the order the
-/// nodes number input clients in when they register the execution with the
-/// coordinator. Each input client's reserved index block follows from that
-/// order.
+/// One client per manifest slot, in slot order, which is the order the coordinator lays out
+/// the slots' input index blocks in.
 fn plan_clients(
     info: &StandingMeshInfo,
     program: &StandingProgram,
@@ -280,7 +331,12 @@ fn plan_clients(
             key_path: info.layout.client_key_path(slot),
             cert_path,
             cert_der,
-            reserved_index_start: next_input_index,
+            // An output-only client is admitted without an input range.
+            reserved_index_start: if schema.inputs.is_empty() {
+                0
+            } else {
+                next_input_index
+            },
             client_slot: slot,
             output_count,
         });
@@ -290,70 +346,36 @@ fn plan_clients(
 }
 
 async fn drive_clients(
-    info: &StandingMeshInfo,
     program: &StandingProgram,
-    execution_id: ExecutionId,
     clients: Vec<LocalClientIdentity>,
-    deadline: Instant,
-    timeouts: StandingRunTimeouts,
+    context: LocalClientRunContext,
 ) -> StandingRunResult<Vec<ClientOutputRecord>> {
-    let context = LocalClientRunContext {
-        execution_id,
-        node_rpc_addrs: info.node_rpc.clone(),
-        coord_port: info.coordinator.port(),
-        parties: info.parties,
-        threshold: info.threshold,
-        deadline,
-        timeout: timeouts.execution,
-    };
+    let execution_id = context.execution_id;
     let mut tasks = JoinSet::new();
     for client in clients {
-        let output_only = client.input.values.is_empty() && client.output_count > 0;
-        if client.input.values.is_empty() && client.output_count == 0 {
-            continue;
-        }
         let backend = program.backend;
         let curve = program.curve;
         let context = context.clone();
-        let mesh = info.node_mesh.clone();
         tasks.spawn(async move {
-            let cert_der = client.cert_der.clone();
-            let key_path = client.key_path.clone();
-            let run = async move {
-                match backend {
-                    MpcBackendKind::HoneyBadger => {
-                        run_honeybadger_offchain_client(client, context).await
-                    }
-                    MpcBackendKind::Avss => {
-                        run_avss_offchain_client_for_curve(curve, client, context).await
-                    }
+            match backend {
+                MpcBackendKind::HoneyBadger => {
+                    run_honeybadger_offchain_client(client, context).await
                 }
-            };
-            if !output_only {
-                return run.await;
+                MpcBackendKind::Avss => {
+                    run_avss_offchain_client_for_curve(curve, client, context).await
+                }
             }
-            // Standing nodes hold an execution until each output-only client
-            // has opened its route to them. Open it while the client is
-            // already waiting for its outputs, as stoffel-run's client does: a
-            // fast program could otherwise finish and be retired before the
-            // client asks. The route stays open until the client is done.
-            let (route, result) = tokio::join!(
-                open_output_route(execution_id, &mesh, &cert_der, &key_path),
-                run
-            );
-            route?;
-            result
         });
     }
 
     let mut outputs = Vec::new();
     loop {
-        let next = tokio::time::timeout_at(deadline, tasks.join_next()).await;
+        let next = tokio::time::timeout_at(context.deadline, tasks.join_next()).await;
         let Ok(next) = next else {
             tasks.abort_all();
             return Err(StandingRunError::Timeout {
                 execution_id,
-                timeout: timeouts.execution,
+                timeout: context.timeout,
             });
         };
         let Some(joined) = next else { break };
@@ -371,66 +393,11 @@ async fn drive_clients(
                 tasks.abort_all();
                 return Err(StandingRunError::Client {
                     execution_id,
-                    source,
+                    source: Box::new(source),
                 });
             }
         }
     }
     outputs.sort_by_key(|output| output.client_slot);
     Ok(outputs)
-}
-
-/// Open an authenticated connection to every party and announce this client
-/// on it for `execution_id`. The connections must stay open until the client
-/// has its outputs.
-async fn open_output_route(
-    execution_id: ExecutionId,
-    mesh: &[SocketAddr],
-    cert_der: &[u8],
-    key_path: &std::path::Path,
-) -> Result<QuicNetworkManager, LocalCoordinatorRunnerError> {
-    let route_error = |error: String| LocalCoordinatorRunnerError::ParticipantFailure {
-        participant: "output client".to_owned(),
-        phase: "execution route",
-        error,
-    };
-    let key_der = std::fs::read(key_path)?;
-    let mut network = QuicNetworkManager::new();
-    network
-        .set_local_certificate_der(cert_der.to_vec(), key_der)
-        .map_err(|error| route_error(error.to_string()))?;
-    let hello = encode_execution_frame(
-        execution_id,
-        ExecutionMessageKind::Control,
-        EXECUTION_CLIENT_ROUTE_HELLO_V1,
-    )
-    .map_err(|error| route_error(error.to_string()))?;
-
-    let mut connections = Vec::with_capacity(mesh.len());
-    for &address in mesh {
-        let mut attempt = 0;
-        let connection = loop {
-            attempt += 1;
-            match network.connect_as_client(address).await {
-                Ok(connection) => break connection,
-                Err(error) if attempt >= ROUTE_ATTEMPTS => {
-                    return Err(route_error(format!("connect to {address}: {error}")))
-                }
-                Err(_) => tokio::time::sleep(ROUTE_RETRY_DELAY).await,
-            }
-        };
-        connections.push(connection);
-    }
-    // The hello is a control frame that a node may not be ready to route yet;
-    // repeating it is harmless and covers that window.
-    for _ in 0..3 {
-        for connection in &connections {
-            connection
-                .send(&hello)
-                .await
-                .map_err(|error| route_error(error.to_string()))?;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(network)
 }

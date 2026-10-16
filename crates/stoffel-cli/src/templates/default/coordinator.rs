@@ -17,7 +17,12 @@ use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
     HoneyBadgerCoordinatorConnection, HoneyBadgerCoordinatorRPCServerSharedBase,
     HoneyBadgerOffChainCoordinatorClient,
 };
-use x509_parser::parse_x509_certificate;
+use stoffel_mpc_coordinator_off_chain::ExecutionRequest;
+use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
+use stoffel_mpc_coordinator_shared::{
+    AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable, NodeCertificateDer, NodeRoster,
+    PreRegisteredClient, SpkiDer,
+};
 
 pub type DevelopmentCoordinator = OffChainCoordinatorServer<HoneyBadgerCoordinatorConnection>;
 
@@ -37,8 +42,8 @@ struct DeploymentFile {
     program: String,
     coordinator_host: String,
     coordinator_port: u16,
+    coordinator_cert: String,
     timestamp: u64,
-    execution_id: stoffel::ExecutionId,
     parties: usize,
     threshold: usize,
     node_bind_addresses: Vec<String>,
@@ -48,7 +53,7 @@ struct DeploymentFile {
     client_key: String,
 }
 
-type DevelopmentAddresses = (u16, Vec<String>, Vec<String>, Vec<String>);
+type DevelopmentAddresses = (u16, Vec<String>, Vec<String>);
 
 fn development_addresses(
     parties: usize,
@@ -60,26 +65,13 @@ fn development_addresses(
         let node_binds = (0..parties)
             .map(|party| base + (party as u32).saturating_mul(2))
             .collect::<Vec<_>>();
-        let servers = (0..parties)
-            .map(|party| {
-                if party == 0 {
-                    base + 1_000
-                } else {
-                    node_binds[party]
-                }
-            })
-            .collect::<Vec<_>>();
         let node_rpcs = (0..parties)
             .map(|party| base + 200 + party as u32)
             .collect::<Vec<_>>();
         let tcp_ports = std::iter::once(coordinator)
             .chain(node_rpcs.iter().copied())
             .collect::<BTreeSet<_>>();
-        let udp_ports = node_binds
-            .iter()
-            .copied()
-            .chain(servers.iter().copied())
-            .collect::<BTreeSet<_>>();
+        let udp_ports = node_binds.iter().copied().collect::<BTreeSet<_>>();
         if tcp_ports
             .iter()
             .chain(udp_ports.iter())
@@ -102,10 +94,6 @@ fn development_addresses(
             return Ok((
                 coordinator as u16,
                 node_binds
-                    .into_iter()
-                    .map(|port| format!("{host}:{port}"))
-                    .collect(),
-                servers
                     .into_iter()
                     .map(|port| format!("{host}:{port}"))
                     .collect(),
@@ -156,11 +144,15 @@ fn write_identity(
     Ok(())
 }
 
-fn public_key(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(path)?;
-    let (_, certificate) = parse_x509_certificate(&bytes)
-        .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
-    Ok(certificate.public_key().subject_public_key.data.to_vec())
+fn public_key(path: &Path) -> Result<SpkiDer, Box<dyn std::error::Error>> {
+    SpkiDer::from_certificate_der(&std::fs::read(path)?)
+        .map_err(|error| format!("{} is not usable: {error}", path.display()).into())
+}
+
+/// Where the running coordinator publishes the identity it minted for this
+/// deployment's execution, for the participant client to read.
+fn execution_id_path() -> PathBuf {
+    deployment_dir().join("execution-id")
 }
 
 pub fn prepare_development() -> Result<(), Box<dyn std::error::Error>> {
@@ -173,7 +165,7 @@ pub fn prepare_development() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (coordinator_port, node_bind_addresses, servers, node_rpc_addresses) =
+    let (coordinator_port, node_bind_addresses, node_rpc_addresses) =
         development_addresses(config.parties)?;
 
     std::fs::create_dir_all(&dir)?;
@@ -198,12 +190,12 @@ pub fn prepare_development() -> Result<(), Box<dyn std::error::Error>> {
         program: "../../artifacts/program.stflb".to_owned(),
         coordinator_host: "127.0.0.1".to_owned(),
         coordinator_port,
+        coordinator_cert: "coordinator.cert.der".to_owned(),
         timestamp,
-        execution_id: stoffel::ExecutionId::from_bytes(*blake3::hash(coordinator.cert.der()).as_bytes()),
         parties: config.parties,
         threshold: config.threshold,
+        servers: node_bind_addresses.clone(),
         node_bind_addresses,
-        servers,
         node_rpc_addresses,
         client_cert: "client-0.cert.der".to_owned(),
         client_key: "client-0.key.der".to_owned(),
@@ -266,33 +258,57 @@ pub async fn start() -> Result<DevelopmentCoordinator, Box<dyn std::error::Error
     hasher.update(b"stoffel-program-v1");
     hasher.update(&program);
     let program_id = *hasher.finalize().as_bytes();
-    let node_public_keys = (0..config.parties)
-        .map(|party| public_key(&dir.join(format!("node-{party}.cert.der"))))
-        .collect::<Result<Vec<_>, _>>()?;
-    let client_id = public_key(&dir.join("client-0.cert.der"))?;
-    let state = HoneyBadgerCoordinatorRPCServerSharedBase::new_for_execution(
-        deployment.execution_id,
-        program_id,
-        config.parties as u64,
+    // The coordinator is the authority for who the nodes are: each one pins the
+    // others to this roster, and the coordinator to its certificate.
+    let roster = NodeRoster::new(
         config.threshold as u64,
-        node_public_keys,
-        1,
-        vec![client_id],
-        stoffel_mpc_coordinator_off_chain::InputAssignment::default(),
+        (0..config.parties)
+            .map(|party| std::fs::read(dir.join(format!("node-{party}.cert.der"))))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(NodeCertificateDer::from_der)
+            .collect(),
+    )?;
+    // An identity is minted per run, so one left by an earlier run is stale.
+    let _ = std::fs::remove_file(execution_id_path());
+    let (state, execution) = HoneyBadgerCoordinatorRPCServerSharedBase::new_for_execution(
+        roster,
+        public_key(&dir.join(&deployment.coordinator_cert))?,
+        ExecutionRequest {
+            program_hash: program_id,
+            entry: "main".to_owned(),
+            // Client slot 0 sends one value and receives one.
+            client_slots: ClientSlotTable::new(vec![ClientSlotSpec {
+                input_count: 1,
+                output_count: 1,
+            }]),
+            admission: AdmissionPolicy::PreRegistered {
+                clients: vec![PreRegisteredClient {
+                    identity: public_key(&dir.join(&deployment.client_cert))?.client_identity(),
+                    client_slot: ClientIndex(0),
+                }],
+            },
+            deadlines: None,
+        },
     )?;
     let host = std::env::var("STOFFEL_COORDINATOR_BIND")
         .unwrap_or_else(|_| deployment.coordinator_host.clone());
-    let cert = std::fs::read(dir.join("coordinator.cert.der"))?;
+    let cert = std::fs::read(dir.join(&deployment.coordinator_cert))?;
     let key = std::fs::read(dir.join("coordinator.key.der"))?;
-    Ok(DevelopmentCoordinator::start_coord(
+    let coordinator = DevelopmentCoordinator::start_coord(
         state,
         &host,
         deployment.coordinator_port,
-        config.threshold as u64,
         cert,
         key,
+        RpcServerLimits::default(),
     )
-    .await?)
+    .await?;
+    // Renamed into place so that a reader never sees a partial identity.
+    let temporary = execution_id_path().with_extension("tmp");
+    std::fs::write(&temporary, execution.execution_id.to_string())?;
+    std::fs::rename(&temporary, execution_id_path())?;
+    Ok(coordinator)
 }
 
 fn coordinator_endpoint(
@@ -324,6 +340,7 @@ async fn wait_ready() -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let cert = std::fs::read(dir.join(&deployment.client_cert))?;
     let key = std::fs::read(dir.join(&deployment.client_key))?;
+    let coordinator = public_key(&dir.join(&deployment.coordinator_cert))?;
     let mut last_error = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -333,18 +350,25 @@ async fn wait_ready() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|error| format!(" Last coordinator error: {error}"))
                 .unwrap_or_default();
             return Err(format!(
-                "MPC network did not become input-ready within {timeout_secs}s; check party 0 and node logs. Party 0 must complete preprocessing before clients submit input.{detail}"
+                "MPC network did not become input-ready within {timeout_secs}s; check the coordinator and node logs. Every node must join and complete preprocessing before clients submit input.{detail}"
             )
             .into());
         }
 
+        let execution_id = match std::fs::read_to_string(execution_id_path()) {
+            Ok(execution_id) => execution_id.parse::<stoffel_mpc_coordinator_shared::ExecutionId>()?,
+            Err(error) => {
+                last_error = Some(format!("no execution registered yet: {error}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let client = match HoneyBadgerOffChainCoordinatorClient::start_rpc_client_for_execution(
             &host,
             port,
-            deployment.threshold as u64,
-            deployment.parties as u64,
-            1,
-            deployment.execution_id,
+            &coordinator,
+            None,
+            execution_id,
             cert.clone(),
             key.clone(),
         )
@@ -358,9 +382,8 @@ async fn wait_ready() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // Party 0 resets the coordinator immediately before preprocessing, which
-        // clears subscriptions created during Idle. Reconnect and resubscribe on
-        // timeouts, closed subscriptions, and coordinator restarts.
+        // Reconnect and resubscribe on timeouts, closed subscriptions, and
+        // coordinator restarts.
         let attempt = tokio::time::timeout(
             remaining.min(Duration::from_secs(2)),
             client.wait_for_round(Round::InputMaskReservation),

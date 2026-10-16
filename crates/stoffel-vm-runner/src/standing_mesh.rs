@@ -3,7 +3,8 @@
 //!
 //! The mesh lives in one directory ([`StandingMeshLayout`]). Its programs and
 //! client identities are read once when the nodes start, so both are fixed for
-//! the life of the mesh; restart it to change them. Identities, the pool
+//! the life of the mesh; restart it to change them. The coordinator's node roster is
+//! the mesh's own party certificates. Identities, the pool
 //! identity and every node's preprocessing and admission state persist in the
 //! directory, so a restarted mesh reuses its preprocessing.
 //!
@@ -24,14 +25,14 @@ use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
     HoneyBadgerCoordinatorConnection, HoneyBadgerCoordinatorRPCServerSharedBase,
 };
 use stoffel_mpc_coordinator_off_chain::OffChainCoordinatorServer;
-use stoffel_mpc_coordinator_shared::self_signed_certs;
+use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
+use stoffel_mpc_coordinator_shared::{self_signed_certs, NodeCertificateDer, NodeRoster, SpkiDer};
 use stoffel_vm::net::program_id_from_bytes;
 use stoffel_vm::net::session::ExecutionId;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
-use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::standing_control::{StandingProgram, StandingProgramCatalog};
+use crate::execution_stream::{StandingProgram, StandingProgramCatalog};
 use crate::StandingAdmitter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -122,18 +123,23 @@ impl StandingMeshLayout {
         self.node_dir(party).join("node.log")
     }
 
-    pub fn control_dir(&self, party: usize) -> PathBuf {
-        self.node_dir(party).join("control")
-    }
-
-    /// Where a party records each execution's VM return, `<execution id>.txt`.
+    /// Where a party records each execution's VM return, `<execution id>.txt`, or
+    /// why it failed, `<execution id>.error`.
     pub fn result_dir(&self, party: usize) -> PathBuf {
         self.node_dir(party).join("results")
     }
 
-    /// The lock every [`StandingAdmitter`] of this mesh publishes under.
-    pub fn admission_lock(&self) -> PathBuf {
-        self.root.join("admit.lock")
+    pub fn coordinator_cert_path(&self) -> PathBuf {
+        self.root.join("ids").join("coordinator.crt")
+    }
+
+    /// The identity that may submit executions to this mesh's coordinator.
+    pub fn operator_cert_path(&self) -> PathBuf {
+        self.root.join("ids").join("operator.crt")
+    }
+
+    pub fn operator_key_path(&self) -> PathBuf {
+        self.root.join("ids").join("operator.der")
     }
 
     /// Facts that must stay the same across restarts of the mesh.
@@ -209,8 +215,7 @@ pub struct StandingMeshInfo {
     pub coordinator: SocketAddr,
     /// Mask-RPC address of each party, by party ID.
     pub node_rpc: Vec<SocketAddr>,
-    /// Mesh address of each party, which output-only clients open their
-    /// execution route to.
+    /// Mesh address of each party.
     pub node_mesh: Vec<SocketAddr>,
     /// Client slots with an identity in the mesh.
     pub client_slots: Vec<u64>,
@@ -222,12 +227,12 @@ pub struct StandingMeshInfo {
 
 impl StandingMeshInfo {
     pub fn admitter(&self) -> StandingAdmitter {
-        StandingAdmitter::new(
-            (0..self.parties)
-                .map(|party| self.layout.control_dir(party))
-                .collect(),
-            self.layout.admission_lock(),
-        )
+        StandingAdmitter {
+            coordinator: self.coordinator,
+            coordinator_cert: self.layout.coordinator_cert_path(),
+            operator_cert: self.layout.operator_cert_path(),
+            operator_key: self.layout.operator_key_path(),
+        }
     }
 }
 
@@ -236,7 +241,6 @@ struct MeshState {
     parties: usize,
     threshold: usize,
     pool_id: ExecutionId,
-    auth_token: String,
 }
 
 struct Node {
@@ -281,9 +285,11 @@ impl StandingMesh {
         }
 
         let state = load_or_create_state(layout, config.parties, config.threshold)?;
-        let node_public_keys = ensure_node_identities(layout, config.parties)?;
+        let node_certificates = ensure_node_identities(layout, config.parties)?;
         let client_slots = ensure_client_identities(layout, &programs, config.min_clients)?;
         let (coordinator_cert, coordinator_key) = ensure_coordinator_identity(layout)?;
+        let operator_cert =
+            ensure_identity(&layout.operator_cert_path(), &layout.operator_key_path())?;
         let runtime = layout.runtime_dir();
         let _ = fs::remove_dir_all(&runtime);
         create_dir(&runtime)?;
@@ -292,32 +298,44 @@ impl StandingMesh {
         // process that grabs one in between makes a node fail to bind, which is
         // reported like any other startup failure.
         let coordinator_port = free_tcp_port()?;
-        let leader_port = reserve_leader_ports()?;
-        let mut mesh_ports = vec![leader_port];
-        for _ in 1..config.parties {
-            mesh_ports.push(free_udp_port()?);
-        }
+        let udp_ports = || {
+            (0..config.parties)
+                .map(|_| free_udp_port())
+                .collect::<StandingMeshResult<Vec<_>>>()
+        };
+        let mesh_ports = udp_ports()?;
+        let client_ports = udp_ports()?;
         let rpc_ports = (0..config.parties)
             .map(|_| free_tcp_port())
             .collect::<StandingMeshResult<Vec<_>>>()?;
 
-        let shared = HoneyBadgerCoordinatorRPCServerSharedBase::new(
-            config.parties as u64,
+        let coordinator_error =
+            |error: &dyn std::fmt::Display| StandingMeshError::Coordinator(error.to_string());
+        let spki = |certificate: &[u8]| {
+            SpkiDer::from_certificate_der(certificate).map_err(|error| coordinator_error(&error))
+        };
+        let roster = NodeRoster::new(
             config.threshold as u64,
-            node_public_keys,
+            node_certificates
+                .into_iter()
+                .map(NodeCertificateDer::from_der)
+                .collect(),
         )
-        .map_err(|error| StandingMeshError::Coordinator(error.to_string()))?;
+        .map_err(|error| coordinator_error(&error))?;
+        let shared =
+            HoneyBadgerCoordinatorRPCServerSharedBase::new(roster, spki(&coordinator_cert)?)
+                .with_operators(vec![spki(&operator_cert)?.client_identity()]);
         let coordinator =
             OffChainCoordinatorServer::<HoneyBadgerCoordinatorConnection>::start_coord(
                 shared,
                 "127.0.0.1",
                 coordinator_port,
-                config.threshold as u64,
                 coordinator_cert,
                 coordinator_key,
+                RpcServerLimits::default(),
             )
             .await
-            .map_err(|error| StandingMeshError::Coordinator(error.to_string()))?;
+            .map_err(|error| coordinator_error(&error))?;
 
         let localhost = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let info = StandingMeshInfo {
@@ -326,13 +344,7 @@ impl StandingMesh {
             threshold: config.threshold,
             coordinator: localhost(coordinator_port),
             node_rpc: rpc_ports.iter().copied().map(localhost).collect(),
-            // The leader's bootnode owns its configured port; the leader joins
-            // the mesh 1000 ports above it.
-            node_mesh: mesh_ports
-                .iter()
-                .enumerate()
-                .map(|(party, port)| localhost(if party == 0 { port + 1000 } else { *port }))
-                .collect(),
+            node_mesh: mesh_ports.iter().copied().map(localhost).collect(),
             client_slots,
             programs: programs
                 .iter()
@@ -347,38 +359,8 @@ impl StandingMesh {
         };
 
         let deadline = Instant::now() + config.startup_timeout;
-        let bootnode_marker = runtime.join("party0.bootnode-ready");
-        let leader = mesh.spawn_node(
-            &config,
-            &state,
-            0,
-            &mesh_ports,
-            &rpc_ports,
-            &bootnode_marker,
-        )?;
-        mesh.nodes.push(leader);
-        if let Err(error) = mesh
-            .wait_for_marker(
-                0,
-                &bootnode_marker,
-                "bootnode startup",
-                deadline,
-                config.startup_timeout,
-            )
-            .await
-        {
-            mesh.shutdown().await;
-            return Err(error);
-        }
-        for party in 1..config.parties {
-            match mesh.spawn_node(
-                &config,
-                &state,
-                party,
-                &mesh_ports,
-                &rpc_ports,
-                &bootnode_marker,
-            ) {
+        for party in 0..config.parties {
+            match mesh.spawn_node(&config, &state, party, &client_ports) {
                 Ok(node) => mesh.nodes.push(node),
                 Err(error) => {
                     mesh.shutdown().await;
@@ -452,9 +434,7 @@ impl StandingMesh {
         config: &StandingMeshConfig,
         state: &MeshState,
         party: usize,
-        mesh_ports: &[u16],
-        rpc_ports: &[u16],
-        bootnode_marker: &Path,
+        client_ports: &[u16],
     ) -> StandingMeshResult<Node> {
         let layout = &config.layout;
         let node_dir = layout.node_dir(party);
@@ -472,11 +452,19 @@ impl StandingMesh {
         let ready_marker = layout.runtime_dir().join(format!("party{party}.ready"));
         let localhost = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string();
 
+        let peers = self
+            .info
+            .node_mesh
+            .iter()
+            .enumerate()
+            .filter(|(peer, _)| *peer != party)
+            .map(|(_, address)| address.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
         let mut command = Command::new(&config.runner_path);
         command
             .arg("--standing-node")
-            .arg("--control-dir")
-            .arg(layout.control_dir(party))
             .arg("--program-dir")
             .arg(layout.programs_dir())
             .arg("--client-cert-dir")
@@ -489,14 +477,18 @@ impl StandingMesh {
             .arg(state.pool_id.to_string())
             .arg("--off-chain-coord")
             .arg(self.info.coordinator.to_string())
+            .arg("--coord-cert")
+            .arg(layout.coordinator_cert_path())
             .arg("--rpc-bind")
-            .arg(localhost(rpc_ports[party]))
+            .arg(self.info.node_rpc[party].to_string())
             .arg("--party-id")
             .arg(party.to_string())
             .arg("--bind")
-            .arg(localhost(mesh_ports[party]))
-            .arg("--advertise")
             .arg(self.info.node_mesh[party].to_string())
+            .arg("--client-bind")
+            .arg(localhost(client_ports[party]))
+            .arg("--peers")
+            .arg(peers)
             .arg("--n-parties")
             .arg(config.parties.to_string())
             .arg("--threshold")
@@ -507,9 +499,10 @@ impl StandingMesh {
             .arg(layout.party_cert_dir().join(format!("key{party}.der")))
             .arg("--preproc-store")
             .arg(&preproc)
+            .arg("--admitted-store")
+            .arg(node_dir.join("admitted"))
             .arg("--local-store")
             .arg(node_dir.join("local.redb"))
-            .env("STOFFEL_AUTH_TOKEN", &state.auth_token)
             .env("STOFFEL_STANDING_READY_FILE", &ready_marker)
             .env("STOFFEL_STANDING_RESULT_DIR", layout.result_dir(party))
             // Tie the party to this process's lifetime, including a SIGKILL of
@@ -519,13 +512,6 @@ impl StandingMesh {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
-        if party == 0 {
-            command
-                .arg("--leader")
-                .env("STOFFEL_LOCAL_BOOTNODE_READY_FILE", bootnode_marker);
-        } else {
-            command.arg("--bootstrap").arg(localhost(mesh_ports[0]));
-        }
         if config.allow_dynamic_preprocessing {
             command.arg("--allow-dynamic-preprocessing");
         }
@@ -612,7 +598,6 @@ fn load_or_create_state(
                 parties,
                 threshold,
                 pool_id: ExecutionId::new(),
-                auth_token: ExecutionId::new().to_string(),
             };
             let bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
                 StandingMeshError::Configuration(format!("encode mesh state: {error}"))
@@ -625,7 +610,7 @@ fn load_or_create_state(
 }
 
 /// Create party identities that do not exist yet and return every party's
-/// public key, which the coordinator authenticates the parties by.
+/// certificate, which the coordinator's node roster is built from.
 fn ensure_node_identities(
     layout: &StandingMeshLayout,
     parties: usize,
@@ -636,8 +621,7 @@ fn ensure_node_identities(
         .map(|party| {
             let cert_path = directory.join(format!("cert{party}.crt"));
             let key_path = directory.join(format!("key{party}.der"));
-            let cert_der = ensure_identity(&cert_path, &key_path)?;
-            public_key_from_cert(&cert_der, &cert_path)
+            ensure_identity(&cert_path, &key_path)
         })
         .collect()
 }
@@ -701,13 +685,6 @@ fn ensure_identity(cert_path: &Path, key_path: &Path) -> StandingMeshResult<Vec<
     Ok(cert)
 }
 
-fn public_key_from_cert(cert_der: &[u8], path: &Path) -> StandingMeshResult<Vec<u8>> {
-    let (_, cert) = X509Certificate::from_der(cert_der).map_err(|error| {
-        StandingMeshError::Configuration(format!("parse {}: {error:?}", path.display()))
-    })?;
-    Ok(cert.public_key().subject_public_key.data.as_ref().to_vec())
-}
-
 fn free_tcp_port() -> StandingMeshResult<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|source| io_error(Path::new("127.0.0.1:0/tcp"), source))?;
@@ -724,17 +701,6 @@ fn free_udp_port() -> StandingMeshResult<u16> {
         .local_addr()
         .map(|address| address.port())
         .map_err(|source| io_error(Path::new("127.0.0.1:0/udp"), source))
-}
-
-/// A UDP port for the leader's bootnode whose +1000 neighbour, where the leader
-/// joins the mesh, is free too.
-fn reserve_leader_ports() -> StandingMeshResult<u16> {
-    let sockets = crate::local_runner::reserve_udp_port_pair()
-        .map_err(|source| io_error(Path::new("127.0.0.1/udp"), source))?;
-    sockets[0]
-        .local_addr()
-        .map(|address| address.port())
-        .map_err(|source| io_error(Path::new("127.0.0.1/udp"), source))
 }
 
 fn log_tail(path: &Path) -> String {

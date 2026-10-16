@@ -34,14 +34,13 @@ fn env_or(name: &str, fallback: String) -> String {
     std::env::var(name).unwrap_or(fallback)
 }
 
-/// Resolves an MPC listener or bootstrap address to the numeric socket address
+/// Resolves an MPC listener or peer address to the numeric socket address
 /// the node runtime requires.
 ///
 /// Numeric addresses pass through unchanged. A host name (for example a
 /// Compose service name) is resolved once at startup, preferring IPv4 so every
-/// node picks the same address family. The bootnode hands each node's bind
-/// address to the other parties, so a host name must resolve to an address
-/// they can reach.
+/// node picks the same address family. Each node tells the others the address it
+/// binds, so a host name must resolve to an address they can reach.
 fn resolve_socket_address(
     label: &str,
     address: &str,
@@ -73,8 +72,8 @@ fn resolve_socket_address(
 struct DeploymentAddresses {
     coordinator_host: String,
     coordinator_port: u16,
+    coordinator_cert: String,
     timestamp: u64,
-    execution_id: stoffel::ExecutionId,
     node_bind_addresses: Vec<String>,
     servers: Vec<String>,
     node_rpc_addresses: Vec<String>,
@@ -123,6 +122,8 @@ pub async fn start_party(party_id: usize) -> Result<StoffelServer, Box<dyn std::
                 deployment.coordinator_host, deployment.coordinator_port
             ),
         ))
+        // Every connection to the coordinator pins this certificate's key.
+        .coordinator_cert(project_root().join("deploy/local").join(&deployment.coordinator_cert))
         .rpc_bind(env_or(
             "STOFFEL_RPC_BIND_ADDRESS",
             deployment.node_rpc_addresses[party_id].clone(),
@@ -131,14 +132,12 @@ pub async fn start_party(party_id: usize) -> Result<StoffelServer, Box<dyn std::
             identity_path(party_id, "cert"),
             identity_path(party_id, "key"),
         )
-        .execution_id(deployment.execution_id)
         .timestamp(deployment.timestamp)
         .expected_client_cert(client_certificate())
         .build()?;
 
-    // Other parties dial the address this node binds: the bootnode records it
-    // and announces it to the session. Party 0's party listener uses the bind
-    // port + 1000; the bind port itself serves the bootnode.
+    // Other parties dial the address this node binds. Which nodes there are, and
+    // the keys they must prove, come from the coordinator, not from addresses.
     let bind_address = resolve_socket_address(
         "bind",
         &env_or(
@@ -147,33 +146,55 @@ pub async fn start_party(party_id: usize) -> Result<StoffelServer, Box<dyn std::
         ),
     )?;
 
+    let peers = peer_addresses(party_id, &deployment.servers).await?;
+
     let mut builder = runtime
         .server(party_id)
         .bind(bind_address)
-        .peers(
-            (0..config.parties)
-                .filter(|peer_id| *peer_id != party_id)
-                .map(|peer_id| (peer_id, deployment.servers[peer_id].clone())),
-        )
+        .peers(peers)
         .expected_clients(1)
-        .offchain_coordinator(offchain)
-        .party_certificates((0..config.parties).map(|party| identity_path(party, "cert")));
-    if party_id > 0 {
-        let bootstrap_address = resolve_socket_address(
-            "bootstrap",
-            &env_or(
-                "STOFFEL_BOOTSTRAP_ADDRESS",
-                deployment.node_bind_addresses[0].clone(),
-            ),
-        )?;
-        builder = builder.bootstrap(bootstrap_address.to_string());
-    }
+        .offchain_coordinator(offchain);
     if let Some(path) = std::env::var_os("STOFFEL_RUN_BIN") {
         builder = builder.runner_path(path);
     }
     let server = builder.build()?;
     server.start().await?;
     Ok(server)
+}
+
+/// Where the other parties listen, by party: `STOFFEL_PEER_ADDRESSES`, a
+/// comma-separated list of every party's address in party order, or the generated
+/// deployment's. A Compose service name resolves only once its container exists,
+/// so resolution is retried while the deployment comes up.
+async fn peer_addresses(
+    party_id: usize,
+    generated: &[String],
+) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error>> {
+    let addresses = match std::env::var("STOFFEL_PEER_ADDRESSES") {
+        Ok(addresses) => addresses.split(',').map(|address| address.trim().to_owned()).collect(),
+        Err(_) => generated.to_vec(),
+    };
+    if addresses.len() != generated.len() {
+        return Err(format!(
+            "STOFFEL_PEER_ADDRESSES must name all {} parties, got {}",
+            generated.len(),
+            addresses.len()
+        )
+        .into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut peers = Vec::with_capacity(addresses.len());
+    for (peer, address) in addresses.iter().enumerate().filter(|(peer, _)| *peer != party_id) {
+        let resolved = loop {
+            match resolve_socket_address("peer", address) {
+                Ok(resolved) => break resolved,
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        };
+        peers.push((peer, resolved.to_string()));
+    }
+    Ok(peers)
 }
 
 pub async fn start_all() -> Result<Vec<StoffelServer>, Box<dyn std::error::Error>> {

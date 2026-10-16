@@ -8,17 +8,21 @@ All notable changes to the Stoffel crates are tracked here.
 
 - Added `stoffel start-mesh`, `stoffel stop-mesh` and `stoffel run --mesh`: start a named standing mesh of local MPC parties once and run any number of executions on it, including in parallel.
 - Added `StandingMesh`, `StandingAdmitter` and `run_on_standing_mesh` to `stoffel-vm-runner`, and `vm::execute_on_standing_mesh` to the SDK.
-- Standing nodes record each execution's VM return when `STOFFEL_STANDING_RESULT_DIR` is set, and report bootnode and node readiness through marker files.
+- Standing nodes record each execution's VM return when `STOFFEL_STANDING_RESULT_DIR` is set, why an execution failed there, and report node readiness through marker files.
+- Added `--browser-audience` to standing nodes and the coordinator wrapper: the `host[:port]` browsers dial, which they sign into every request so that no other server can reuse it.
 
 #### Changed
 
-- Updated `stoffelcrypto` to `0.1.2` and the coordinator to the published `0.2.1` crates, aligning the workspace's exact dependency pins (including `tokio` 1.46.1) with `stoffelcrypto`'s.
-- The standing leader waits for its bootnode to listen instead of sleeping before joining.
+- Updated `stoffelcrypto` to `0.1.2` and the coordinator to `0.3.0`, aligning the workspace's exact dependency pins (including `tokio` 1.46.1) with `stoffelcrypto`'s.
+- Removed the bootnode, program sync and the discovery token: parties form their mesh from the node roster the coordinator serves, dialing the addresses in `--peers`.
+- The coordinator mints every execution's identity and publishes it to the nodes; `stoffel-coord-ctl` submits executions, replacing the standing control directory. `StandingAdmitter` submits to the mesh's coordinator as its operator.
+- The SDK's `ServerBuilder` loses `bootstrap` and `party_certificates`, and `OffChainServerConfig` requires `coordinator_cert` and loses `execution_id`; generated apps follow.
+- Client slots must be `0..k` without gaps, as the coordinator requires.
 
 #### Fixed
 
 - Serializing a program now writes function labels in a stable order, so the same program always gets the same content address.
-- Standing control commands published by several processes at once can no longer replace one another.
+- Preprocessing material can no longer serve two executions through `--preproc-store`: the parties agree on their inventories, refill them, and remove an execution's whole bundle from the store before using any of it.
 
 
 #### Added

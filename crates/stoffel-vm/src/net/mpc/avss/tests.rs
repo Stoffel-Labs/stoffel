@@ -429,7 +429,7 @@ async fn preprocess_reserves_persistent_avss_random_shares_when_loaded() {
     let shares = generate_feldman_shares(Fr::from(77u64), 3, t);
     let (data, item_size) = preproc::serialize_feldman_shares::<Fr, G1>(&shares).unwrap();
     store
-        .store(
+        .seed_items(
             &key,
             &PreprocBlob::try_new(data, item_size, shares.len()).unwrap(),
         )
@@ -475,7 +475,7 @@ async fn preprocess_reserves_persistent_avss_random_shares_when_loaded() {
     );
     let consumed = engine.standing_preproc_snapshot().await.unwrap();
     let refill = preproc::agree_standing_preproc_plan(
-        engine.standing_preproc_targets().await.unwrap(),
+        engine.preproc_targets().await.unwrap(),
         &[consumed; 2],
         [0x44; 32],
     )
@@ -510,7 +510,7 @@ async fn standing_avss_consumption_uses_owned_bundle_without_touching_reservoir(
     let (reservoir_data, reservoir_item_size) =
         preproc::serialize_feldman_shares::<Fr, G1>(&shares_b).unwrap();
     store
-        .store(
+        .seed_items(
             &reservoir.random_share(),
             &PreprocBlob::try_new(reservoir_data, reservoir_item_size, shares_b.len()).unwrap(),
         )
@@ -669,7 +669,7 @@ async fn standing_avss_reservoir_uses_stable_program_scope_despite_execution_tra
         (stable_b.random_share(), 3, 0xB2),
     ] {
         store
-            .store(
+            .seed_items(
                 &key,
                 &PreprocBlob::try_new(vec![fill; count], 1, count).unwrap(),
             )
@@ -747,7 +747,7 @@ async fn standing_avss_activation_requires_complete_owned_bundle_without_top_up(
     let execution_random = generate_feldman_shares(Fr::from(43u64), 1, t);
     let (data, item_size) = preproc::serialize_feldman_shares::<Fr, G1>(&stable_random).unwrap();
     store
-        .store(
+        .seed_items(
             &stable.random_share(),
             &PreprocBlob::try_new(data, item_size, 1).unwrap(),
         )
