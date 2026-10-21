@@ -1,5 +1,5 @@
 //! Start a standing mesh on this machine: an in-process coordinator and one
-//! `stoffel-run --standing-node` child process per party.
+//! `stoffel run-node --standing-node` child process per party.
 //!
 //! The mesh lives in one directory ([`StandingMeshLayout`]). Its programs and
 //! client identities are read once when the nodes start, so both are fixed for
@@ -9,7 +9,7 @@
 //! directory, so a restarted mesh reuses its preprocessing.
 //!
 //! Executions are admitted onto a running mesh with
-//! [`crate::StandingAdmitter`], from this process or any other, using
+//! [`crate::node::StandingAdmitter`], from this process or any other, using
 //! [`StandingMeshInfo::admitter`].
 
 use std::collections::BTreeSet;
@@ -29,11 +29,11 @@ use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
 use stoffel_mpc_coordinator_shared::{self_signed_certs, NodeCertificateDer, NodeRoster, SpkiDer};
 use stoffel_vm::net::program_id_from_bytes;
 use stoffel_vm::net::session::ExecutionId;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::Instant;
 
-use crate::execution_stream::{StandingProgram, StandingProgramCatalog};
-use crate::StandingAdmitter;
+use crate::node::execution_stream::{StandingProgram, StandingProgramCatalog};
+use crate::node::StandingAdmitter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 40;
@@ -176,7 +176,7 @@ impl StandingMeshLayout {
 /// What it takes to start a mesh.
 #[derive(Debug, Clone)]
 pub struct StandingMeshConfig {
-    /// The `stoffel-run` binary each party runs.
+    /// The `stoffel` binary each party runs as `stoffel run-node`.
     pub runner_path: PathBuf,
     pub layout: StandingMeshLayout,
     pub parties: usize,
@@ -246,6 +246,8 @@ struct MeshState {
 struct Node {
     party: usize,
     child: Child,
+    /// Held open for as long as the party should run; see `spawn_node`.
+    _stdin: Option<ChildStdin>,
     ready_marker: PathBuf,
 }
 
@@ -408,10 +410,13 @@ impl StandingMesh {
     pub async fn shutdown(&mut self) {
         for node in &self.nodes {
             if let Some(pid) = node.child.id() {
-                // SAFETY: `kill` only sends a signal to the child we spawned.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
+                // A subprocess because this crate forbids `unsafe`. A party it
+                // fails to reach is killed below.
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
             }
         }
         let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -464,6 +469,7 @@ impl StandingMesh {
 
         let mut command = Command::new(&config.runner_path);
         command
+            .arg(crate::node::RUN_NODE_SUBCOMMAND)
             .arg("--standing-node")
             .arg("--program-dir")
             .arg(layout.programs_dir())
@@ -506,20 +512,24 @@ impl StandingMesh {
             .env("STOFFEL_STANDING_READY_FILE", &ready_marker)
             .env("STOFFEL_STANDING_RESULT_DIR", layout.result_dir(party))
             // Tie the party to this process's lifetime, including a SIGKILL of
-            // this process, where `kill_on_drop` cannot run.
+            // this process, where `kill_on_drop` cannot run: the party exits once
+            // its stdin reaches end of file, so `Node` holds the write end.
             .env("STOFFEL_DIE_WITH_PARENT", "1")
             .kill_on_drop(true)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
         if config.allow_dynamic_preprocessing {
             command.arg("--allow-dynamic-preprocessing");
         }
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|source| io_error(&config.runner_path, source))?;
         Ok(Node {
             party,
+            // Out of the child, whose `wait` would close it and cut the party's
+            // graceful shutdown short.
+            _stdin: child.stdin.take(),
             child,
             ready_marker,
         })

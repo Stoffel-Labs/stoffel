@@ -1,7 +1,7 @@
 //! Run one execution on a running standing mesh: admit it, drive every client
 //! slot of the program, and return what the clients received.
 //!
-//! The clients are the same off-chain clients [`crate::LocalCoordinatorRunner`]
+//! The clients are the same off-chain clients [`crate::node::LocalCoordinatorRunner`]
 //! drives, so a program behaves the same under `--local` and on a mesh.
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,12 +17,12 @@ use stoffel_vm::net::MpcBackendKind;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::execution_stream::{StandingProgram, StandingProgramCatalog};
-use crate::local_runner::{
+use crate::node::execution_stream::{StandingProgram, StandingProgramCatalog};
+use crate::node::local_runner::{
     run_avss_offchain_client_for_curve, run_honeybadger_offchain_client, LocalClientIdentity,
     LocalClientRunContext,
 };
-use crate::{
+use crate::node::{
     ClientOutputRecord, LocalClientInput, LocalCoordinatorRunnerError, StandingAdmitError,
     StandingMeshInfo,
 };
@@ -78,7 +78,7 @@ impl Default for StandingRunTimeouts {
 pub struct StandingRunOutput {
     pub execution_id: ExecutionId,
     /// The VM's return value as every party printed it, in the same form as
-    /// [`crate::LocalCoordinatorRunOutput::consistent_returned_values`].
+    /// [`crate::node::LocalCoordinatorRunOutput::consistent_returned_values`].
     pub returned_value: String,
     /// Outputs of every client slot that receives any, by slot.
     pub client_outputs: Vec<ClientOutputRecord>,
@@ -90,7 +90,7 @@ pub struct StandingRunRequest {
     pub program_id: [u8; 32],
     pub entry: String,
     /// Raw field inputs per client slot, as for
-    /// [`crate::LocalCoordinatorRunnerBuilder::client_inputs`].
+    /// [`crate::node::LocalCoordinatorRunnerBuilder::client_inputs`].
     pub client_inputs: Vec<LocalClientInput>,
     /// Output counts for slots whose outputs the program does not declare.
     pub client_output_counts: HashMap<u64, u64>,

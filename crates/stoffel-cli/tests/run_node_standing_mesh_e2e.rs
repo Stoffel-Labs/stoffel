@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use stoffel_vm_runner::{
+use stoffel::node::{
     run_on_standing_mesh, LocalClientInput, StandingMesh, StandingMeshConfig, StandingMeshLayout,
     StandingRunRequest, StandingRunTimeouts,
 };
@@ -41,7 +41,7 @@ fn compile(source: &str, backend: MpcBackend) -> Vec<u8> {
 }
 
 fn config(layout: &StandingMeshLayout) -> StandingMeshConfig {
-    let mut config = StandingMeshConfig::new(env!("CARGO_BIN_EXE_stoffel-run"), layout.clone());
+    let mut config = StandingMeshConfig::new(env!("CARGO_BIN_EXE_stoffel"), layout.clone());
     config.parties = PARTIES;
     config.threshold = THRESHOLD;
     config.reservoir_burst_capacity = 4;
@@ -60,7 +60,7 @@ fn request(program_id: [u8; 32], inputs: Vec<LocalClientInput>) -> StandingRunRe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a real standing mesh of stoffel-run processes"]
+#[ignore = "starts a real standing mesh of stoffel run-node processes"]
 async fn parallel_executions_share_one_standing_mesh_and_survive_a_restart() {
     let temporary = tempfile::tempdir().unwrap();
     let layout = StandingMeshLayout::new(temporary.path());

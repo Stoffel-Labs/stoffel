@@ -48,7 +48,7 @@ pub(crate) struct StartMeshArgs {
     /// How long the parties may take to form the mesh and prepare preprocessing.
     #[arg(long, default_value_t = 600, value_parser = crate::parse_positive_u64_arg)]
     startup_timeout_secs: u64,
-    /// Path to the stoffel-run binary the parties run.
+    /// Path to the stoffel binary the parties run.
     #[arg(long)]
     runner: Option<PathBuf>,
     /// Start the mesh in the background and return once it is ready.
@@ -129,7 +129,9 @@ pub(crate) async fn start_mesh(args: StartMeshArgs) -> Result<()> {
 
     let layout = StandingMeshLayout::new(&root);
     install_programs(&layout, &args.programs)?;
-    let runner = stoffel::vm::resolve_runner_binary(args.runner.as_deref())?;
+    let runner = stoffel::vm::resolve_runner_binary(
+        crate::local_runner_path(args.runner.as_deref()).as_deref(),
+    )?;
     let mut config = StandingMeshConfig::new(runner, layout.clone());
     config.parties = args.parties;
     config.threshold = args.threshold;

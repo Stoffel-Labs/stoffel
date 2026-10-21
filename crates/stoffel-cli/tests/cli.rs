@@ -236,8 +236,8 @@ fn init_creates_default_project() {
     assert!(temp.path().join("hello/tests/topology.rs").exists());
     assert!(temp.path().join("hello/scripts/run-local.sh").exists());
     let run_local = fs::read_to_string(temp.path().join("hello/scripts/run-local.sh")).unwrap();
-    assert!(run_local.contains("command -v stoffel-run"));
-    assert!(run_local.contains("cargo install stoffel-vm-runner --version 0.2.0 --locked"));
+    assert!(run_local.contains("stoffel_bin=${STOFFEL_BIN:-stoffel}"));
+    assert!(run_local.contains("cargo install stoffel-cli --version 0.2.0 --locked"));
     assert!(run_local.contains("export STOFFEL_RUN_BIN"));
     assert!(run_local.contains("STOFFEL_AUTO_ADDRESSES=1"));
     let prepare = run_local.find("stoffel-coordinator\" prepare").unwrap();
@@ -348,7 +348,8 @@ fn init_creates_default_project() {
     let missing_runner = StdCommand::new("sh")
         .arg(temp.path().join("hello/scripts/run-local.sh"))
         .current_dir(temp.path().join("hello"))
-        .env("STOFFEL_RUN_BIN", "/definitely/missing/stoffel-run")
+        .env("STOFFEL_BIN", assert_cmd::cargo::cargo_bin("stoffel"))
+        .env("STOFFEL_RUN_BIN", "/definitely/missing/stoffel")
         .output()
         .unwrap();
     assert!(!missing_runner.status.success());
@@ -611,9 +612,9 @@ fn init_force_preserves_ignore_rules_and_local_identities() {
 }
 
 /// Deploy the generated application against this release candidate as separate processes.
-/// Requires the matching stoffel-run binary. Local ports are selected dynamically.
+/// Local ports are selected dynamically.
 #[test]
-#[ignore = "builds a public-dependency app and starts coordinator + nodes; set STOFFEL_RUN_BIN"]
+#[ignore = "builds a public-dependency app and starts coordinator + nodes"]
 fn init_default_project_runs_with_separate_services() {
     let _guard = local_mpc_guard();
     let temp = TempDir::new().unwrap();
@@ -642,13 +643,6 @@ fn init_default_project_runs_with_separate_services() {
         .status()
         .unwrap()
         .success());
-    let runner = PathBuf::from(std::env::var_os("STOFFEL_RUN_BIN").expect("set STOFFEL_RUN_BIN"));
-    let runner_dir = runner.parent().expect("stoffel-run has a parent directory");
-    let mut path_entries = vec![runner_dir.to_path_buf()];
-    path_entries.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let runner_path = std::env::join_paths(path_entries).unwrap();
     let stoffel = assert_cmd::cargo::cargo_bin("stoffel");
     let occupied_default = std::net::TcpListener::bind("127.0.0.1:19300")
         .expect("reserve the default coordinator address");
@@ -660,7 +654,6 @@ fn init_default_project_runs_with_separate_services() {
         .env("CARGO_TARGET_DIR", &cargo_target)
         .env("STOFFEL_BIN", stoffel)
         .env_remove("STOFFEL_RUN_BIN")
-        .env("PATH", runner_path)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2689,7 +2682,7 @@ fn run_rejects_mixed_local_and_network_only_options() {
             "--config",
             "network.toml",
             "--runner",
-            "stoffel-run",
+            "stoffel",
         ])
         .assert()
         .failure()
@@ -2710,7 +2703,7 @@ fn run_dev_and_test_validate_explicit_runner_paths_early() {
         .assert()
         .success();
 
-    let missing_runner = temp.path().join("missing-stoffel-run");
+    let missing_runner = temp.path().join("missing-stoffel");
     Command::cargo_bin("stoffel")
         .unwrap()
         .arg("run")
@@ -4887,7 +4880,7 @@ fn test_rejects_run_only_flags_with_actionable_guidance() {
         .unwrap()
         .arg("test")
         .arg(temp.path())
-        .args(["--runner", "stoffel-run"])
+        .args(["--runner", "stoffel"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(

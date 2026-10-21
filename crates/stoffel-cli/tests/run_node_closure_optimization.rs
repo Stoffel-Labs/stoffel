@@ -1,4 +1,4 @@
-//! Closures executed end to end through `stoffel-run` in local mode.
+//! Closures executed end to end through `stoffel run-node` in local mode.
 //!
 //! A closure names its target function (`create_closure_with_upvalue("f", ...)`)
 //! and its upvalues (`"start"`) by string. Both the compiler's unreachable-function
@@ -11,7 +11,7 @@ use std::process::Command;
 
 use stoffel_vm_types::compiled_binary::utils::save_to_file;
 
-const STOFFEL_BIN: &str = env!("CARGO_BIN_EXE_stoffel-run");
+const STOFFEL_BIN: &str = env!("CARGO_BIN_EXE_stoffel");
 
 const CLOSURE_COUNTER_SOURCE: &str = r#"
 def increment_counter(amount: int64) -> int64:
@@ -46,15 +46,16 @@ fn a_closure_counter_runs_at_every_optimization_level() {
         save_to_file(&stoffellang::convert_to_binary(&compiled), &path).expect("write the program");
 
         let output = Command::new(STOFFEL_BIN)
+            .arg("run-node")
             .arg(&path)
             .arg("main")
             .output()
-            .expect("run stoffel-run");
+            .expect("run stoffel run-node");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "-O{level}: stoffel-run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "-O{level}: stoffel run-node failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         // (10 + 5) + (15 + 7): the upvalue carries the first call's update.
         assert!(
