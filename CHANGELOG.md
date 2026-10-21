@@ -7,7 +7,7 @@ All notable changes to the Stoffel crates are tracked here.
 #### Added
 
 - Added `stoffel start-mesh`, `stoffel stop-mesh` and `stoffel run --mesh`: start a named standing mesh of local MPC parties once and run any number of executions on it, including in parallel.
-- Added `StandingMesh`, `StandingAdmitter` and `run_on_standing_mesh` to `stoffel-vm-runner`, and `vm::execute_on_standing_mesh` to the SDK.
+- Added `StandingMesh`, `StandingAdmitter` and `run_on_standing_mesh` to the SDK's `stoffel::node`, and `vm::execute_on_standing_mesh`.
 - Standing nodes record each execution's VM return when `STOFFEL_STANDING_RESULT_DIR` is set, why an execution failed there, and report node readiness through marker files.
 - Added `--browser-audience` to standing nodes and the coordinator wrapper: the `host[:port]` browsers dial, which they sign into every request so that no other server can reuse it.
 
@@ -15,14 +15,19 @@ All notable changes to the Stoffel crates are tracked here.
 
 - Updated `stoffelcrypto` to `0.1.2` and the coordinator to `0.3.0`, aligning the workspace's exact dependency pins (including `tokio` 1.46.1) with `stoffelcrypto`'s.
 - Removed the bootnode, program sync and the discovery token: parties form their mesh from the node roster the coordinator serves, dialing the addresses in `--peers`.
-- The coordinator mints every execution's identity and publishes it to the nodes; `stoffel-coord-ctl` submits executions, replacing the standing control directory. `StandingAdmitter` submits to the mesh's coordinator as its operator.
+- The coordinator mints every execution's identity and publishes it to the nodes; `stoffel coord-ctl` submits executions, replacing the standing control directory. `StandingAdmitter` submits to the mesh's coordinator as its operator.
 - The SDK's `ServerBuilder` loses `bootstrap` and `party_certificates`, and `OffChainServerConfig` requires `coordinator_cert` and loses `execution_id`; generated apps follow.
 - Client slots must be `0..k` without gaps, as the coordinator requires.
+- The `stoffel-run` and `stoffel-coord-ctl` binaries are now subcommands of the `stoffel` CLI: `stoffel run-node` (one MPC party, client, or local run; same flags) and `stoffel coord-ctl` (submit or abort an execution). The Docker images ship one `/app/stoffel` binary.
+- The `stoffel-vm-runner` crate is merged into `stoffel-rust-sdk` as `stoffel::node` (`LocalCoordinatorRunner`, the execution stream, returned shares, and the node driver) and is no longer published. `STOFFEL_RUN_BIN` keeps its name and now names a `stoffel` binary; `stoffel run --local`, `dev` and `test --local` run their parties from the `stoffel` executable itself.
+- `install.sh` installs only `stoffel`; `--runner-only` and `--component` are gone, and the `stoffel-run-v*` and `stoffel-vm-runner` release workflows are deleted.
 
 #### Fixed
 
 - Serializing a program now writes function labels in a stable order, so the same program always gets the same content address.
 - Preprocessing material can no longer serve two executions through `--preproc-store`: the parties agree on their inventories, refill them, and remove an execution's whole bundle from the store before using any of it.
+- Local coordinator runs passed the curve as `--curve`, which the party driver does not parse, so a party never saw the runner's curve: it took its program manifest's curve (or the default, for a binary without one) and never checked the two against each other. Runs now pass `--mpc-curve`, which the party checks against the manifest.
+- The die-with-parent watchdog no longer needs `unsafe`: a party exits once the stdin its runner holds reaches EOF, so a SIGKILLed runner cannot orphan its parties, and a failed stderr write can no longer stop the exit.
 
 
 #### Added
