@@ -31,6 +31,7 @@ All notable changes to the Stoffel crates are tracked here.
 
 #### Fixed
 
+- Input shares from the coordinator that do not match a client's reservations now fail that run instead of exiting the whole node process, so one bad client can no longer stop other runs on a standing node.
 - Serializing a program now writes function labels in a stable order, so the same program always gets the same content address.
 - Preprocessing material can no longer serve two executions through `--preproc-store`: the parties agree on their inventories, refill them, and remove an execution's whole bundle from the store before using any of it.
 - Local coordinator runs passed the curve as `--curve`, which the party driver does not parse, so a party never saw the runner's curve: it took its program manifest's curve (or the default, for a binary without one) and never checked the two against each other. Runs now pass `--mpc-curve`, which the party checks against the manifest.
