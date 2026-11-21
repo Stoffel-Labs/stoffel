@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EXAMPLES_DIR="${ROOT_DIR}/examples"
 WORKSPACE_DIR="$(cd "${ROOT_DIR}/../.." && pwd)"
 VM_DIR="${STOFFEL_VM_DIR:-${WORKSPACE_DIR}}"
-COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#b68b2ce7ab9d148597b78a420f2b81fe1917fc00}}"
+COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#21c89ea32e4852d7dcae2904e45897d7a9339af3}}"
 NETWORK_CONTEXT="${STOFFEL_NETWORK_CONTEXT:-${STOFFEL_NETWORK_DIR:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}}"
 OUT_DIR="${STOFFEL_EXAMPLES_OUT:-${EXAMPLES_DIR}/dist}"
 RUN_DOCKER_MPC=0
@@ -37,8 +37,8 @@ five local StoffelVM host processes.
 
 Environment:
   STOFFEL_VM_DIR          VM checkout path
-  STOFFEL_COORDINATOR_CONTEXT Coordinator Docker build context; defaults to the git branch
-  STOFFEL_NETWORK_CONTEXT     Networking Docker build context; defaults to the git branch
+  STOFFEL_COORDINATOR_CONTEXT Coordinator Docker build context; defaults to the pinned git revision
+  STOFFEL_NETWORK_CONTEXT     Networking Docker build context; defaults to the pinned git revision
   STOFFEL_COORDINATOR_DIR     Backward-compatible local coordinator context override
   STOFFEL_NETWORK_DIR         Backward-compatible local networking context override
   STOFFEL_EXAMPLES_OUT   Output directory for .stflb files

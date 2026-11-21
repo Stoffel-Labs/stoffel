@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.4
 
 # Supply `--build-context coordinator=../stoffel-mpc-coordinator` for a local
-# build. Compose supplies the matching fixes branch automatically by default.
+# build. Compose supplies the pinned coordinator revision automatically by default.
 
 FROM rustlang/rust:nightly-bookworm AS chef
 
@@ -28,8 +28,8 @@ RUN mkdir -p /build/.cargo && \
       'git-fetch-with-cli = true' \
       '' \
       '[patch."https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git"]' \
-      'stoffel-mpc-coordinator-off-chain = { path = "/build/vendor/stoffel-mpc-coordinator-off-chain" }' \
-      'stoffel-mpc-coordinator-shared = { path = "/build/vendor/stoffel-mpc-coordinator-shared" }' \
+      'stoffel-mpc-coordinator-off-chain = { path = "/opt/stoffel-coordinator/crates/off-chain" }' \
+      'stoffel-mpc-coordinator-shared = { path = "/opt/stoffel-coordinator/crates/coord-shared" }' \
       '' \
       > /build/.cargo/config.toml
 
@@ -42,8 +42,6 @@ ARG PROFILE_BUILD=false
 
 COPY --from=planner /build/recipe.json /build/recipe.json
 COPY --from=planner /build/.cargo /build/.cargo
-COPY --from=planner /build/vendor/stoffel-mpc-coordinator-off-chain /build/vendor/stoffel-mpc-coordinator-off-chain
-COPY --from=planner /build/vendor/stoffel-mpc-coordinator-shared /build/vendor/stoffel-mpc-coordinator-shared
 COPY --from=planner /opt/stoffel-coordinator /opt/stoffel-coordinator
 
 RUN mkdir -p ~/.ssh && \
@@ -70,8 +68,8 @@ RUN mkdir -p /build/.cargo && \
       'git-fetch-with-cli = true' \
       '' \
       '[patch."https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git"]' \
-      'stoffel-mpc-coordinator-off-chain = { path = "/build/vendor/stoffel-mpc-coordinator-off-chain" }' \
-      'stoffel-mpc-coordinator-shared = { path = "/build/vendor/stoffel-mpc-coordinator-shared" }' \
+      'stoffel-mpc-coordinator-off-chain = { path = "/opt/stoffel-coordinator/crates/off-chain" }' \
+      'stoffel-mpc-coordinator-shared = { path = "/opt/stoffel-coordinator/crates/coord-shared" }' \
       '' \
       > /build/.cargo/config.toml
 

@@ -9,6 +9,7 @@ published_package_pattern="stoffel-vm|stoffel-vm-types|stoffel-vm-runner|stoffel
 stale_package_refs="$(mktemp)"
 trap 'rm -f "$stale_package_refs"' EXIT
 
+# Allow the exact coordinator pin until the upstream release is published.
 git grep -n -E "(git|branch|rev|tag)[[:space:]]*=[[:space:]]*\"" -- \
   '*.toml' '*.rs' '*.sh' '*.yml' '*.yaml' \
   ':!target' \
@@ -16,7 +17,8 @@ git grep -n -E "(git|branch|rev|tag)[[:space:]]*=[[:space:]]*\"" -- \
   ':!.githooks/pre-commit' |
   # Restrict the package match to content after git grep's file:line prefix.
   # Otherwise every match below crates/stoffel-* looks like a package reference.
-  grep -E ":[[:digit:]]+:.*(${published_package_pattern}|StoffelVM|Stoffel-Labs/stoffel)" \
+  grep -E ":[[:digit:]]+:.*(${published_package_pattern}|StoffelVM|Stoffel-Labs/stoffel)" | \
+  grep -v -E '^(Cargo\.toml|docker/coordinator-wrapper/Cargo\.toml):[[:digit:]]+:stoffel-mpc-coordinator-(off-chain|shared) = \{ version = "=0\.2\.2", git = "https://github\.com/Stoffel-Labs/stoffel-mpc-coordinator\.git", rev = "[0-9a-f]{40}" \}$' \
     >>"$stale_package_refs" || true
 
 git grep -n -E "(package[[:space:]]*=[[:space:]]*\"(${published_package_pattern})\"[^}]*path[[:space:]]*=|(${published_package_pattern})[[:space:]]*=[[:space:]]*\\{[^}]*path[[:space:]]*=)" -- \
@@ -26,7 +28,7 @@ git grep -n -E "(package[[:space:]]*=[[:space:]]*\"(${published_package_pattern}
   ':!.githooks/pre-commit' |
   grep -v -E 'version[[:space:]]*=' |
   grep -v -E \
-    '^(Cargo.toml|docker/coordinator-wrapper/Cargo.toml|vendor/stoffel-mpc-coordinator-off-chain/Cargo.toml|crates/stoffel-cli/Cargo.toml|crates/stoffel-rust-sdk/Cargo.toml|crates/stoffel-lang/examples/mpc_aes128_cbc_client_io/Cargo.toml|crates/stoffel-cli/tests/cli.rs):' \
+    '^(Cargo.toml|docker/coordinator-wrapper/Cargo.toml|crates/stoffel-cli/Cargo.toml|crates/stoffel-rust-sdk/Cargo.toml|crates/stoffel-lang/examples/mpc_aes128_cbc_client_io/Cargo.toml|crates/stoffel-cli/tests/cli.rs):' \
   >>"$stale_package_refs" || true
 
 git grep -n -E "(-p|--package)[[:space:]]+stoffel-vm[[:space:]]+--bin[[:space:]]+${runner_bin}" -- \
