@@ -47,32 +47,16 @@ fn use_workspace_crates(project: &std::path::Path) {
                 bindgen_path.display()
             ),
         );
-    // This fixture builds the in-tree SDK. Cargo does not inherit workspace
-    // patches or its lockfile when that SDK is used from a separate project.
-    // Carry both over so --offline also works on a fresh CI dependency cache,
-    // rather than depending on unrelated registry versions cached locally.
     let workspace = crates_dir
         .parent()
         .expect("crates live under the workspace");
     let workspace_manifest: toml::Value =
         toml::from_str(&fs::read_to_string(workspace.join("Cargo.toml")).unwrap()).unwrap();
     let mut manifest: toml::Value = toml::from_str(&cargo_toml).unwrap();
-    if let Some(patches) = workspace_manifest.get("patch") {
-        let mut patches = patches.clone();
-        for (_, overrides) in patches.as_table_mut().unwrap().iter_mut() {
-            for (_, dependency) in overrides.as_table_mut().unwrap().iter_mut() {
-                if let Some(path) = dependency.get_mut("path") {
-                    *path = toml::Value::String(
-                        workspace.join(path.as_str().unwrap()).display().to_string(),
-                    );
-                }
-            }
-        }
-        manifest
-            .as_table_mut()
-            .unwrap()
-            .insert("patch".to_owned(), patches);
-    }
+    // Use the SDK's coordinator pin so both crates use the same Rust types.
+    manifest["dependencies"]["stoffel-mpc-coordinator-off-chain"] = workspace_manifest["workspace"]
+        ["dependencies"]["stoffel-mpc-coordinator-off-chain"]
+        .clone();
     fs::write(&cargo_toml_path, toml::to_string(&manifest).unwrap()).unwrap();
     fs::copy(workspace.join("Cargo.lock"), project.join("Cargo.lock")).unwrap();
 }

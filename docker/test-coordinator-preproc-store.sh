@@ -8,10 +8,7 @@ PROJECT_NAME="${PROJECT_NAME:-coordri-preproc}"
 AUTH_TOKEN="${STOFFEL_AUTH_TOKEN:-coord-test-token}"
 WAIT_TIMEOUT_SECS="${WAIT_TIMEOUT_SECS:-240}"
 EXECUTION_ID="${STOFFEL_EXECUTION_ID:-$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')}"
-DEFAULT_COORDINATOR_CONTEXT="${ROOT_DIR}/../stoffel-mpc-coordinator"
-if [[ ! -d "${DEFAULT_COORDINATOR_CONTEXT}/crates/off-chain" ]]; then
-    DEFAULT_COORDINATOR_CONTEXT="https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#a8346fc85ae9d19e49c46720cd90133a75af8670"
-fi
+DEFAULT_COORDINATOR_CONTEXT="https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#21c89ea32e4852d7dcae2904e45897d7a9339af3"
 COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-${DEFAULT_COORDINATOR_CONTEXT}}}"
 NETWORK_CONTEXT="${STOFFEL_NETWORK_CONTEXT:-${STOFFEL_NETWORK_DIR:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}}"
 WORKLOAD_CONTAINERS=(

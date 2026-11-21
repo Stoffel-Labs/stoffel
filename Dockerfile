@@ -46,12 +46,10 @@ RUN mkdir -p /build/.cargo && \
       'git-fetch-with-cli = true' \
       '' \
       '[patch."https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git"]' \
-      'stoffel-mpc-coordinator-off-chain = { path = "/build/vendor/stoffel-mpc-coordinator-off-chain" }' \
-      'stoffel-mpc-coordinator-shared = { path = "/build/vendor/stoffel-mpc-coordinator-shared" }' \
+      'stoffel-mpc-coordinator-off-chain = { path = "/opt/stoffel-coordinator/crates/off-chain" }' \
+      'stoffel-mpc-coordinator-shared = { path = "/opt/stoffel-coordinator/crates/coord-shared" }' \
       '' \
       '[patch.crates-io]' \
-      'stoffel-mpc-coordinator-off-chain = { path = "/build/vendor/stoffel-mpc-coordinator-off-chain" }' \
-      'stoffel-mpc-coordinator-shared = { path = "/build/vendor/stoffel-mpc-coordinator-shared" }' \
       'stoffelnet = { path = "/opt/stoffelnet" }' \
       '' \
       > /build/.cargo/config.toml

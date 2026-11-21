@@ -12,14 +12,7 @@ members = [
     "crates/stoffel-lang/examples/mpc_sha256_client_io",
 ]
 resolver = "2"
-exclude = [
-    "vendor/mpc-protocols-limit-test",
-    "vendor/stoffel-mpc-coordinator-browser",
-    "vendor/stoffel-mpc-coordinator-off-chain",
-    "vendor/stoffel-mpc-coordinator-shared",
-]
 
-[patch.crates-io]
-stoffel-mpc-coordinator-off-chain = { path = "vendor/stoffel-mpc-coordinator-off-chain" }
-
-stoffel-mpc-coordinator-shared = { path = "vendor/stoffel-mpc-coordinator-shared" }
+[workspace.dependencies]
+stoffel-mpc-coordinator-off-chain = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
+stoffel-mpc-coordinator-shared = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
