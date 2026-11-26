@@ -787,6 +787,41 @@ fn rbc_orphan_echo_votes_are_bounded_per_sender() {
 }
 
 #[test]
+fn matching_broadcast_does_not_release_the_relay_candidate_quota() {
+    let router = OpenMessageRouter::new();
+    let registry = router.register_instance(21037);
+    // Colluding parties 1 and 2 alternate: party 1 relays an ECHO naming party 2 as
+    // broadcaster, then party 2 sends the matching broadcast and nothing is delivered.
+    // Each takeover frees the relay's slot, but only by charging party 2's window.
+    let relay_then_broadcast = |session_id: u64| {
+        let payload = format!("colluding candidate {session_id}").into_bytes();
+        let digest = rbc_digest(&payload);
+        registry.insert_rbc_relay(false, session_id, 2, 1, digest, Some(payload.clone()))?;
+        registry.insert_rbc_broadcast(session_id, 2, payload)?;
+        Ok::<_, String>((session_id, 2, digest))
+    };
+    for session_id in 0..MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64 {
+        let key = relay_then_broadcast(session_id).unwrap();
+        assert_eq!(
+            rbc_owner(&registry, key),
+            Some(RbcCandidateOwner::Broadcaster(2))
+        );
+    }
+
+    // With party 2's window full, the next takeover does not happen: the relay stays
+    // charged, and its following relay finds no room.
+    let key = relay_then_broadcast(MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64).unwrap();
+    assert_eq!(rbc_owner(&registry, key), Some(RbcCandidateOwner::Relay(1)));
+    let error = relay_then_broadcast(MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64 + 1)
+        .expect_err("a matching broadcast must not free the relay's candidate quota");
+    assert!(error.starts_with("RBC capacity:"), "{error}");
+    assert_eq!(
+        registry.rbc.lock().candidates.len(),
+        MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER + 1
+    );
+}
+
+#[test]
 fn rbc_candidate_registry_has_an_aggregate_ceiling() {
     let router = OpenMessageRouter::new();
     let registry = router.register_instance(21039);
