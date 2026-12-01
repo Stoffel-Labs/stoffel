@@ -46,7 +46,7 @@ stoffel-mpc-coordinator-off-chain.workspace = true
 stoffel-vm = { version = "=0.2.0", path = "../stoffel-vm" }
 stoffel-vm-runner = { version = "=0.2.0", path = "../stoffel-vm-runner" }
 stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
-stoffelmpc-mpc = { package = "stoffelcrypto", version = "=0.1.2" }
+stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "dev" }
 
 [dev-dependencies]
 aes = "=0.8.4"

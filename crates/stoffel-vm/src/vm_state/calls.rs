@@ -554,6 +554,20 @@ impl VMState {
                     right_data,
                 })
             }
+            MpcOnlineBuiltin::SecretBinary(op) => {
+                args.require_min(2, "2 arguments: share1, share2")?;
+                let left = args.cloned(0)?;
+                let right = args.cloned(1)?;
+                let (share_type, left_data, right_data) =
+                    self.extract_matching_share_pair(&left, &right, op.function_name())?;
+                ensure_matching_share_data_format(op.function_name(), &left_data, &right_data)?;
+                Ok(PendingMpcBuiltinOperation::SecretBinary {
+                    op,
+                    share_type,
+                    left_data,
+                    right_data,
+                })
+            }
             MpcOnlineBuiltin::BatchMul => {
                 args.require_exact(2, "2 arguments: lefts_array, rights_array")?;
                 let lefts_arg = args.cloned(0)?;

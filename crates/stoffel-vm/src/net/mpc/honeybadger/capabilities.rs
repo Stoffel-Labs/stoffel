@@ -7,7 +7,7 @@ use crate::net::mpc_engine::{
     AsyncMpcEngine, AsyncMpcEngineClientOps, MpcEngine, MpcEngineClientOps, MpcEngineClientOutput,
     MpcEngineError, MpcEngineFieldOpen, MpcEngineMultiplication, MpcEngineOpenInExponent,
     MpcEngineOperationResultExt, MpcEnginePreprocPersistence, MpcEngineRandomness, MpcEngineResult,
-    MpcExponentGroup,
+    MpcExponentGroup, SecretBinaryOp,
 };
 use crate::storage::preproc::PreprocStore;
 use ark_ec::{CurveGroup, PrimeGroup};
@@ -52,6 +52,17 @@ where
             divisor_scaled,
         ))
         .map_mpc_engine_operation("divide_fixed_by_constant")
+    }
+
+    fn secret_binary_op(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        left: &[u8],
+        right: &[u8],
+    ) -> MpcEngineResult<ShareData> {
+        crate::net::try_block_on_current(self.secret_binary_op_async(op, ty, left, right))
+            .map_mpc_engine_operation(op.function_name())
     }
 }
 
@@ -296,6 +307,18 @@ where
         HoneyBadgerMpcEngine::divide_fixed_by_constant_async(self, ty, share_bytes, divisor_scaled)
             .await
             .map_mpc_engine_operation("async_divide_fixed_by_constant")
+    }
+
+    async fn secret_binary_op_async(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        left: &[u8],
+        right: &[u8],
+    ) -> MpcEngineResult<ShareData> {
+        HoneyBadgerMpcEngine::secret_binary_op_async(self, op, ty, left, right)
+            .await
+            .map_mpc_engine_operation(op.function_name())
     }
 
     async fn batch_multiply_share_async(

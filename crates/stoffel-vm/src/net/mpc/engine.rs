@@ -9,6 +9,7 @@ mod capabilities;
 mod error;
 mod exponent;
 mod identity;
+mod secret_op;
 mod traits;
 
 pub use crate::net::share_algebra::{ShareAlgebraError, ShareAlgebraResult};
@@ -20,6 +21,7 @@ pub use identity::{
     DurableIdentityDigest, MpcEngineIdentity, MpcInstanceId, MpcPartyCount, MpcPartyId,
     MpcRuntimeInfo, MpcSessionTopology, MpcSessionTopologyError, MpcThreshold, RbcSessionId,
 };
+pub use secret_op::SecretBinaryOp;
 pub use traits::{
     AsyncMpcEngine, AsyncMpcEngineClientOps, AsyncMpcEngineConsensus, MpcEngine,
     MpcEngineClientOps, MpcEngineClientOutput, MpcEngineConsensus, MpcEngineFieldOpen,
