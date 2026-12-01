@@ -1,6 +1,7 @@
 use super::format::{ensure_homogeneous_share_data_format, ensure_matching_share_data_format};
 use super::MpcShareRuntime;
 use crate::error::{MpcBackendResultExt, VmResult};
+use crate::net::mpc_engine::SecretBinaryOp;
 use crate::net::share_algebra;
 use stoffel_vm_types::core_types::{ShareData, ShareType, Value};
 
@@ -18,6 +19,22 @@ impl MpcShareRuntime<'_> {
             .map_mpc_backend_err("multiplication_ops")?
             .multiply_share(share_type, left_data.as_bytes(), right_data.as_bytes())
             .map_mpc_backend_err("multiply_share")
+    }
+
+    pub(crate) fn secret_binary_op_data(
+        &self,
+        op: SecretBinaryOp,
+        share_type: ShareType,
+        left_data: &ShareData,
+        right_data: &ShareData,
+    ) -> VmResult<ShareData> {
+        self.ensure_ready()?;
+        ensure_matching_share_data_format(op.function_name(), left_data, right_data)?;
+        self.engine
+            .multiplication_ops()
+            .map_mpc_backend_err("multiplication_ops")?
+            .secret_binary_op(op, share_type, left_data.as_bytes(), right_data.as_bytes())
+            .map_mpc_backend_err(op.function_name())
     }
 
     pub(crate) fn batch_multiply_share_data(

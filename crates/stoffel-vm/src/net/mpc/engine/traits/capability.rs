@@ -1,4 +1,4 @@
-use super::super::{MpcEngineError, MpcEngineResult, MpcExponentGroup};
+use super::super::{MpcEngineError, MpcEngineResult, MpcExponentGroup, SecretBinaryOp};
 use super::core::MpcEngine;
 use crate::net::client_store::{
     ClientInputHydrationCount, ClientInputStore, ClientOutputShareCount,
@@ -56,6 +56,23 @@ pub trait MpcEngineMultiplication: MpcEngine {
         Err(MpcEngineError::operation_failed(
             "divide_fixed_by_constant",
             "this MPC backend does not support fixed-point division",
+        ))
+    }
+
+    /// Run an interactive binary operation (secret division or comparison)
+    /// on two shares of type `ty`. Backends without these protocols leave the
+    /// default, which reports the operation unsupported.
+    fn secret_binary_op(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        left: &[u8],
+        right: &[u8],
+    ) -> MpcEngineResult<ShareData> {
+        let _ = (ty, left, right);
+        Err(MpcEngineError::operation_failed(
+            op.function_name(),
+            "this MPC backend does not support secret division or comparison",
         ))
     }
 }

@@ -5,13 +5,21 @@ use crate::foreign_functions::{
 };
 use crate::net::client_store::ClientOutputShareCount;
 use crate::net::curve::clear_share_value_to_vm_value;
-use crate::net::mpc_engine::MpcExponentGenerator;
+use crate::net::mpc_engine::{MpcExponentGenerator, SecretBinaryOp};
 use crate::value_conversions::value_to_usize;
 use crate::VirtualMachineResult;
 use stoffel_vm_types::core_types::{ShareType, Value};
 
 pub(super) fn register(vm: &mut VirtualMachine) -> VirtualMachineResult<()> {
     vm.try_register_mpc_online_foreign_method("Share", "mul", MpcOnlineBuiltin::Mul, share_mul)?;
+    for op in SecretBinaryOp::ALL {
+        vm.try_register_mpc_online_foreign_method(
+            "Share",
+            op.method_name(),
+            MpcOnlineBuiltin::SecretBinary(op),
+            move |ctx| share_secret_binary_op(ctx, op),
+        )?;
+    }
     vm.try_register_mpc_online_foreign_function(MpcOnlineBuiltin::BatchMul, share_batch_mul)?;
     vm.try_register_mpc_online_foreign_method("Share", "open", MpcOnlineBuiltin::Open, share_open)?;
     vm.try_register_mpc_online_foreign_method(
@@ -178,6 +186,25 @@ fn share_mul(mut ctx: ForeignFunctionContext) -> ForeignFunctionCallbackResult<V
     };
 
     let result_data = ctx.secret_share_mul_data(share_type, &left_data, &right_data)?;
+    create_result_share_value(share_type, result_data)
+}
+
+fn share_secret_binary_op(
+    mut ctx: ForeignFunctionContext,
+    op: SecretBinaryOp,
+) -> ForeignFunctionCallbackResult<Value> {
+    let function = op.function_name();
+    let (share_type, left_data, right_data) = {
+        let (left, right) = {
+            let args = ctx.named_args(function);
+            args.require_min(2, "2 arguments: share1, share2")?;
+            (args.cloned(0)?, args.cloned(1)?)
+        };
+
+        ctx.extract_matching_share_pair(&left, &right, function)?
+    };
+
+    let result_data = ctx.secret_share_binary_op_data(op, share_type, &left_data, &right_data)?;
     create_result_share_value(share_type, result_data)
 }
 

@@ -16,3 +16,8 @@ resolver = "2"
 [workspace.dependencies]
 stoffel-mpc-coordinator-off-chain = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
 stoffel-mpc-coordinator-shared = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
+
+# The coordinator crates depend on crates.io stoffelcrypto; redirect them to the
+# same mpc-protocols dev branch as our direct deps so only one copy is linked.
+[patch.crates-io]
+stoffelcrypto = { git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "dev" }
