@@ -1103,14 +1103,10 @@ fn topology_for(party_id: PartyId) -> MpcSessionTopology {
 }
 
 fn hb_opts() -> HoneyBadgerMPCNodeOpts {
-    HoneyBadgerMPCNodeOpts::new(
+    let mut opts = HoneyBadgerMPCNodeOpts::new(
         N_PARTIES,
         THRESHOLD,
-        2,
-        1,
         INSTANCE_ID as u32,
-        0,
-        0,
         FixedPointPrecision::new(
             DEFAULT_FIXED_POINT_TOTAL_BITS,
             DEFAULT_FIXED_POINT_FRACTIONAL_BITS,
@@ -1118,7 +1114,10 @@ fn hb_opts() -> HoneyBadgerMPCNodeOpts {
         MIN_STATISTICAL_SECURITY,
         Duration::from_secs(30),
     )
-    .expect("HB opts should be valid")
+    .expect("HB opts should be valid");
+    opts.extra_demand.triples = 2;
+    opts.extra_demand.random_shares = 1;
+    opts
 }
 
 fn avss_opts(party_id: PartyId) -> AvssMPCNodeOpts<Fr, G1Projective> {
