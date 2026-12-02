@@ -23,7 +23,8 @@ use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm::net::NodeEventKind;
 
 use crate::standing_control::{
-    StandingControlCommandV1, StandingControlOutcomeV1, StandingExecutionAdmissionV1,
+    StandingAdmissionModeV1, StandingControlCommandV1, StandingControlOutcomeV1,
+    StandingExecutionAdmissionV1,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -107,6 +108,43 @@ impl StandingAdmitter {
         clients: Vec<crate::StandingClientAdmissionV1>,
         timeouts: AdmitTimeouts,
     ) -> StandingAdmitResult<ExecutionId> {
+        self.admit_with(
+            program_id,
+            entry,
+            clients,
+            StandingAdmissionModeV1::PreRegistered,
+            timeouts,
+        )
+        .await
+    }
+
+    /// Like [`Self::admit`], but under open admission: no client is named, and any native mTLS
+    /// client binds one of the program's client slots with the coordinator's `associate_client`
+    /// once the execution is ready. See [`StandingAdmissionModeV1::Open`].
+    pub async fn admit_open(
+        &self,
+        program_id: [u8; 32],
+        entry: &str,
+        timeouts: AdmitTimeouts,
+    ) -> StandingAdmitResult<ExecutionId> {
+        self.admit_with(
+            program_id,
+            entry,
+            Vec::new(),
+            StandingAdmissionModeV1::Open,
+            timeouts,
+        )
+        .await
+    }
+
+    async fn admit_with(
+        &self,
+        program_id: [u8; 32],
+        entry: &str,
+        clients: Vec<crate::StandingClientAdmissionV1>,
+        admission: StandingAdmissionModeV1,
+        timeouts: AdmitTimeouts,
+    ) -> StandingAdmitResult<ExecutionId> {
         let execution_id = ExecutionId::new();
         let command = StandingControlCommandV1::Prepare {
             admission: StandingExecutionAdmissionV1 {
@@ -114,6 +152,7 @@ impl StandingAdmitter {
                 program_id: hex::encode(program_id),
                 entry: entry.to_owned(),
                 clients,
+                admission,
             },
         };
         let sequences = self.publish_blocking(command).await?;
@@ -452,6 +491,7 @@ mod tests {
                 program_id: hex::encode(program_id),
                 entry: "main".to_owned(),
                 clients: Vec::new(),
+                admission: StandingAdmissionModeV1::PreRegistered,
             },
         }
     }
