@@ -1111,6 +1111,38 @@ pub(crate) struct LocalClientIdentity {
     pub(crate) client_slot: u64,
     /// Number of output values this client receives via `send_to_client`.
     pub(crate) output_count: u64,
+    /// Under open admission the client is in no registration: it binds `client_slot` with the
+    /// coordinator's `associate_client` before reserving anything.
+    pub(crate) associate_slot: bool,
+}
+
+/// Binds `client` to its own slot of an open execution and checks that the coordinator agrees
+/// on the input range the client is about to reserve.
+async fn associate_client_slot<F, S>(
+    coord: &OffChainCoordinatorClient<F, S>,
+    client: &LocalClientIdentity,
+) -> LocalCoordinatorRunnerResult<()>
+where
+    F: ark_ff::FftField,
+    S: stoffel_mpc_coordinator_shared::ShareBound<F>,
+{
+    let slot = u32::try_from(client.client_slot).map_err(|_| {
+        LocalCoordinatorRunnerError::Configuration(format!(
+            "client slot {} exceeds the coordinator's slot range",
+            client.client_slot
+        ))
+    })?;
+    let association = coord.associate_client(Some(slot)).await?;
+    let input_count = client.input.values.len() as u64;
+    if association.input_start != client.reserved_index_start
+        || association.input_count != input_count
+    {
+        return Err(LocalCoordinatorRunnerError::Configuration(format!(
+            "coordinator bound slot {slot} to inputs {}..+{}, but the client planned {}..+{input_count}",
+            association.input_start, association.input_count, client.reserved_index_start
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1167,6 +1199,10 @@ pub(crate) async fn run_honeybadger_offchain_client(
                 std::fs::read(&client.key_path)?,
             )
             .await?;
+        if client.associate_slot {
+            phase = "slot association";
+            associate_client_slot(&coord, &client).await?;
+        }
 
         let reserved_indices = (0..input_values.len())
             .map(|offset| client.reserved_index_start + offset as u64)
@@ -1344,6 +1380,10 @@ where
                 std::fs::read(&client.key_path)?,
             )
             .await?;
+        if client.associate_slot {
+            phase = "slot association";
+            associate_client_slot(&coord, &client).await?;
+        }
 
         let reserved_indices = (0..input_values.len())
             .map(|offset| client.reserved_index_start + offset as u64)
@@ -1840,6 +1880,7 @@ fn write_client_identities(
                 cert_der,
                 reserved_index_start,
                 output_count: 0,
+                associate_slot: false,
             })
         })
         .collect()

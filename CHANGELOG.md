@@ -9,9 +9,11 @@ All notable changes to the Stoffel crates are tracked here.
 - Added `stoffel start-mesh`, `stoffel stop-mesh` and `stoffel run --mesh`: start a named standing mesh of local MPC parties once and run any number of executions on it, including in parallel.
 - Added `StandingMesh`, `StandingAdmitter` and `run_on_standing_mesh` to `stoffel-vm-runner`, and `vm::execute_on_standing_mesh` to the SDK.
 - Standing nodes record each execution's VM return when `STOFFEL_STANDING_RESULT_DIR` is set, and report bootnode and node readiness through marker files.
+- Added open client admission for standing executions: `StandingAdmissionModeV1::Open` (`"admission": "open"`, with no `clients`), `StandingAdmitter::admit_open` and `run_on_standing_mesh_with_admission`. The parties register the program's client slots with the coordinator's `register_open_execution`, native clients bind slots with `associate_client` without being in the client catalog, and the parties read the bound roster with `get_client_admissions` once every slot is bound. Pre-registered admissions, and their `config_digest`, are unchanged.
 
 #### Changed
 
+- The coordinator wrapper serves the coordinator's `CoordinatorAdmissionRPC` module, and the coordinator is pinned to `feature/open-admission-hardening` (`4fd42c0`), which adds open admission on top of the previously pinned hardening revision.
 - Updated `stoffelcrypto` to `0.1.2` and the coordinator to the published `0.2.1` crates, aligning the workspace's exact dependency pins (including `tokio` 1.46.1) with `stoffelcrypto`'s.
 - The standing leader waits for its bootnode to listen instead of sleeping before joining.
 
