@@ -48,6 +48,27 @@ pub struct StandingClientAdmissionV1 {
     pub manifest_slot: usize,
 }
 
+/// How a standing execution's clients are admitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandingAdmissionModeV1 {
+    /// `clients` names every client, from the startup client catalog.
+    #[default]
+    PreRegistered,
+    /// `clients` is empty. The coordinator registers the program's client slots under its
+    /// open admission policy, any native mTLS client binds a free slot with `associate_client`,
+    /// and every party reads the bound identities from the coordinator once every slot is
+    /// bound. The program's manifest slots must be exactly `0..k`; slot `i` is client ordinal
+    /// `i`. Browser clients cannot join such an execution.
+    Open,
+}
+
+impl StandingAdmissionModeV1 {
+    pub fn is_pre_registered(&self) -> bool {
+        *self == Self::PreRegistered
+    }
+}
+
 /// Complete immutable execution descriptor committed by `config_digest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +79,13 @@ pub struct StandingExecutionAdmissionV1 {
     pub program_id: String,
     pub entry: String,
     pub clients: Vec<StandingClientAdmissionV1>,
+    /// Omitted for `pre_registered`, so pre-registered commands, and their `config_digest`, stay
+    /// byte-for-byte what they were before open admission existed.
+    #[serde(
+        default,
+        skip_serializing_if = "StandingAdmissionModeV1::is_pre_registered"
+    )]
+    pub admission: StandingAdmissionModeV1,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +119,63 @@ pub struct ResolvedStandingExecutionAdmissionV1 {
     /// Vector position is the same execution-local client ordinal.
     pub expected_client_certificate_identities: Vec<CertificateIdentity>,
     pub config_digest: [u8; 32],
+    /// For `Open`, `clients` and both identity vectors stay empty until
+    /// [`Self::with_open_client_roster`] fills them from the coordinator's admissions.
+    pub admission: StandingAdmissionModeV1,
+}
+
+impl ResolvedStandingExecutionAdmissionV1 {
+    pub fn is_open(&self) -> bool {
+        self.admission == StandingAdmissionModeV1::Open
+    }
+
+    /// The roster of an open execution once every slot is bound: `public_keys[i]` is the
+    /// coordinator identity (raw P-256 public key) bound to client slot `i`, which is also
+    /// client ordinal `i`. The result looks exactly like a pre-registered admission of the
+    /// same clients, so the execution path downstream needs no second code path.
+    pub fn with_open_client_roster(
+        &self,
+        public_keys: Vec<Vec<u8>>,
+        manifest_slots: usize,
+    ) -> Result<Self, StandingControlError> {
+        if !self.is_open() {
+            return Err(StandingControlError::InvalidCommand(
+                "only an open admission takes its client roster from the coordinator".to_owned(),
+            ));
+        }
+        if public_keys.len() != manifest_slots {
+            return Err(StandingControlError::InvalidCommand(format!(
+                "the coordinator bound {} clients, but the program has {manifest_slots} client slots",
+                public_keys.len()
+            )));
+        }
+        let mut seen = HashSet::with_capacity(public_keys.len());
+        let mut certificate_identities = Vec::with_capacity(public_keys.len());
+        for (slot, public_key) in public_keys.iter().enumerate() {
+            let identity = client_identity_from_coordinator_key(public_key).ok_or_else(|| {
+                StandingControlError::InvalidCommand(format!(
+                    "client bound to slot {slot} is not an uncompressed P-256 public key"
+                ))
+            })?;
+            if !seen.insert(identity.certificate_identity) {
+                return Err(StandingControlError::InvalidCommand(format!(
+                    "the coordinator bound one identity to several slots, again at slot {slot}"
+                )));
+            }
+            certificate_identities.push(identity.certificate_identity);
+        }
+        Ok(Self {
+            clients: (0..manifest_slots)
+                .map(|manifest_slot| StandingClientAdmissionV1 {
+                    certificate: String::new(),
+                    manifest_slot,
+                })
+                .collect(),
+            expected_client_public_keys: public_keys,
+            expected_client_certificate_identities: certificate_identities,
+            ..self.clone()
+        })
+    }
 }
 
 /// One immutable, content-addressed program loaded when the standing node starts.
@@ -200,6 +285,25 @@ const P256_SPKI_PREFIX: [u8; 26] = [
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
+/// The identity of a client known only by its raw, uncompressed P-256 SEC1 point - the form the
+/// coordinator keys clients by and the form the WebAuthn registration flow writes. `None` for
+/// anything else.
+fn client_identity_from_coordinator_key(raw_point: &[u8]) -> Option<StandingClientIdentity> {
+    if raw_point.len() != 65 || raw_point[0] != 0x04 {
+        return None;
+    }
+    let mut spki = Vec::with_capacity(P256_SPKI_PREFIX.len() + raw_point.len());
+    spki.extend_from_slice(&P256_SPKI_PREFIX);
+    spki.extend_from_slice(raw_point);
+    let transport_public_key = NodePublicKey(spki);
+    let certificate_identity = transport_public_key.certificate_identity();
+    Some(StandingClientIdentity {
+        coordinator_public_key: raw_point.to_vec(),
+        transport_public_key,
+        certificate_identity,
+    })
+}
+
 /// Parses one client identity file, accepting two shapes:
 ///
 /// - **A raw, uncompressed P-256 SEC1 point** (`0x04 || x || y`, exactly 65 bytes) - what the
@@ -217,17 +321,8 @@ fn parse_client_identity(
     cert_der: &[u8],
     path: &Path,
 ) -> Result<StandingClientIdentity, StandingControlError> {
-    if cert_der.len() == 65 && cert_der[0] == 0x04 {
-        let mut spki = Vec::with_capacity(P256_SPKI_PREFIX.len() + cert_der.len());
-        spki.extend_from_slice(&P256_SPKI_PREFIX);
-        spki.extend_from_slice(cert_der);
-        let transport_public_key = NodePublicKey(spki);
-        let certificate_identity = transport_public_key.certificate_identity();
-        return Ok(StandingClientIdentity {
-            coordinator_public_key: cert_der.to_vec(),
-            transport_public_key,
-            certificate_identity,
-        });
+    if let Some(identity) = client_identity_from_coordinator_key(cert_der) {
+        return Ok(identity);
     }
 
     let (remainder, parsed) = X509Certificate::from_der(cert_der).map_err(|error| {
@@ -533,7 +628,14 @@ impl StandingNodeControl {
                 admission.entry
             )));
         }
-        validate_client_io_admission(&admission.clients, &program.client_io_manifest)?;
+        match admission.admission {
+            StandingAdmissionModeV1::PreRegistered => {
+                validate_client_io_admission(&admission.clients, &program.client_io_manifest)?
+            }
+            StandingAdmissionModeV1::Open => {
+                validate_open_client_io_admission(&admission.clients, &program.client_io_manifest)?
+            }
+        }
 
         let mut expected_client_public_keys = Vec::with_capacity(admission.clients.len());
         let mut expected_client_certificate_identities =
@@ -579,6 +681,7 @@ impl StandingNodeControl {
             expected_client_public_keys,
             expected_client_certificate_identities,
             config_digest,
+            admission: admission.admission,
         })
     }
 
@@ -727,6 +830,52 @@ fn validate_client_io_admission(
             )
         })
     })?;
+    Ok(())
+}
+
+/// An open admission names no client, and its manifest slots must be exactly `0..k`: the
+/// coordinator numbers slots by position and the parties read the bound clients back in that
+/// order, so a gap or a sparse slot would shift every later client.
+fn validate_open_client_io_admission(
+    clients: &[StandingClientAdmissionV1],
+    manifest: &ClientIoManifest,
+) -> Result<(), StandingControlError> {
+    if !clients.is_empty() {
+        return Err(StandingControlError::InvalidCommand(
+            "an open admission names no clients: they bind slots with the coordinator".to_owned(),
+        ));
+    }
+    if manifest.clients.is_empty() {
+        return Err(StandingControlError::InvalidCommand(
+            "an open admission needs a program with at least one client slot".to_owned(),
+        ));
+    }
+    let mut slots = manifest
+        .clients
+        .iter()
+        .map(|schema| schema.client_slot)
+        .collect::<Vec<_>>();
+    slots.sort_unstable();
+    if slots
+        .iter()
+        .enumerate()
+        .any(|(position, slot)| *slot != position as u64)
+    {
+        return Err(StandingControlError::InvalidCommand(format!(
+            "an open admission needs program client slots 0..{}, got {slots:?}",
+            slots.len()
+        )));
+    }
+    if let Some(schema) = manifest
+        .clients
+        .iter()
+        .find(|schema| schema.inputs.is_empty() && schema.outputs.is_empty())
+    {
+        return Err(StandingControlError::InvalidCommand(format!(
+            "an open admission cannot offer client slot {}, which has neither inputs nor outputs",
+            schema.client_slot
+        )));
+    }
     Ok(())
 }
 
@@ -1003,6 +1152,141 @@ mod tests {
             .map(|slot| client("client.crt", *slot as usize))
             .collect::<Vec<_>>();
         validate_client_io_admission(&large, &manifest(&slots)).unwrap();
+    }
+
+    fn io_manifest(slots: &[(u64, usize, usize)]) -> ClientIoManifest {
+        use stoffel_vm_types::core_types::ShareType;
+        ClientIoManifest {
+            clients: slots
+                .iter()
+                .map(|(slot, inputs, outputs)| ClientIoSchema {
+                    client_slot: *slot,
+                    inputs: vec![ShareType::default_secret_int(); *inputs],
+                    outputs: vec![ShareType::default_secret_int(); *outputs],
+                })
+                .collect(),
+            ..ClientIoManifest::default()
+        }
+    }
+
+    #[test]
+    fn open_admission_names_no_client_and_needs_contiguous_slots() {
+        validate_open_client_io_admission(&[], &io_manifest(&[(1, 0, 1), (0, 2, 0)])).unwrap();
+
+        let named = [client("client0.crt", 0)];
+        assert!(validate_open_client_io_admission(&named, &io_manifest(&[(0, 1, 0)])).is_err());
+        assert!(validate_open_client_io_admission(&[], &io_manifest(&[])).is_err());
+        assert!(
+            validate_open_client_io_admission(&[], &io_manifest(&[(0, 1, 0), (2, 1, 0)])).is_err()
+        );
+        assert!(
+            validate_open_client_io_admission(&[], &io_manifest(&[(0, 1, 0), (0, 1, 0)])).is_err()
+        );
+        assert!(validate_open_client_io_admission(&[], &io_manifest(&[(0, 0, 0)])).is_err());
+    }
+
+    #[test]
+    fn pre_registered_admissions_serialize_exactly_as_before() {
+        let pre_registered = StandingExecutionAdmissionV1 {
+            execution_id: "01".to_owned(),
+            program_id: "02".to_owned(),
+            entry: "main".to_owned(),
+            clients: vec![client("client0.crt", 0)],
+            admission: StandingAdmissionModeV1::PreRegistered,
+        };
+        // The field is omitted, so the canonical bytes `config_digest` hashes are unchanged.
+        assert_eq!(
+            serde_json::to_value(&pre_registered).unwrap(),
+            serde_json::json!({
+                "execution_id": "01",
+                "program_id": "02",
+                "entry": "main",
+                "clients": [{"certificate": "client0.crt", "manifest_slot": 0}]
+            })
+        );
+        let parsed: StandingExecutionAdmissionV1 = serde_json::from_value(serde_json::json!({
+            "execution_id": "01", "program_id": "02", "entry": "main", "clients": []
+        }))
+        .unwrap();
+        assert_eq!(parsed.admission, StandingAdmissionModeV1::PreRegistered);
+
+        let open: StandingExecutionAdmissionV1 = serde_json::from_value(serde_json::json!({
+            "execution_id": "01", "program_id": "02", "entry": "main", "clients": [],
+            "admission": "open"
+        }))
+        .unwrap();
+        assert_eq!(open.admission, StandingAdmissionModeV1::Open);
+        assert_eq!(serde_json::to_value(&open).unwrap()["admission"], "open");
+        assert!(
+            serde_json::from_value::<StandingExecutionAdmissionV1>(serde_json::json!({
+                "execution_id": "01", "program_id": "02", "entry": "main", "clients": [],
+                "admission": "invited"
+            }))
+            .is_err()
+        );
+    }
+
+    fn resolved(admission: StandingAdmissionModeV1) -> ResolvedStandingExecutionAdmissionV1 {
+        ResolvedStandingExecutionAdmissionV1 {
+            execution_id: ExecutionId::from([7; 32]),
+            program_id: [2; 32],
+            entry: "main".to_owned(),
+            clients: Vec::new(),
+            expected_client_public_keys: Vec::new(),
+            expected_client_certificate_identities: Vec::new(),
+            config_digest: [3; 32],
+            admission,
+        }
+    }
+
+    fn raw_point(byte: u8) -> Vec<u8> {
+        let mut point = vec![0x04];
+        point.extend(std::iter::repeat_n(byte, 64));
+        point
+    }
+
+    #[test]
+    fn open_roster_matches_what_the_catalog_would_resolve() {
+        let keys = vec![raw_point(0x11), raw_point(0x22)];
+        let filled = resolved(StandingAdmissionModeV1::Open)
+            .with_open_client_roster(keys.clone(), 2)
+            .unwrap();
+        assert!(filled.is_open());
+        assert_eq!(
+            filled
+                .clients
+                .iter()
+                .map(|client| client.manifest_slot)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(filled.expected_client_public_keys, keys);
+        // The same identity a catalog entry holding that raw point resolves to.
+        let temporary = tempfile::tempdir().unwrap();
+        std::fs::write(temporary.path().join("client1.crt"), &keys[1]).unwrap();
+        let catalog = StandingClientCatalog::load(temporary.path()).unwrap();
+        assert_eq!(
+            filled.expected_client_certificate_identities[1],
+            catalog.get("client1.crt").unwrap().certificate_identity
+        );
+        assert_eq!(filled.config_digest, [3; 32]);
+    }
+
+    #[test]
+    fn open_roster_rejects_a_roster_the_program_cannot_take() {
+        let open = resolved(StandingAdmissionModeV1::Open);
+        assert!(open
+            .with_open_client_roster(vec![raw_point(0x11)], 2)
+            .is_err());
+        assert!(open
+            .with_open_client_roster(vec![raw_point(0x11), vec![0x02; 33]], 2)
+            .is_err());
+        assert!(open
+            .with_open_client_roster(vec![raw_point(0x11), raw_point(0x11)], 2)
+            .is_err());
+        assert!(resolved(StandingAdmissionModeV1::PreRegistered)
+            .with_open_client_roster(vec![raw_point(0x11)], 1)
+            .is_err());
     }
 
     #[test]

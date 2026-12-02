@@ -18,8 +18,8 @@ use stoffel_mpc_coordinator_off_chain::node_rpc::{
     NodeRPCClient as OffChainNodeRPCClient, NodeRPCServer as OffChainNodeRPCServer,
 };
 use stoffel_mpc_coordinator_off_chain::{
-    AssignedMaskReservation, ExecutionRegistration, InputAssignment, InputClientRange,
-    OffChainCoordinatorClient,
+    AssignedMaskReservation, ClientSlotSpec, CoordinatorAdmissionRPCError, ExecutionRegistration,
+    InputAssignment, InputClientRange, OffChainCoordinatorClient, OpenExecutionRegistration,
 };
 use stoffel_mpc_coordinator_shared::{
     Coordinator, CoordinatorError, ExecutionId as CoordinatorExecutionId, NodeRPCError, Round,
@@ -3296,6 +3296,52 @@ fn client_output_slot_map(bindings: &[ClientProtocolBinding]) -> BTreeMap<Client
         .collect()
 }
 
+/// How often a party asks the coordinator whether every client slot of an open execution is
+/// bound yet.
+const OPEN_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The number of clients an execution admits: the named clients, or for an open execution
+/// every client slot of the program (its manifest slots are exactly `0..k`).
+fn standing_client_count(
+    admission: &ResolvedStandingExecutionAdmissionV1,
+    program: &StandingProgram,
+) -> usize {
+    if admission.is_open() {
+        program.client_io_manifest.clients.len()
+    } else {
+        admission.clients.len()
+    }
+}
+
+/// Waits until every client slot of an open execution is bound and returns the bound
+/// identities by slot. The coordinator refuses with `AdmissionsNotFrozen` while a slot is free;
+/// once the table is full it can no longer change, so every party reads the same roster. Waits
+/// for as long as clients take to join: the execution's cancellation drops this future.
+async fn wait_for_open_client_admissions<F, S>(
+    coord: &OffChainCoordinatorClient<F, S>,
+    party_id: usize,
+) -> Result<Vec<Vec<u8>>, String>
+where
+    F: ark_ff::FftField,
+    S: ShareBound<F>,
+{
+    // `CoordinatorError::JSONError` carries the JSON-RPC error object's `Debug` form.
+    let not_bound_yet = format!(
+        "ServerError({})",
+        CoordinatorAdmissionRPCError::AdmissionsNotFrozen as i32
+    );
+    eprintln!("[party {party_id}] waiting for every open client slot to be bound");
+    loop {
+        match coord.get_client_admissions().await {
+            Ok(public_keys) => return Ok(public_keys),
+            Err(error) if error.to_string().contains(&not_bound_yet) => {
+                tokio::time::sleep(OPEN_ADMISSION_POLL_INTERVAL).await;
+            }
+            Err(error) => return Err(format!("read open client admissions: {error}")),
+        }
+    }
+}
+
 fn standing_client_key(
     admission: &ResolvedStandingExecutionAdmissionV1,
     manifest_slot: ClientId,
@@ -6304,15 +6350,7 @@ impl StandingRunnerExecutionHandler {
                 count,
             });
         }
-        let min_output_shares = match program.backend {
-            MpcBackendKind::HoneyBadger => self
-                .threshold
-                .checked_mul(2)
-                .and_then(|threshold| threshold.checked_add(1)),
-            MpcBackendKind::Avss => self.threshold.checked_add(1),
-        }
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| "coordinator output quorum overflows u64".to_owned())?;
+        let min_output_shares = self.coordinator_min_output_shares(program)?;
         Ok(ExecutionRegistration {
             execution_id: coordinator_execution_id(admission.execution_id),
             program_hash: admission.program_id,
@@ -6326,13 +6364,66 @@ impl StandingRunnerExecutionHandler {
         })
     }
 
+    /// How many node output shares a client needs: `min_shares(t)` of the program's backend.
+    fn coordinator_min_output_shares(&self, program: &StandingProgram) -> Result<u64, String> {
+        match program.backend {
+            MpcBackendKind::HoneyBadger => self
+                .threshold
+                .checked_mul(2)
+                .and_then(|threshold| threshold.checked_add(1)),
+            MpcBackendKind::Avss => self.threshold.checked_add(1),
+        }
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or_else(|| "coordinator output quorum overflows u64".to_owned())
+    }
+
+    /// The registration of an open execution: the program's client slots, in slot order, and no
+    /// client. Clients bind the slots with the coordinator later.
+    fn coordinator_open_registration(
+        &self,
+        admission: &ResolvedStandingExecutionAdmissionV1,
+        program: &StandingProgram,
+    ) -> Result<OpenExecutionRegistration, String> {
+        let mut schemas = program
+            .client_io_manifest
+            .clients
+            .iter()
+            .collect::<Vec<_>>();
+        schemas.sort_by_key(|schema| schema.client_slot);
+        let client_slots = schemas
+            .into_iter()
+            .map(|schema| {
+                Ok(ClientSlotSpec {
+                    input_count: u64::try_from(schema.inputs.len())
+                        .map_err(|_| "client input count exceeds u64".to_owned())?,
+                    output_count: u64::try_from(schema.outputs.len())
+                        .map_err(|_| "client output count exceeds u64".to_owned())?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(OpenExecutionRegistration {
+            execution_id: coordinator_execution_id(admission.execution_id),
+            program_hash: admission.program_id,
+            client_slots,
+            min_output_shares: self.coordinator_min_output_shares(program)?,
+        })
+    }
+
     async fn register_coordinator_execution(
         &self,
         admission: &ResolvedStandingExecutionAdmissionV1,
         program: &StandingProgram,
     ) -> Result<(), String> {
+        enum Registration {
+            PreRegistered(ExecutionRegistration),
+            Open(OpenExecutionRegistration),
+        }
         let execution_id = coordinator_execution_id(admission.execution_id);
-        let registration = self.coordinator_registration(admission, program)?;
+        let registration = if admission.is_open() {
+            Registration::Open(self.coordinator_open_registration(admission, program)?)
+        } else {
+            Registration::PreRegistered(self.coordinator_registration(admission, program)?)
+        };
         self.node_rpc
             .register_execution(execution_id)
             .await
@@ -6356,10 +6447,13 @@ impl StandingRunnerExecutionHandler {
                     return Err(format!("connect to standing coordinator: {error}"));
                 }
             };
-        let result = coord
-            .register_execution(registration)
-            .await
-            .map_err(|error| format!("register standing coordinator execution: {error}"));
+        let result = match registration {
+            Registration::PreRegistered(registration) => {
+                coord.register_execution(registration).await
+            }
+            Registration::Open(registration) => coord.register_open_execution(registration).await,
+        }
+        .map_err(|error| format!("register standing coordinator execution: {error}"));
         if result.is_err() {
             let _ = coord.retire_execution().await;
             self.node_rpc.retire_execution(execution_id).await;
@@ -6839,8 +6933,11 @@ impl StandingRunnerExecutionHandler {
     {
         // Installing the MPC engine clears engine-scoped VM state, including
         // ClientStore. Restore the admitted roster only after setup so
-        // output-only clients remain visible to the Stoffel program.
-        if !admission.clients.is_empty() {
+        // output-only clients remain visible to the Stoffel program. An open
+        // execution admits every manifest slot, whoever ends up binding it.
+        if admission.is_open() {
+            vm.set_client_roster(0..standing_client_count(admission, program));
+        } else if !admission.clients.is_empty() {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
@@ -6882,6 +6979,25 @@ impl StandingRunnerExecutionHandler {
             .map_err(|error| error.to_string())?;
 
         engine.enable_client_output_capture().await;
+        // An open execution learns its clients now: everything below sees the roster exactly as
+        // a pre-registered admission would have named it.
+        let open_admission;
+        let admission = if admission.is_open() {
+            let public_keys = wait_for_open_client_admissions(&coord, self.party_id).await?;
+            open_admission = admission
+                .with_open_client_roster(public_keys, standing_client_count(admission, program))
+                .map_err(|error| error.to_string())?;
+            engine
+                .install_standing_client_identities(
+                    self.expected_client_identities(&open_admission)
+                        .as_ref()
+                        .clone(),
+                )
+                .await?;
+            &open_admission
+        } else {
+            admission
+        };
         let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
         let client_roster = admission
             .clients
@@ -6986,8 +7102,11 @@ impl StandingRunnerExecutionHandler {
     {
         // Installing the MPC engine clears engine-scoped VM state, including
         // ClientStore. Restore the admitted roster only after setup so
-        // output-only clients remain visible to the Stoffel program.
-        if !admission.clients.is_empty() {
+        // output-only clients remain visible to the Stoffel program. An open
+        // execution admits every manifest slot, whoever ends up binding it.
+        if admission.is_open() {
+            vm.set_client_roster(0..standing_client_count(admission, program));
+        } else if !admission.clients.is_empty() {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
@@ -7029,6 +7148,18 @@ impl StandingRunnerExecutionHandler {
             .map_err(|error| error.to_string())?;
 
         engine.enable_client_output_capture().await;
+        // An open execution learns its clients now: everything below sees the roster exactly as
+        // a pre-registered admission would have named it.
+        let open_admission;
+        let admission = if admission.is_open() {
+            let public_keys = wait_for_open_client_admissions(&coord, self.party_id).await?;
+            open_admission = admission
+                .with_open_client_roster(public_keys, standing_client_count(admission, program))
+                .map_err(|error| error.to_string())?;
+            &open_admission
+        } else {
+            admission
+        };
         let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
         let client_input_slots = manifest_client_input_slots(client_input_types);
         let client_roster = admission
@@ -7177,8 +7308,9 @@ impl StandingRunnerExecutionHandler {
                 .as_ref()
                 .map(|storage| storage.with_namespace(*context.spec.execution_id.as_bytes())),
         )?;
+        let client_count = standing_client_count(admission, program);
         let client_input_types =
-            manifest_client_input_types(&program.client_io_manifest, Some(admission.clients.len()));
+            manifest_client_input_types(&program.client_io_manifest, Some(client_count));
         let manifest_client_input_count =
             client_input_types.values().map(Vec::len).max().unwrap_or(0);
         let execution_id = context.spec.execution_id;
@@ -7203,10 +7335,11 @@ impl StandingRunnerExecutionHandler {
             // is waited for (no hello barrier), sent an INST, or limited to the
             // one-byte client ID domain. Some(empty) keeps setup manifest-driven.
             expected_client_bindings: Some(Arc::new(Vec::new())),
-            expected_client_reservation_identities: Some(
-                self.expected_client_identities(admission),
-            ),
-            client_count_hint: admission.clients.len(),
+            // An open execution installs these once its clients are known; see
+            // `execute_hb_standing`.
+            expected_client_reservation_identities: (!admission.is_open())
+                .then(|| self.expected_client_identities(admission)),
+            client_count_hint: client_count,
             client_input_count: manifest_client_input_count,
             client_input_types: &client_input_types,
             preprocessing_demand: program.client_io_manifest.preprocessing_demand,

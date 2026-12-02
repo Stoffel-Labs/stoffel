@@ -40,6 +40,7 @@ libc = "=0.2.186"
 rustls = "=0.23.45"
 serde = { version = "=1.0.229", features = ["derive", "default"] }
 serde_json = "=1.0.150"
+tempfile = "=3.27.0"
 thiserror = "=2.0.12"
 tokio = { version = "=1.46.1", features = ["full"] }
 tokio-util = { version = "=0.7.15", features = ["rt"] }
@@ -57,4 +58,3 @@ rcgen = "=0.14.8"
 stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
 stoffellang = { version = "=0.2.0", path = "../stoffel-lang" }
 tokio = { version = "=1.46.1", features = ["macros", "rt-multi-thread"] }
-tempfile = "=3.27.0"

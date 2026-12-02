@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use stoffel_vm_runner::{
-    run_on_standing_mesh, LocalClientInput, StandingMesh, StandingMeshConfig, StandingMeshLayout,
+    run_on_standing_mesh, run_on_standing_mesh_with_admission, LocalClientInput,
+    StandingAdmissionModeV1, StandingMesh, StandingMeshConfig, StandingMeshLayout,
     StandingRunRequest, StandingRunTimeouts,
 };
 use stoffel_vm_types::compiled_binary::MpcBackend;
@@ -153,5 +154,84 @@ async fn parallel_executions_share_one_standing_mesh_and_survive_a_restart() {
     .expect("sum after restart");
     assert_eq!(again.client_outputs[0].values, vec![15]);
     assert_eq!(again.returned_value, "15");
+    mesh.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real standing mesh of stoffel-run processes"]
+async fn open_admission_runs_clients_the_mesh_has_never_seen() {
+    let temporary = tempfile::tempdir().unwrap();
+    let layout = StandingMeshLayout::new(temporary.path());
+    let sum = layout
+        .install_program(&compile(SUM_OF_THREE, MpcBackend::HoneyBadger))
+        .unwrap();
+    let output_only = layout
+        .install_program(&compile(OUTPUT_ONLY, MpcBackend::HoneyBadger))
+        .unwrap();
+    let avss_sum = layout
+        .install_program(&compile(SUM_OF_THREE, MpcBackend::Avss))
+        .unwrap();
+
+    let mut mesh = StandingMesh::start(config(&layout))
+        .await
+        .expect("start the standing mesh");
+    let info = mesh.info().clone();
+    let open = StandingAdmissionModeV1::Open;
+
+    // Every client gets a fresh certificate that is in no node's catalog and in no admission;
+    // each binds its own slot with the coordinator. An open run and a pre-registered run share
+    // the mesh at the same time.
+    let (open_sum, open_output_only, registered_sum) = tokio::join!(
+        run_on_standing_mesh_with_admission(
+            &info,
+            request(
+                sum,
+                vec![
+                    LocalClientInput::new(0, [1]),
+                    LocalClientInput::new(1, [2, 3])
+                ]
+            ),
+            open,
+        ),
+        run_on_standing_mesh_with_admission(&info, request(output_only, Vec::new()), open),
+        run_on_standing_mesh(
+            &info,
+            request(
+                sum,
+                vec![
+                    LocalClientInput::new(0, [10]),
+                    LocalClientInput::new(1, [20, 30])
+                ]
+            )
+        ),
+    );
+    let open_sum = open_sum.expect("open sum");
+    assert_eq!(open_sum.client_outputs.len(), 1);
+    assert_eq!(open_sum.client_outputs[0].client_slot, 0);
+    assert_eq!(open_sum.client_outputs[0].values, vec![6]);
+    assert_eq!(open_sum.returned_value, "6");
+    let open_output_only = open_output_only.expect("open output-only run");
+    assert_eq!(open_output_only.client_outputs[0].values, vec![7]);
+    assert_eq!(open_output_only.returned_value, "7");
+    let registered_sum = registered_sum.expect("pre-registered sum beside the open runs");
+    assert_eq!(registered_sum.client_outputs[0].values, vec![60]);
+
+    // The AVSS execution path learns its open roster the same way.
+    let avss = run_on_standing_mesh_with_admission(
+        &info,
+        request(
+            avss_sum,
+            vec![
+                LocalClientInput::new(0, [4]),
+                LocalClientInput::new(1, [5, 6]),
+            ],
+        ),
+        open,
+    )
+    .await
+    .expect("open AVSS sum");
+    assert_eq!(avss.client_outputs[0].values, vec![15]);
+    assert_eq!(avss.returned_value, "15");
+
     mesh.shutdown().await;
 }

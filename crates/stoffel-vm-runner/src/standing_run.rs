@@ -24,7 +24,7 @@ use crate::local_runner::{
 use crate::standing_control::{StandingProgram, StandingProgramCatalog};
 use crate::{
     AdmitTimeouts, ClientOutputRecord, LocalClientInput, LocalCoordinatorRunnerError,
-    StandingAdmitError, StandingClientAdmissionV1, StandingMeshInfo,
+    StandingAdmissionModeV1, StandingAdmitError, StandingClientAdmissionV1, StandingMeshInfo,
 };
 
 const ROUTE_ATTEMPTS: usize = 10;
@@ -103,28 +103,62 @@ pub async fn run_on_standing_mesh(
     info: &StandingMeshInfo,
     request: StandingRunRequest,
 ) -> StandingRunResult<StandingRunOutput> {
+    run_on_standing_mesh_with_admission(info, request, StandingAdmissionModeV1::PreRegistered).await
+}
+
+/// [`run_on_standing_mesh`] under a chosen admission mode. Under
+/// [`StandingAdmissionModeV1::Open`] no client is named: each client gets a fresh identity that
+/// the mesh has never seen and binds its own slot with the coordinator before taking part.
+pub async fn run_on_standing_mesh_with_admission(
+    info: &StandingMeshInfo,
+    request: StandingRunRequest,
+    admission: StandingAdmissionModeV1,
+) -> StandingRunResult<StandingRunOutput> {
     // The clients open TLS connections; a process that has not chosen a
     // provider yet would panic there.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let program = load_program(info, request.program_id)?;
-    let clients = plan_clients(info, &program, &request)?;
-    let roster = clients
-        .iter()
-        .map(|client| StandingClientAdmissionV1 {
-            certificate: format!("client{}.crt", client.client_slot),
-            manifest_slot: client.client_slot as usize,
-        })
-        .collect();
+    // Open-admission client identities live here until every client is done.
+    let fresh_identities = match admission {
+        StandingAdmissionModeV1::Open => Some(tempfile::tempdir().map_err(|error| {
+            StandingRunError::Program(format!("create client identity directory: {error}"))
+        })?),
+        StandingAdmissionModeV1::PreRegistered => None,
+    };
+    let open = fresh_identities.is_some();
+    let clients = plan_clients(
+        info,
+        &program,
+        &request,
+        fresh_identities.as_ref().map(|dir| dir.path()),
+    )?;
 
     let admitter = info.admitter();
-    let execution_id = admitter
-        .admit(
-            request.program_id,
-            &request.entry,
-            roster,
-            request.timeouts.admission,
-        )
-        .await?;
+    let execution_id = if open {
+        admitter
+            .admit_open(
+                request.program_id,
+                &request.entry,
+                request.timeouts.admission,
+            )
+            .await?
+    } else {
+        let roster = clients
+            .iter()
+            .map(|client| StandingClientAdmissionV1 {
+                certificate: format!("client{}.crt", client.client_slot),
+                manifest_slot: client.client_slot as usize,
+            })
+            .collect();
+        admitter
+            .admit(
+                request.program_id,
+                &request.entry,
+                roster,
+                request.timeouts.admission,
+            )
+            .await?
+    };
     eprintln!("[stoffel] admitted execution {execution_id}");
 
     let deadline = Instant::now() + request.timeouts.execution;
@@ -210,10 +244,15 @@ fn load_program(
 /// nodes number input clients in when they register the execution with the
 /// coordinator. Each input client's reserved index block follows from that
 /// order.
+///
+/// With `fresh_identity_dir`, the execution is open: every client gets a new
+/// identity written there instead of the mesh's identity for its slot, and
+/// binds its slot with the coordinator itself.
 fn plan_clients(
     info: &StandingMeshInfo,
     program: &StandingProgram,
     request: &StandingRunRequest,
+    fresh_identity_dir: Option<&std::path::Path>,
 ) -> StandingRunResult<Vec<LocalClientIdentity>> {
     let schemas = program
         .client_io_manifest
@@ -248,7 +287,7 @@ fn plan_clients(
     let mut next_input_index = 0u64;
     let mut clients = Vec::with_capacity(schemas.len());
     for (&slot, schema) in &schemas {
-        if !info.client_slots.contains(&slot) {
+        if fresh_identity_dir.is_none() && !info.client_slots.contains(&slot) {
             return Err(StandingRunError::Program(format!(
                 "the mesh has no identity for client slot {slot}; restart it so it creates one"
             )));
@@ -271,22 +310,48 @@ fn plan_clients(
                 .unwrap_or(0),
             declared => declared,
         };
-        let cert_path = info.layout.client_cert_path(slot);
-        let cert_der = std::fs::read(&cert_path).map_err(|error| {
-            StandingRunError::Program(format!("read {}: {error}", cert_path.display()))
-        })?;
+        let (cert_path, key_path, cert_der) = match fresh_identity_dir {
+            Some(dir) => fresh_client_identity(dir, slot)?,
+            None => {
+                let cert_path = info.layout.client_cert_path(slot);
+                let cert_der = std::fs::read(&cert_path).map_err(|error| {
+                    StandingRunError::Program(format!("read {}: {error}", cert_path.display()))
+                })?;
+                (cert_path, info.layout.client_key_path(slot), cert_der)
+            }
+        };
         clients.push(LocalClientIdentity {
             input,
-            key_path: info.layout.client_key_path(slot),
+            key_path,
             cert_path,
             cert_der,
             reserved_index_start: next_input_index,
             client_slot: slot,
             output_count,
+            associate_slot: fresh_identity_dir.is_some(),
         });
         next_input_index += schema.inputs.len() as u64;
     }
     Ok(clients)
+}
+
+/// A new self-signed P-256 client identity for `slot`, written to `dir`.
+fn fresh_client_identity(
+    dir: &std::path::Path,
+    slot: u64,
+) -> StandingRunResult<(std::path::PathBuf, std::path::PathBuf, Vec<u8>)> {
+    let identity = stoffel_mpc_coordinator_shared::self_signed_certs::client_cert();
+    let cert_der = identity.cert.der().to_vec();
+    let cert_path = dir.join(format!("open-client{slot}.cert.der"));
+    let key_path = dir.join(format!("open-client{slot}.key.der"));
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).map_err(|error| {
+            StandingRunError::Program(format!("write {}: {error}", path.display()))
+        })
+    };
+    write(&cert_path, &cert_der)?;
+    write(&key_path, &identity.signing_key.serialize_der())?;
+    Ok((cert_path, key_path, cert_der))
 }
 
 async fn drive_clients(
@@ -308,7 +373,10 @@ async fn drive_clients(
     };
     let mut tasks = JoinSet::new();
     for client in clients {
-        let output_only = client.input.values.is_empty() && client.output_count > 0;
+        // An open client is in no node's certificate allowlist, so it cannot
+        // open a node route; its outputs come through the coordinator.
+        let output_only =
+            client.input.values.is_empty() && client.output_count > 0 && !client.associate_slot;
         if client.input.values.is_empty() && client.output_count == 0 {
             continue;
         }

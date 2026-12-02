@@ -5,9 +5,9 @@ use async_trait::async_trait;
 use clap::Parser;
 use jsonrpsee::{core::RpcResult, server::RpcModule};
 use stoffel_mpc_coordinator_off_chain::{
-    ClientIdentity, CoordinatorRPCBaseServer, CoordinatorRPCServerConnectionBase,
-    CoordinatorRPCServerSharedBase, ExecutionRegistration, InputAssignment, InputClientRange,
-    OffChainCoordinatorServer, StoffelCoordinatorRPCServer,
+    ClientIdentity, CoordinatorAdmissionRPCServer, CoordinatorRPCBaseServer,
+    CoordinatorRPCServerConnectionBase, CoordinatorRPCServerSharedBase, ExecutionRegistration,
+    InputAssignment, InputClientRange, OffChainCoordinatorServer, StoffelCoordinatorRPCServer,
 };
 use stoffel_mpc_coordinator_shared::rpc::RPCServerConnection;
 use stoffel_mpc_coordinator_shared::{ExecutionId, Round};
@@ -104,8 +104,11 @@ impl RPCServerConnection for CoordinatorConnection {
 
     fn into_rpc(self) -> RpcModule<Self> {
         let mut rpc = StoffelCoordinatorRPCServer::into_rpc(self.clone());
-        rpc.merge(CoordinatorRPCBaseServer::into_rpc(self.base))
+        rpc.merge(CoordinatorRPCBaseServer::into_rpc(self.base.clone()))
             .expect("merge coordinator RPC modules");
+        // Open admission: parties register open executions, and native clients bind slots.
+        rpc.merge(CoordinatorAdmissionRPCServer::into_rpc(self.base))
+            .expect("merge coordinator admission RPC module");
         rpc
     }
 }
