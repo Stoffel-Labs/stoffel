@@ -115,7 +115,7 @@ pub(crate) enum PendingMpcBuiltinOperation {
         left_data: ShareData,
         right_data: ShareData,
     },
-    /// Secret division or comparison; the result has the operands' type.
+    /// Secret division or comparison.
     SecretBinary {
         op: SecretBinaryOp,
         share_type: ShareType,
@@ -459,7 +459,7 @@ impl PendingMpcBuiltinCall {
                     .await
                     .map_mpc_backend_err(op.function_name())?;
                 CompletedMpcBuiltinResult::ShareValue {
-                    share_type,
+                    share_type: op.result_type(share_type),
                     share_data,
                 }
             }
