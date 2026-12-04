@@ -4977,7 +4977,7 @@ where
             tokio::select! {
                 _ = pending_opens.join_next(), if !pending_opens.is_empty() => {}
                 _ = retry.tick(), if !inbound.is_empty() => {}
-                Some(message) = server_rx.recv() => {
+                Some(mut message) = server_rx.recv() => {
                     let sender_id = match message.source {
                         ExecutionTransportSource::Party(sender_id) => sender_id,
                         ExecutionTransportSource::Client(client_id) => {
@@ -4989,7 +4989,7 @@ where
                         Ok(true) => continue,
                         Err(error) if stoffel_vm::net::OpenMessageRouter::is_retryable_capacity_error(&error) => {
                             let router = processing_router.clone();
-                            let spawned = pending_opens.try_spawn(sender_id, async move {
+                            let spawned = message.try_reserve_retry() && pending_opens.try_spawn(sender_id, async move {
                                 let retained = message;
                                 // Retain the complete message, including its byte/item lease.
                                 if let Err(error) = router.handle_wire_message(sender_id, &retained.payload).await {
@@ -5499,7 +5499,7 @@ where
         loop {
             tokio::select! {
                 _ = pending_opens.join_next(), if !pending_opens.is_empty() => {}
-                Some(message) = party_rx.recv() => {
+                Some(mut message) = party_rx.recv() => {
                     let sender_id = match message.source {
                         ExecutionTransportSource::Party(sender_id) => sender_id,
                         ExecutionTransportSource::Client(client_id) => {
@@ -5511,7 +5511,7 @@ where
                         Ok(true) => continue,
                         Err(error) if stoffel_vm::net::OpenMessageRouter::is_retryable_capacity_error(&error) => {
                             let router = open_message_router.clone();
-                            let spawned = pending_opens.try_spawn(sender_id, async move {
+                            let spawned = message.try_reserve_retry() && pending_opens.try_spawn(sender_id, async move {
                                 let retained = message;
                                 if let Err(error) = router.handle_wire_message(sender_id, &retained.payload).await {
                                     eprintln!("Failed to retry AVSS opening from {sender_id}: {error}");

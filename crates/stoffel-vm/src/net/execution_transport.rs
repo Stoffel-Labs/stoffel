@@ -77,6 +77,7 @@ const CONNECTION_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 /// execution itself remains owned by its explicit registration guard.
 const EXECUTION_INGRESS_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTION_INGRESS_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+const GLOBAL_INGRESS_ITEM_CAPACITY: usize = 4096;
 
 /// A physical client is not useful to the standing node until it proves an
 /// authorized execution route. Keep this short so certificate-valid but idle
@@ -390,6 +391,13 @@ pub struct ExecutionInboundMessage {
     _ingress_lease: ExecutionIngressLease,
 }
 
+impl ExecutionInboundMessage {
+    /// Reserve shared capacity before retaining this message in a retry task.
+    pub fn try_reserve_retry(&mut self) -> bool {
+        self._ingress_lease.try_reserve_retry(self.payload.len())
+    }
+}
+
 /// Retained payload bytes are bounded twice: once for the destination
 /// execution and once across the whole mux. The bounded route channels provide
 /// the first item limit; leases also bound messages retained by downstream retry
@@ -401,16 +409,28 @@ struct IngressAccounting {
     global_client_bytes: Arc<Semaphore>,
     global_items: Arc<Semaphore>,
     global_client_items: Arc<Semaphore>,
+    retry_budget: Arc<RetryBudget>,
+}
+
+#[derive(Debug)]
+struct RetryBudget {
+    items: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
 }
 
 impl IngressAccounting {
     fn new(limits: ExecutionIngressLimits) -> Self {
         Self {
             limits,
-            global_items: Arc::new(Semaphore::new(4096)),
+            global_items: Arc::new(Semaphore::new(GLOBAL_INGRESS_ITEM_CAPACITY)),
             global_client_items: Arc::new(Semaphore::new(2048)),
             global_bytes: Arc::new(Semaphore::new(limits.global_byte_capacity)),
             global_client_bytes: Arc::new(Semaphore::new((limits.global_byte_capacity / 2).max(1))),
+            // Leave most shared ingress capacity available for messages still in flight.
+            retry_budget: Arc::new(RetryBudget {
+                items: Arc::new(Semaphore::new(GLOBAL_INGRESS_ITEM_CAPACITY / 4)),
+                bytes: Arc::new(Semaphore::new((limits.global_byte_capacity / 4).max(1))),
+            }),
         }
     }
 
@@ -452,6 +472,8 @@ impl IngressAccounting {
             _global: global,
             _client: None,
             _global_client: None,
+            retry_budget: self.retry_budget.clone(),
+            retry_permits: None,
         })
     }
 
@@ -472,6 +494,32 @@ struct ExecutionIngressLease {
     _global: OwnedSemaphorePermit,
     _client: Option<OwnedSemaphorePermit>,
     _global_client: Option<OwnedSemaphorePermit>,
+    retry_budget: Arc<RetryBudget>,
+    retry_permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
+impl ExecutionIngressLease {
+    fn try_reserve_retry(&mut self, payload_bytes: usize) -> bool {
+        if self.retry_permits.is_some() {
+            return true;
+        }
+        let Ok(payload_bytes) = u32::try_from(payload_bytes) else {
+            return false;
+        };
+        let Ok(item) = self.retry_budget.items.clone().try_acquire_owned() else {
+            return false;
+        };
+        let Ok(bytes) = self
+            .retry_budget
+            .bytes
+            .clone()
+            .try_acquire_many_owned(payload_bytes)
+        else {
+            return false;
+        };
+        self.retry_permits = Some((item, bytes));
+        true
+    }
 }
 
 /// The three bounded ingress queues owned by one execution.
@@ -1711,6 +1759,64 @@ mod tests {
         drop(inbox.party.recv().await.unwrap());
         assert_eq!(mux.ingress.queued_bytes(), 0);
         mux.route_party_frame(1, &message).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_share_a_byte_budget_across_executions() {
+        let mux = ExecutionTransportMux::new_with_limits(ExecutionIngressLimits {
+            inbox_capacity: 4,
+            execution_byte_capacity: 16,
+            global_byte_capacity: 32,
+        })
+        .unwrap();
+        let mut first = mux.register(execution(5)).unwrap();
+        let mut second = mux.register(execution(6)).unwrap();
+        for id in [execution(5), execution(6)] {
+            mux.route_party_frame(1, &frame(id, ExecutionMessageKind::Mpc, b"12345678"))
+                .unwrap();
+        }
+        let mut retained = first.party.recv().await.unwrap();
+        let mut waiting = second.party.recv().await.unwrap();
+        assert!(retained.try_reserve_retry());
+        assert!(!waiting.try_reserve_retry());
+
+        mux.route_party_frame(
+            1,
+            &frame(execution(6), ExecutionMessageKind::Control, b"ready"),
+        )
+        .unwrap();
+        assert_eq!(second.control.recv().await.unwrap().payload, b"ready");
+
+        drop(retained);
+        assert!(waiting.try_reserve_retry());
+    }
+
+    #[test]
+    fn retries_share_an_item_budget_across_executions() {
+        let retry_capacity = GLOBAL_INGRESS_ITEM_CAPACITY / 4;
+        let mux = ExecutionTransportMux::new(retry_capacity).unwrap();
+        let first_id = execution(5);
+        let second_id = execution(6);
+        let mut first = mux.register(first_id).unwrap();
+        let mut second = mux.register(second_id).unwrap();
+        let first_frame = frame(first_id, ExecutionMessageKind::Mpc, b"a");
+        let second_frame = frame(second_id, ExecutionMessageKind::Mpc, b"b");
+
+        let mut retained = Vec::with_capacity(retry_capacity);
+        for (packet, inbox) in [(&first_frame, &mut first), (&second_frame, &mut second)] {
+            for _ in 0..retry_capacity / 2 {
+                mux.route_party_frame(1, packet).unwrap();
+                let mut message = inbox.party.try_recv().unwrap();
+                assert!(message.try_reserve_retry());
+                retained.push(message);
+            }
+        }
+
+        mux.route_party_frame(1, &second_frame).unwrap();
+        let mut waiting = second.party.try_recv().unwrap();
+        assert!(!waiting.try_reserve_retry());
+        drop(retained.pop());
+        assert!(waiting.try_reserve_retry());
     }
 
     #[test]
