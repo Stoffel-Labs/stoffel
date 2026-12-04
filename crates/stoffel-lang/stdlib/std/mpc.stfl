@@ -525,8 +525,9 @@ builtin object Share:
   def div(share1: Share, share2: Share) -> Share {.builtin.}:
     """Divide one fixed-point share by another.
 
-    Unlike `share / constant`, the divisor stays secret. The quotient keeps
-    the operands' precision.
+    The divisor stays secret, and the quotient keeps the operands'
+    precision. With typed secret fixed-point values, `x / y` uses the
+    same protocol.
 
     Args:
       share1: The secret fixed-point dividend.
@@ -554,6 +555,10 @@ builtin object Share:
     """
   def lt(share1: Share, share2: Share) -> Share {.builtin.}:
     """Compare two shares: `share1 < share2`.
+
+    The infix operators `<`, `>`, `<=` and `>=` return a `secret bool`.
+    With two fixed-point shares, `==` and `!=` compare the encoded
+    values exactly at their shared precision.
 
     Args:
       share1: The left operand, a secret integer or fixed-point share.

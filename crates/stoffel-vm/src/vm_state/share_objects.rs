@@ -1,8 +1,10 @@
 use super::VMState;
 use crate::error::VmResult;
-use crate::mpc_values::avss_object;
 use crate::mpc_values::share_object;
-use stoffel_vm_types::core_types::{ShareData, ShareType, Value};
+use crate::mpc_values::{avss_object, clear_share_input};
+use crate::net::curve::fixed_point_float_to_i64;
+use crate::net::mpc_engine::SecretBinaryOp;
+use stoffel_vm_types::core_types::{ClearShareValue, ShareData, ShareType, Value};
 
 impl VMState {
     pub(crate) fn extract_share_data(&mut self, value: &Value) -> VmResult<(ShareType, ShareData)> {
@@ -41,6 +43,63 @@ impl VMState {
         )?;
 
         Ok((pair.share_type, pair.left_data, pair.right_data))
+    }
+
+    pub(crate) fn extract_secret_binary_operands(
+        &mut self,
+        op: SecretBinaryOp,
+        left: &Value,
+        right: &Value,
+    ) -> VmResult<(ShareType, ShareData, ShareData)> {
+        if op.is_predicate() {
+            let is_clear = |value: &Value| {
+                matches!(
+                    value,
+                    Value::Float(_)
+                        | Value::I8(_)
+                        | Value::I16(_)
+                        | Value::I32(_)
+                        | Value::I64(_)
+                        | Value::U8(_)
+                        | Value::U16(_)
+                        | Value::U32(_)
+                        | Value::U64(_)
+                )
+            };
+            let clear_on_left = is_clear(left);
+            if clear_on_left || is_clear(right) {
+                let (clear, share) = if clear_on_left {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let (ty, data) = self.extract_share_data(share)?;
+                let ShareType::SecretFixedPoint { precision } = ty else {
+                    return Err("A mixed secret comparison requires a fixed-point share".into());
+                };
+                let input = clear_share_input(clear, Some(ty))?;
+                if let ClearShareValue::FixedPoint(value) = input.value() {
+                    let scaled = fixed_point_float_to_i64(precision, value)
+                        .map_err(|err| err.to_string())?;
+                    if precision.total_bits() < i64::BITS as usize {
+                        let bound = 1i64 << (precision.total_bits() - 1);
+                        if !(-bound..bound).contains(&scaled) {
+                            return Err(
+                                "Clear comparison operand is outside the share's fixed-point range"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                let constant = self.input_share_data(input)?;
+                return Ok(if clear_on_left {
+                    (ty, constant, data)
+                } else {
+                    (ty, data, constant)
+                });
+            }
+        }
+        self.extract_matching_share_pair(left, right, op.function_name())
     }
 
     pub(crate) fn extract_homogeneous_share_array(

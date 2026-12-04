@@ -2538,8 +2538,8 @@ async fn test_vm_mesh_matrix_average_fixed_point_integration() {
         // Set preprocessing parameters for this batch
         // OPTIMIZATION: Only generate triples once (first batch) - they're expensive!
         for server in servers.iter_mut() {
-            server.node.params.n_random_shares = batch_size;
-            server.node.params.n_triples = if !triples_generated {
+            server.node.params.extra_demand.random_shares = batch_size;
+            server.node.params.extra_demand.triples = if !triples_generated {
                 triples_needed
             } else {
                 0

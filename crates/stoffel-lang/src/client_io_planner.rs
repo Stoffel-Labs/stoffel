@@ -2347,6 +2347,9 @@ impl<'a> Planner<'a> {
             "Share.from_clear_fixed" => width(1)
                 .zip(width(2))
                 .and_then(|(k, f)| ShareType::try_secret_fixed_point_from_bits(k, f).ok()),
+            "Share.from_clear" if args.first().is_some_and(|v| v.float) => {
+                Some(ShareType::default_secret_fixed_point())
+            }
             "Share.from_clear" => Some(ShareType::default_secret_int()),
             "Share.neg" => first,
             "Share.add_constant" | "Share.add_scalar" | "Share.mul_scalar" => {
@@ -2358,6 +2361,12 @@ impl<'a> Planner<'a> {
                 } else {
                     arithmetic_domain("+", first, args.get(1).and_then(|v| v.share))
                 }
+            }
+            "Share.div" | "Share.lt" | "Share.gt" | "Share.le" | "Share.ge" | "Share.eq" => {
+                first.filter(|&left| args.get(1).and_then(|v| v.share) == Some(left))
+            }
+            "Share._lt" | "Share._gt" | "Share._le" | "Share._ge" | "Share._eq" => {
+                Some(ShareType::boolean())
             }
             "ClientStore.take_share_bool" | "ClientStore.sum_shares_bool" => {
                 Some(ShareType::boolean())

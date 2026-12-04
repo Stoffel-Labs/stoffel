@@ -13,12 +13,19 @@ use stoffel_vm_types::core_types::{ShareType, Value};
 pub(super) fn register(vm: &mut VirtualMachine) -> VirtualMachineResult<()> {
     vm.try_register_mpc_online_foreign_method("Share", "mul", MpcOnlineBuiltin::Mul, share_mul)?;
     for op in SecretBinaryOp::ALL {
-        vm.try_register_mpc_online_foreign_method(
-            "Share",
-            op.method_name(),
-            MpcOnlineBuiltin::SecretBinary(op),
-            move |ctx| share_secret_binary_op(ctx, op),
-        )?;
+        let builtin = MpcOnlineBuiltin::SecretBinary(op);
+        let callback = move |ctx: ForeignFunctionContext<'_>| share_secret_binary_op(ctx, op);
+        if op.is_predicate() {
+            // A source comparison may have its clear operand on the left.
+            vm.try_register_mpc_online_foreign_function(builtin, callback)?;
+        } else {
+            vm.try_register_mpc_online_foreign_method(
+                "Share",
+                op.method_name(),
+                builtin,
+                callback,
+            )?;
+        }
     }
     vm.try_register_mpc_online_foreign_function(MpcOnlineBuiltin::BatchMul, share_batch_mul)?;
     vm.try_register_mpc_online_foreign_method("Share", "open", MpcOnlineBuiltin::Open, share_open)?;
@@ -201,11 +208,11 @@ fn share_secret_binary_op(
             (args.cloned(0)?, args.cloned(1)?)
         };
 
-        ctx.extract_matching_share_pair(&left, &right, function)?
+        ctx.extract_secret_binary_operands(op, &left, &right)?
     };
 
     let result_data = ctx.secret_share_binary_op_data(op, share_type, &left_data, &right_data)?;
-    create_result_share_value(share_type, result_data)
+    create_result_share_value(op.result_type(share_type), result_data)
 }
 
 fn share_batch_mul(mut ctx: ForeignFunctionContext) -> ForeignFunctionCallbackResult<Value> {

@@ -1,0 +1,7 @@
+# run-args: --client-input 0=7.5 --client-input 0=-2.5
+
+def main() -> fix64:
+  var numerator: secret fix64 = ClientStore.take_share_fixed(0, 0)
+  var denominator: secret fix64 = ClientStore.take_share_fixed(0, 1)
+  var quotient: secret fix64 = numerator / denominator
+  return reveal(quotient)

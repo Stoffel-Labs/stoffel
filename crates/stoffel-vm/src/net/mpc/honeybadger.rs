@@ -29,6 +29,8 @@ mod operations;
 mod preprocessing;
 mod reservation;
 mod secret_ops;
+#[cfg(all(test, feature = "hb_itest", feature = "avss_itest"))]
+pub(crate) use secret_ops::run_secret_binary_op;
 #[cfg(test)]
 mod tests;
 pub use config::{HoneyBadgerEngineConfig, HoneyBadgerPreprocessingConfig};
