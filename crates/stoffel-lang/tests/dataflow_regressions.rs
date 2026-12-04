@@ -406,3 +406,115 @@ fn named_default_and_variadic_arguments_keep_dataflow_facts() {
     accepts("object P:\n  x: int64\ndef init(value: int64, p: P):\n  p.x = value\ndef main() -> int64:\n  var p: P\n  init(p: p, value: 11)\n  return p.x\n");
     rejects("object P:\n  x: int64\ndef consume(*ps: P):\n  print(ps)\ndef main():\n  var p: P\n  consume(p)\n", "p.x");
 }
+
+#[test]
+fn secret_fixed_point_operators_use_share_calls_at_every_optimization_level() {
+    use stoffel_vm_types::instructions::Instruction;
+
+    let source = r#"
+def main(x: secret fix32, y: secret fix32):
+  var q = x / y
+  MpcOutput.send_to_client(0, q)
+  MpcOutput.send_to_client(0, q < y)
+  MpcOutput.send_to_client(0, 3.0 > q)
+  MpcOutput.send_to_client(0, q <= y)
+  MpcOutput.send_to_client(0, q >= y)
+  MpcOutput.send_to_client(0, q == y)
+  MpcOutput.send_to_client(0, q != y)
+  MpcOutput.send_to_client(0, q / 2.0)
+"#;
+    let fixed = ShareType::secret_fixed_point_from_bits(32, 16);
+    let bit = ShareType::boolean();
+    outputs(source, &[fixed, bit, bit, bit, bit, bit, bit, fixed]);
+    for level in 0..=3 {
+        let program = compile(source, "fixed.stfl", &options(level)).unwrap();
+        let mut calls = Vec::new();
+        let mut public_divisions = 0;
+        for instruction in std::iter::once(&program.main_chunk)
+            .chain(program.function_chunks.values())
+            .flat_map(|c| &c.instructions)
+        {
+            match instruction {
+                Instruction::CALL(name) => calls.push(name.as_str()),
+                Instruction::DIV(..) => public_divisions += 1,
+                Instruction::CMP(..) => panic!("O{level}: secret comparison reached CMP"),
+                _ => {}
+            }
+        }
+        for expected in [
+            "Share.div",
+            "Share._lt",
+            "Share._gt",
+            "Share._le",
+            "Share._ge",
+            "Share._eq",
+        ] {
+            assert!(calls.contains(&expected), "O{level}: missing {expected}");
+        }
+        assert_eq!(public_divisions, 1, "O{level}");
+        let demand = program.client_io_manifest.preprocessing_demand;
+        assert!(demand.dynamic, "O{level}");
+        assert_eq!((demand.prandbits, demand.prandints), (16, 1), "O{level}");
+    }
+}
+
+#[test]
+fn explicit_share_builtins_preserve_actual_result_domains() {
+    let source = r#"
+def compare(x: Share, y: Share) -> Share:
+  return Share.le(x, y)
+
+def main():
+  var x: secret fix64 = Share.from_clear_fixed(7.5, 40, 12)
+  var y: secret fix64 = Share.from_clear_fixed(2.5, 40, 12)
+  var q = x.div(y)
+  MpcOutput.send_to_client(0, q)
+  MpcOutput.send_to_client(0, compare(q, x))
+  MpcOutput.send_to_client(0, q / 2.0)
+  MpcOutput.send_to_client(0, Share.div(Share.from_clear(7.5), Share.from_clear(2.5)))
+  var default_q = Share.from_clear(7.5) / Share.from_clear(2.5)
+  MpcOutput.send_to_client(0, default_q)
+  var a = Share.from_clear_uint(200, 8)
+  var b = Share.from_clear_uint(255, 8)
+  MpcOutput.send_to_client(0, Share.eq(a, b))
+  MpcOutput.send_to_client(0, a < b)
+"#;
+    let custom = ShareType::secret_fixed_point_from_bits(40, 12);
+    outputs(
+        source,
+        &[
+            custom,
+            custom,
+            custom,
+            ShareType::default_secret_fixed_point(),
+            ShareType::default_secret_fixed_point(),
+            ShareType::secret_uint(8),
+            ShareType::boolean(),
+        ],
+    );
+}
+
+#[test]
+fn secret_binary_operations_reject_invalid_types_and_secret_branching() {
+    for (expression, expected) in [
+        ("x / n", "requires fixed-point shares"),
+        ("n / x", "requires fixed-point shares"),
+        ("x / y", "requires matching share types"),
+        ("x < y", "requires matching numeric shares"),
+        ("Share.eq(x, x)", "requires integer shares"),
+        ("Share.lt(x, n)", "requires matching share types"),
+    ] {
+        rejects(
+            &format!("def main(x: secret fix32, y: secret fix64, n: secret int64):\n  var result = {expression}\n"),
+            expected,
+        );
+    }
+    rejects(
+        "def main(x: secret fix64, y: secret fix64):\n  if x < y:\n    return\n",
+        "secret condition",
+    );
+    rejects(
+        "def main(x: Share, y: Share):\n  while x == y:\n    return\n",
+        "secret condition",
+    );
+}
