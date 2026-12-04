@@ -933,8 +933,24 @@ impl<'a> Planner<'a> {
             AstNode::FunctionCall {
                 function,
                 arguments,
+                resolved_return_type,
                 ..
-            } => self.eval_function_call(function, arguments, env, demand, call_stack),
+            } => {
+                let mut value =
+                    self.eval_function_call(function, arguments, env, demand, call_stack);
+                if matches!(function.as_ref(), AstNode::Identifier(name, _) if name == "Share.from_clear")
+                    && resolved_return_type.as_ref().is_some_and(|ty| {
+                        ty.is_secret()
+                            && matches!(
+                                ty.underlying_type(),
+                                crate::symbol_table::SymbolType::Fixed { .. }
+                            )
+                    })
+                {
+                    value.frac_bits = Some(DEFAULT_FIXED_POINT_FRACTIONAL_BITS);
+                }
+                value
+            }
             AstNode::IndexAccess { base, index, .. } => {
                 let base = self.eval_expr(base, env, demand, call_stack);
                 self.eval_expr(index, env, demand, call_stack);
@@ -1125,6 +1141,23 @@ impl<'a> Planner<'a> {
                 }
                 AbstractValue {
                     frac_bits,
+                    ..AbstractValue::secret()
+                }
+            }
+            // These one-shot protocols provision their own width-specific
+            // material, including PreMulC bundles that the manifest cannot express.
+            "Share.div" | "Share.lt" | "Share.gt" | "Share.le" | "Share.ge" | "Share.eq"
+            | "Share._lt" | "Share._gt" | "Share._le" | "Share._ge" | "Share._eq" => {
+                demand.dynamic = true;
+                AbstractValue {
+                    frac_bits: match name.as_str() {
+                        "Share.div" => Some(
+                            fixed_frac_bits(&arg_values)
+                                .unwrap_or(DEFAULT_FIXED_POINT_FRACTIONAL_BITS),
+                        ),
+                        name if name.starts_with("Share._") => None,
+                        _ => fixed_frac_bits(&arg_values),
+                    },
                     ..AbstractValue::secret()
                 }
             }

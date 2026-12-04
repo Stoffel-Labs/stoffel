@@ -696,6 +696,13 @@ pub(crate) trait ForeignShareObjectServices {
         context: &'static str,
     ) -> VmResult<(ShareType, ShareData, ShareData)>;
 
+    fn extract_secret_binary_operands(
+        &mut self,
+        op: SecretBinaryOp,
+        left: &Value,
+        right: &Value,
+    ) -> VmResult<(ShareType, ShareData, ShareData)>;
+
     fn extract_homogeneous_share_array(
         &mut self,
         value: &Value,
@@ -730,6 +737,15 @@ impl ForeignShareObjectServices for VMState {
         context: &'static str,
     ) -> VmResult<(ShareType, ShareData, ShareData)> {
         VMState::extract_matching_share_pair(self, left, right, context)
+    }
+
+    fn extract_secret_binary_operands(
+        &mut self,
+        op: SecretBinaryOp,
+        left: &Value,
+        right: &Value,
+    ) -> VmResult<(ShareType, ShareData, ShareData)> {
+        VMState::extract_secret_binary_operands(self, op, left, right)
     }
 
     fn extract_homogeneous_share_array(

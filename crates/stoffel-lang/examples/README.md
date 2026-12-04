@@ -33,6 +33,7 @@ example folder has a `main.stfl` source file and a short README.
 - `mpc_secret_exponentiation`: `base^e` with a secret exponent via oblivious square-and-multiply.
 - `mpc_sorting_network`: data-oblivious sort via a fixed compare-and-swap network, plus median.
 - `mpc_secure_division`: integer division by a secret divisor via comparison-based long division.
+- `mpc_secret_fixed_division`: native `secret fix64` division on client inputs, with only the quotient opened.
 - `mpc_aes128_circuit`: AES-128 block encryption built from `secret bool` circuit gates.
 - `mpc_sha256_client_io`: fixed-length SHA-256 over a secret 32-byte client input, with client-only digest reconstruction.
 - `mpc_client_federated_average`: client-provided secret inputs via `ClientStore`.

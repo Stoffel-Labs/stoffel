@@ -559,7 +559,7 @@ impl VMState {
                 let left = args.cloned(0)?;
                 let right = args.cloned(1)?;
                 let (share_type, left_data, right_data) =
-                    self.extract_matching_share_pair(&left, &right, op.function_name())?;
+                    self.extract_secret_binary_operands(op, &left, &right)?;
                 ensure_matching_share_data_format(op.function_name(), &left_data, &right_data)?;
                 Ok(PendingMpcBuiltinOperation::SecretBinary {
                     op,
