@@ -1,3 +1,4 @@
+pub mod cohort_trust;
 pub mod local_runner;
 pub mod returned_share;
 pub mod standing_admit;

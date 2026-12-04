@@ -1,3 +1,4 @@
+use crate::cohort_trust::CohortTrust;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -1188,7 +1189,8 @@ pub(crate) async fn run_honeybadger_offchain_client(
         );
         phase = "coordinator connection";
         let mut coord: OffChainCoordinatorClient<Fr, RobustShare<Fr>> =
-            OffChainCoordinatorClient::start_rpc_client_for_execution(
+            // Local runner servers are loopback-only with self-signed certificates.
+            OffChainCoordinatorClient::start_rpc_client_for_execution_with_server_identity(
                 "127.0.0.1",
                 coord_port,
                 threshold as u64,
@@ -1197,6 +1199,7 @@ pub(crate) async fn run_honeybadger_offchain_client(
                 CoordinatorExecutionId::from_bytes(*execution_id.as_bytes()),
                 client.cert_der.clone(),
                 std::fs::read(&client.key_path)?,
+                CohortTrust::DevSelfSigned,
             )
             .await?;
         if client.associate_slot {
@@ -1231,13 +1234,14 @@ pub(crate) async fn run_honeybadger_offchain_client(
                 .map(|addr| (addr.ip().to_string(), addr.port()))
                 .collect::<Vec<_>>();
             let node_rpc: OffChainNodeRPCClient<Fr, RobustShare<Fr>> =
-                OffChainNodeRPCClient::start_rpc_client_for_execution(
+                OffChainNodeRPCClient::start_rpc_client_for_execution_with_server_identity(
                     parties,
                     threshold,
                     rpc_addrs,
                     CoordinatorExecutionId::from_bytes(*execution_id.as_bytes()),
                     client.cert_der,
                     std::fs::read(&client.key_path)?,
+                    CohortTrust::DevSelfSigned,
                 )
                 .await?;
 
@@ -1369,7 +1373,8 @@ where
             .collect::<LocalCoordinatorRunnerResult<Vec<_>>>()?;
         phase = "coordinator connection";
         let mut coord: OffChainCoordinatorClient<F, FeldmanShamirShare<F, G>> =
-            OffChainCoordinatorClient::start_rpc_client_for_execution(
+            // Local runner servers are loopback-only with self-signed certificates.
+            OffChainCoordinatorClient::start_rpc_client_for_execution_with_server_identity(
                 "127.0.0.1",
                 coord_port,
                 threshold as u64,
@@ -1378,6 +1383,7 @@ where
                 CoordinatorExecutionId::from_bytes(*execution_id.as_bytes()),
                 client.cert_der.clone(),
                 std::fs::read(&client.key_path)?,
+                CohortTrust::DevSelfSigned,
             )
             .await?;
         if client.associate_slot {
@@ -1409,13 +1415,14 @@ where
                 .map(|addr| (addr.ip().to_string(), addr.port()))
                 .collect::<Vec<_>>();
             let node_rpc: OffChainNodeRPCClient<F, FeldmanShamirShare<F, G>> =
-                OffChainNodeRPCClient::start_rpc_client_for_execution(
+                OffChainNodeRPCClient::start_rpc_client_for_execution_with_server_identity(
                     parties,
                     threshold,
                     rpc_addrs,
                     CoordinatorExecutionId::from_bytes(*execution_id.as_bytes()),
                     client.cert_der,
                     std::fs::read(&client.key_path)?,
+                    CohortTrust::DevSelfSigned,
                 )
                 .await?;
 

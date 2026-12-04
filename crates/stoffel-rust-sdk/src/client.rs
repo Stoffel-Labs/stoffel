@@ -14,10 +14,13 @@ use std::time::Duration;
 
 use ark_bls12_381::Fr;
 use ark_ff::PrimeField;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use stoffel_mpc_coordinator_off_chain::{
     node_rpc::NodeRPCClient as OffChainNodeRPCClient, OffChainCoordinatorClient,
 };
+use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{Coordinator as _, ExecutionId};
 use stoffel_vm_types::core_types::ShareType;
 use stoffelmpc_mpc::common::share::feldman::FeldmanShamirShare;
@@ -321,6 +324,53 @@ impl ClientBuilder {
     }
 }
 
+/// How an off-chain client authenticates the coordinator and MPC node RPC servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CohortServerIdentity {
+    /// Server certificates must chain to this pinned cohort CA root (DER) and name the dialed
+    /// address. Rotating server leaves under the same root needs no client change.
+    PinnedRoot { ca_root_der: Vec<u8> },
+    /// Accept any self-signed server certificate. Verifies nothing; local development only.
+    DevSelfSigned,
+}
+
+impl CohortServerIdentity {
+    fn mode(&self) -> CohortTrust {
+        match self {
+            Self::PinnedRoot { ca_root_der } => {
+                CohortTrust::PinnedRoot(CertificateDer::from(ca_root_der.clone()))
+            }
+            Self::DevSelfSigned => CohortTrust::DevSelfSigned,
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Parses a CA root certificate given as PEM (`-----BEGIN CERTIFICATE-----`) or raw DER.
+fn parse_cohort_ca_root(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("cohort CA root certificate is empty".to_owned());
+    }
+    if bytes.trim_ascii_start().starts_with(b"-----BEGIN") {
+        CertificateDer::from_pem_slice(bytes)
+            .map(|der| der.to_vec())
+            .map_err(|error| format!("invalid PEM cohort CA root certificate: {error}"))
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OffChainClientConfig {
     /// Execution namespace shared by the coordinator, MPC nodes, and clients.
@@ -338,6 +388,10 @@ pub struct OffChainClientConfig {
     pub node_rpc_addresses: Vec<String>,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
+    /// How to authenticate the coordinator and node servers. `None` is accepted only when every
+    /// endpoint is loopback (and then means [`CohortServerIdentity::DevSelfSigned`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_identity: Option<CohortServerIdentity>,
     pub output_count: u64,
     pub input_types: Vec<ShareType>,
     pub output_types: Vec<ShareType>,
@@ -391,6 +445,7 @@ impl OffChainClientConfig {
                 "off-chain client IO requires a client key DER".to_owned(),
             ));
         }
+        self.server_identity_mode()?;
         if self.timeout.is_zero() {
             return Err(Error::Configuration(
                 "off-chain client IO timeout must be greater than zero".to_owned(),
@@ -404,6 +459,40 @@ impl OffChainClientConfig {
             )));
         }
         Ok(())
+    }
+
+    /// Resolves how the coordinator and node servers are authenticated.
+    ///
+    /// Without an explicit [`CohortServerIdentity`], only loopback-only deployments are allowed
+    /// (as `DevSelfSigned`); a remote deployment never silently accepts unauthenticated servers.
+    fn server_identity_mode(&self) -> Result<CohortTrust> {
+        if let Some(identity) = &self.server_identity {
+            if let CohortServerIdentity::PinnedRoot { ca_root_der } = identity {
+                if ca_root_der.is_empty() {
+                    return Err(Error::Configuration(
+                        "off-chain cohort CA root certificate must not be empty".to_owned(),
+                    ));
+                }
+            }
+            return Ok(identity.mode());
+        }
+        let node_hosts = self
+            .node_rpc_addresses
+            .iter()
+            .filter_map(|address| address.parse::<SocketAddr>().ok())
+            .map(|address| address.ip().to_string())
+            .collect::<Vec<_>>();
+        match std::iter::once(self.coordinator_host.as_str())
+            .chain(node_hosts.iter().map(String::as_str))
+            .find(|host| !is_loopback_host(host))
+        {
+            None => Ok(CohortTrust::DevSelfSigned),
+            Some(remote) => Err(Error::Configuration(format!(
+                "off-chain client IO to non-loopback endpoint '{remote}' requires a pinned cohort \
+                 CA root (cohort_ca_root_*) to authenticate the servers, or \
+                 allow_self_signed_cohort() for local development only"
+            ))),
+        }
     }
 
     fn node_rpc_endpoints(&self) -> Result<Vec<(String, u16)>> {
@@ -433,6 +522,8 @@ pub struct OffChainClientConfigBuilder {
     node_rpc_addresses: Vec<String>,
     cert_der: Option<Vec<u8>>,
     key_der: Option<Vec<u8>>,
+    cohort_ca_root_der: Option<Vec<u8>>,
+    allow_self_signed_cohort: bool,
     output_count: u64,
     input_types: Vec<ShareType>,
     output_types: Vec<ShareType>,
@@ -536,6 +627,33 @@ impl OffChainClientConfigBuilder {
         self
     }
 
+    /// Pin the cohort CA root (DER): coordinator and node servers must present certificates
+    /// issued under it that name the dialed address.
+    pub fn cohort_ca_root_der(mut self, ca_root_der: Vec<u8>) -> Self {
+        self.cohort_ca_root_der = Some(ca_root_der);
+        self
+    }
+
+    /// Pin the cohort CA root from a certificate file (PEM or DER).
+    pub fn cohort_ca_root_file(mut self, path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        match std::fs::read(path)
+            .map_err(|error| format!("read cohort CA root {}: {error}", path.display()))
+            .and_then(|bytes| parse_cohort_ca_root(&bytes))
+        {
+            Ok(der) => self.cohort_ca_root_der = Some(der),
+            Err(error) => self.config_error = Some(error),
+        }
+        self
+    }
+
+    /// Accept any self-signed coordinator/node server certificate. Verifies nothing about the
+    /// servers' identity: local development only. Implied when every endpoint is loopback.
+    pub fn allow_self_signed_cohort(mut self) -> Self {
+        self.allow_self_signed_cohort = true;
+        self
+    }
+
     pub fn output_count(mut self, output_count: u64) -> Self {
         self.output_count = output_count;
         self
@@ -567,6 +685,17 @@ impl OffChainClientConfigBuilder {
         if let Some(error) = self.config_error {
             return Err(Error::Io(std::io::Error::other(error)));
         }
+        let server_identity = match (self.cohort_ca_root_der, self.allow_self_signed_cohort) {
+            (Some(_), true) => {
+                return Err(Error::Configuration(
+                    "cohort_ca_root_* and allow_self_signed_cohort() are mutually exclusive"
+                        .to_owned(),
+                ))
+            }
+            (Some(ca_root_der), false) => Some(CohortServerIdentity::PinnedRoot { ca_root_der }),
+            (None, true) => Some(CohortServerIdentity::DevSelfSigned),
+            (None, false) => None,
+        };
         let config = OffChainClientConfig {
             execution_id: self.execution_id.ok_or_else(|| {
                 Error::Configuration("off-chain execution ID is required".to_owned())
@@ -590,6 +719,7 @@ impl OffChainClientConfigBuilder {
             key_der: self.key_der.ok_or_else(|| {
                 Error::Configuration("off-chain client key DER is required".to_owned())
             })?,
+            server_identity,
             output_count: self.output_count,
             input_types: self.input_types,
             output_types: self.output_types,
@@ -615,6 +745,8 @@ impl Default for OffChainClientConfigBuilder {
             node_rpc_addresses: Vec::new(),
             cert_der: None,
             key_der: None,
+            cohort_ca_root_der: None,
+            allow_self_signed_cohort: false,
             output_count: 0,
             input_types: Vec::new(),
             output_types: Vec::new(),
@@ -1199,18 +1331,21 @@ where
     F: stoffel_vm::net::curve::SupportedMpcField,
     S: stoffel_mpc_coordinator_shared::ShareBound<F, ValueType = F>,
 {
+    let server_identity = config.server_identity_mode()?;
     tokio::time::timeout(config.timeout, async {
-        let coord = OffChainCoordinatorClient::<F, S>::start_rpc_client_for_execution(
-            &config.coordinator_host,
-            config.coordinator_port,
-            config.threshold as u64,
-            config.parties as u64,
-            config.output_count,
-            config.execution_id,
-            config.cert_der.clone(),
-            config.key_der.clone(),
-        )
-        .await?;
+        let coord =
+            OffChainCoordinatorClient::<F, S>::start_rpc_client_for_execution_with_server_identity(
+                &config.coordinator_host,
+                config.coordinator_port,
+                config.threshold as u64,
+                config.parties as u64,
+                config.output_count,
+                config.execution_id,
+                config.cert_der.clone(),
+                config.key_der.clone(),
+                server_identity.clone(),
+            )
+            .await?;
         if config.input_types.len() != inputs.len() {
             return Err(Error::InvalidInput(format!(
                 "off-chain client config for slot {} has {} input type(s), got {} input value(s)",
@@ -1226,15 +1361,17 @@ where
         if !reserved_indices.is_empty() {
             coord.reserve_mask_indices(&reserved_indices).await?;
         }
-        let node_rpc = OffChainNodeRPCClient::<F, S>::start_rpc_client_for_execution(
-            config.parties,
-            config.threshold,
-            config.node_rpc_endpoints()?,
-            config.execution_id,
-            config.cert_der.clone(),
-            config.key_der.clone(),
-        )
-        .await?;
+        let node_rpc =
+            OffChainNodeRPCClient::<F, S>::start_rpc_client_for_execution_with_server_identity(
+                config.parties,
+                config.threshold,
+                config.node_rpc_endpoints()?,
+                config.execution_id,
+                config.cert_der.clone(),
+                config.key_der.clone(),
+                server_identity,
+            )
+            .await?;
         let masks = node_rpc
             .receive_assigned_masks(config.input_start_index, inputs.len() as u64)
             .await?;
