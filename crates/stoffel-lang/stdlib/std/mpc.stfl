@@ -522,6 +522,153 @@ builtin object Share:
       a random integer for probabilistic truncation, which adds rounds.
       Independent multiplications are cheaper as one `Share.batch_mul`.
     """
+  def div(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Divide one fixed-point share by another.
+
+    The divisor stays secret, and the quotient keeps the operands'
+    precision. With typed secret fixed-point values, `x / y` uses the
+    same protocol.
+
+    Args:
+      share1: The secret fixed-point dividend.
+      share2: The secret fixed-point divisor; must have the same precision
+        as `share1`.
+
+    Returns:
+      A fixed-point share of `share1 / share2`. The value is meaningless when
+      the divisor is zero; no error is raised, because that would reveal it.
+
+    Raises:
+      An error if the operands are not fixed-point shares of the same
+      precision, no MPC engine is ready, the backend is not HoneyBadger, or
+      the session is a standing session.
+
+    Examples:
+      var q = Share.div(Share.from_clear(7.5), Share.from_clear(2.5))
+      var value: float = Share.open_fixed(q)
+
+    MPC:
+      Interactive: Catrina's FXDiv, a reciprocal approximation refined by
+      Goldschmidt iterations with probabilistic truncation. Consumes Beaver triples,
+      random bits, random integers and PreMulC bundles, which are generated
+      in batches on first use. Nothing about the operands is revealed.
+    """
+  def lt(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Compare two shares: `share1 < share2`.
+
+    The infix operators `<`, `>`, `<=` and `>=` return a `secret bool`.
+    With two fixed-point shares, `==` and `!=` compare the encoded
+    values exactly at their shared precision.
+
+    Args:
+      share1: The left operand, a secret integer or fixed-point share.
+      share2: The right operand; must have the same share type as `share1`.
+
+    Returns:
+      A secret 0/1 result with the operands' share type: `0` or `1` for
+      integer shares and `0.0` or `1.0` for fixed-point shares.
+
+    Raises:
+      An error if the share types differ, the shares are field shares, no
+      MPC engine is ready, the backend is not HoneyBadger, or the session is
+      a standing session.
+
+    Examples:
+      var lower = Share.lt(Share.from_clear(3), Share.from_clear(5))
+      var is_lower: int64 = Share.open(lower)
+
+    MPC:
+      Interactive: a sign test (LTZ) on the difference, one bit wider than
+      the operands. Consumes Beaver triples, random bits, random integers and
+      a PreMulC bundle, which are generated in batches on first use. Neither
+      operand nor the result is revealed.
+    """
+  def gt(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Compare two shares: `share1 > share2`.
+
+    Args:
+      share1: The left operand, a secret integer or fixed-point share.
+      share2: The right operand; must have the same share type as `share1`.
+
+    Returns:
+      A secret 0/1 result with the operands' share type, as for `Share.lt`.
+
+    Raises:
+      The same errors as `Share.lt`.
+
+    Examples:
+      var higher = Share.gt(Share.from_clear(3), Share.from_clear(5))
+      var is_higher: int64 = Share.open(higher)
+
+    MPC:
+      Interactive: one sign test on the difference, as for `Share.lt`.
+    """
+  def le(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Compare two shares: `share1 <= share2`.
+
+    Args:
+      share1: The left operand, a secret integer or fixed-point share.
+      share2: The right operand; must have the same share type as `share1`.
+
+    Returns:
+      A secret 0/1 result with the operands' share type, as for `Share.lt`.
+
+    Raises:
+      The same errors as `Share.lt`.
+
+    Examples:
+      var at_most = Share.le(Share.from_clear(5), Share.from_clear(5))
+      var is_at_most: int64 = Share.open(at_most)
+
+    MPC:
+      Interactive: one sign test on the difference, as for `Share.lt`.
+    """
+  def ge(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Compare two shares: `share1 >= share2`.
+
+    Args:
+      share1: The left operand, a secret integer or fixed-point share.
+      share2: The right operand; must have the same share type as `share1`.
+
+    Returns:
+      A secret 0/1 result with the operands' share type, as for `Share.lt`.
+
+    Raises:
+      The same errors as `Share.lt`.
+
+    Examples:
+      var at_least = Share.ge(Share.from_clear(5), Share.from_clear(3))
+      var is_at_least: int64 = Share.open(at_least)
+
+    MPC:
+      Interactive: one sign test on the difference, as for `Share.lt`.
+    """
+  def eq(share1: Share, share2: Share) -> Share {.builtin.}:
+    """Test two integer shares for equality: `share1 == share2`.
+
+    Args:
+      share1: The left operand, a secret signed or unsigned integer share.
+      share2: The right operand; must have the same share type as `share1`.
+
+    Returns:
+      A secret integer share of `1` if the operands are equal and `0`
+      otherwise, with the operands' share type.
+
+    Raises:
+      An error if the share types differ, the shares are fixed-point or field
+      shares, no MPC engine is ready, the backend is not HoneyBadger, or the
+      session is a standing session.
+
+    Examples:
+      var same = Share.eq(Share.from_clear(4), Share.from_clear(4))
+      var is_same: int64 = Share.open(same)
+
+    MPC:
+      Interactive: a zero test (EQZ) on the difference. Consumes Beaver
+      triples, random bits, random integers and `[r]/[r^-1]` pairs, which
+      are generated in batches on first use. Neither operand nor the result
+      is revealed.
+    """
   def batch_mul(lefts: list[Share], rights: list[Share]) -> list[Share] {.builtin.}:
     """Multiply two lists of shares element by element in one batch.
 

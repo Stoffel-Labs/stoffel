@@ -676,6 +676,74 @@ impl<'a> SemanticAnalyzer<'a> {
         ty.is_secret() || Self::is_share_alias_type(ty)
     }
 
+    fn secret_binary_call(
+        name: &str,
+        left: AstNode,
+        right: AstNode,
+        result: SymbolType,
+        location: SourceLocation,
+    ) -> (AstNode, SymbolType) {
+        (
+            AstNode::FunctionCall {
+                function: Box::new(AstNode::Identifier(name.to_string(), location.clone())),
+                arguments: vec![left, right],
+                location,
+                resolved_return_type: Some(result.clone()),
+            },
+            result,
+        )
+    }
+
+    fn is_fixed(ty: &SymbolType) -> bool {
+        matches!(ty.underlying_type(), SymbolType::Fixed { .. })
+    }
+
+    fn is_secret_binary_builtin(name: &str) -> bool {
+        matches!(
+            name,
+            "Share.div" | "Share.lt" | "Share.gt" | "Share.le" | "Share.ge" | "Share.eq"
+        )
+    }
+
+    fn secret_binary_result(
+        name: &str,
+        left: &SymbolType,
+        right: &SymbolType,
+    ) -> Result<SymbolType, String> {
+        let valid = |ty: &SymbolType| {
+            Self::is_share_alias_type(ty)
+                || *ty == SymbolType::Unknown
+                || ty.is_secret()
+                    && match name {
+                        "Share.div" => Self::is_fixed(ty),
+                        "Share.eq" => ty.is_integer() || ty.underlying_type() == &SymbolType::Bool,
+                        _ => Self::is_fixed(ty) || ty.is_integer(),
+                    }
+        };
+        if !valid(left) || !valid(right) {
+            let expected = match name {
+                "Share.div" => "fixed-point shares",
+                "Share.eq" => "integer shares",
+                _ => "integer or fixed-point shares",
+            };
+            return Err(format!(
+                "'{name}' requires {expected}, found '{left}' and '{right}'"
+            ));
+        }
+        if left.is_secret() && right.is_secret() && left != right {
+            return Err(format!(
+                "'{name}' requires matching share types, found '{left}' and '{right}'"
+            ));
+        }
+        Ok(if left.is_secret() {
+            left.clone()
+        } else if right.is_secret() {
+            right.clone()
+        } else {
+            SymbolType::Object("Share".to_string())
+        })
+    }
+
     fn builtin_parameter_info_to_call_parameter(info: &BuiltinParameterInfo) -> CallParameterInfo {
         CallParameterInfo {
             ty: info.ty.clone(),
@@ -2509,7 +2577,16 @@ impl<'a> SemanticAnalyzer<'a> {
             } => {
                 let left_type = self.inference_expr_type(left, env);
                 let right_type = self.inference_expr_type(right, env);
-                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "in") {
+                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    return if Self::is_secret_or_share_value(&left_type)
+                        || Self::is_secret_or_share_value(&right_type)
+                    {
+                        SymbolType::Bool.with_secret_modifier()
+                    } else {
+                        SymbolType::Bool
+                    };
+                }
+                if op == "in" {
                     return SymbolType::Bool;
                 }
                 if op == "*"
@@ -4771,7 +4848,11 @@ impl<'a> SemanticAnalyzer<'a> {
                                     .symbol_table
                                     .lookup_builtin_method(obj_name, method_name)
                                 {
-                                    let call_name = if crate::builtin_registry::builtin_registry()
+                                    let call_name = if Self::is_secret_binary_builtin(
+                                        &method_info.qualified_name,
+                                    ) {
+                                        method_info.qualified_name.clone()
+                                    } else if crate::builtin_registry::builtin_registry()
                                         .is_receiver_bound_method(obj_name, method_name)
                                     {
                                         method_name.to_string()
@@ -4829,7 +4910,13 @@ impl<'a> SemanticAnalyzer<'a> {
                                     .lookup_builtin_method_for_receiver(receiver_type, name)
                                 {
                                     (
-                                        name.clone(),
+                                        if Self::is_secret_binary_builtin(
+                                            &method_info.qualified_name,
+                                        ) {
+                                            method_info.qualified_name.clone()
+                                        } else {
+                                            name.clone()
+                                        },
                                         method_info.parameters.clone(),
                                         method_info.return_type.clone(),
                                         true,
@@ -5023,6 +5110,13 @@ impl<'a> SemanticAnalyzer<'a> {
                         is_variadic: false,
                     }];
                 }
+                // The VM constructs a default fixed-point share from a clear real value.
+                let from_clear_fixed = is_builtin_call
+                    && function_name == "Share.from_clear"
+                    && matches!(argument_types.as_slice(), [ty] if !ty.is_secret() && Self::is_clear_real_type(ty));
+                if from_clear_fixed {
+                    call_parameters[0].ty = argument_types[0].clone();
+                }
                 let min_args = Self::minimum_argument_count(&call_parameters);
                 let has_variadic = Self::has_variadic_parameter(&call_parameters);
                 let max_args = if has_variadic {
@@ -5148,6 +5242,26 @@ impl<'a> SemanticAnalyzer<'a> {
                 };
                 let resolved_return_type =
                     Self::substitute_type_vars(&return_type, &generic_bindings);
+                let resolved_return_type = if is_builtin_call
+                    && Self::is_secret_binary_builtin(&function_name)
+                {
+                    match Self::secret_binary_result(
+                        &function_name,
+                        &argument_types[0],
+                        &argument_types[1],
+                    ) {
+                        Ok(ty) => ty,
+                        Err(message) => {
+                            self.error_reporter
+                                .add_error(CompilerError::type_error(message, location.clone()));
+                            return Err(());
+                        }
+                    }
+                } else if from_clear_fixed {
+                    SymbolType::Fixed { bits: 64 }.with_secret_modifier()
+                } else {
+                    resolved_return_type
+                };
                 let resolved_return_type = if function_name == "Share.random"
                     && contextual_return_type
                         .as_ref()
@@ -5337,6 +5451,85 @@ impl<'a> SemanticAnalyzer<'a> {
                 let is_cmp = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
 
                 if is_cmp {
+                    let left_share = Self::is_secret_or_share_value(&left_ty);
+                    let right_share = Self::is_secret_or_share_value(&right_ty);
+                    if left_share || right_share {
+                        let equality = matches!(op.as_str(), "==" | "!=");
+                        let left_bool = left_ty.underlying_type() == &SymbolType::Bool;
+                        let right_bool = right_ty.underlying_type() == &SymbolType::Bool;
+                        let result = SymbolType::Bool.with_secret_modifier();
+                        let compared = if equality && left_bool && right_bool {
+                            AstNode::BinaryOperation {
+                                op: "xor".to_string(),
+                                left: Box::new(checked_left),
+                                right: Box::new(checked_right),
+                                location: location.clone(),
+                            }
+                        } else {
+                            let numeric_share = |ty: &SymbolType| {
+                                Self::is_share_alias_type(ty)
+                                    || Self::is_fixed(ty)
+                                    || ty.is_integer()
+                            };
+                            let matching_shares = left_share
+                                && right_share
+                                && numeric_share(&left_ty)
+                                && numeric_share(&right_ty)
+                                && (left_ty == right_ty
+                                    || Self::is_share_alias_type(&left_ty)
+                                    || Self::is_share_alias_type(&right_ty));
+                            let fixed_and_clear = |share: &SymbolType, clear: &SymbolType| {
+                                share.is_secret()
+                                    && Self::is_fixed(share)
+                                    && !clear.is_secret()
+                                    && Self::is_clear_numeric_type(clear)
+                            };
+                            if !matching_shares
+                                && !fixed_and_clear(&left_ty, &right_ty)
+                                && !fixed_and_clear(&right_ty, &left_ty)
+                            {
+                                self.error_reporter.add_error(CompilerError::type_error(
+                                    format!(
+                                        "Secret comparison '{op}' requires matching numeric shares or a fixed-point share and a clear number, found '{left_ty}' and '{right_ty}'"
+                                    ),
+                                    location,
+                                ));
+                                return Err(());
+                            }
+                            let builtin = match op.as_str() {
+                                "<" => "Share._lt",
+                                ">" => "Share._gt",
+                                "<=" => "Share._le",
+                                ">=" => "Share._ge",
+                                _ => "Share._eq",
+                            };
+                            Self::secret_binary_call(
+                                builtin,
+                                checked_left,
+                                checked_right,
+                                result.clone(),
+                                location.clone(),
+                            )
+                            .0
+                        };
+                        let negate = if left_bool && right_bool {
+                            op == "=="
+                        } else {
+                            op == "!="
+                        };
+                        return Ok((
+                            if negate {
+                                AstNode::UnaryOperation {
+                                    op: "not".to_string(),
+                                    operand: Box::new(compared),
+                                    location,
+                                }
+                            } else {
+                                compared
+                            },
+                            result,
+                        ));
+                    }
                     // Validate operand types. Equality also supports booleans.
                     let l_under = left_ty.underlying_type().clone();
                     let r_under = right_ty.underlying_type().clone();
@@ -5393,15 +5586,6 @@ impl<'a> SemanticAnalyzer<'a> {
                         return Err(());
                     }
 
-                    // Result type of comparison:
-                    // - public bool when both operands are public
-                    // - secret bool when any operand is secret
-                    let result_ty = if left_ty.is_secret() || right_ty.is_secret() {
-                        SymbolType::Secret(Box::new(SymbolType::Bool))
-                    } else {
-                        SymbolType::Bool
-                    };
-
                     return Ok((
                         AstNode::BinaryOperation {
                             op,
@@ -5409,7 +5593,7 @@ impl<'a> SemanticAnalyzer<'a> {
                             right: Box::new(checked_right),
                             location,
                         },
-                        result_ty,
+                        SymbolType::Bool,
                     ));
                 }
 
@@ -5660,6 +5844,27 @@ impl<'a> SemanticAnalyzer<'a> {
                     let mut left_ty = left_ty;
                     let mut right_ty = right_ty;
 
+                    if op == "/"
+                        && (right_ty.is_secret()
+                            || left_ty.is_secret() && Self::is_share_alias_type(&right_ty))
+                    {
+                        let name = "Share.div";
+                        return match Self::secret_binary_result(name, &left_ty, &right_ty) {
+                            Ok(result) => Ok(Self::secret_binary_call(
+                                name,
+                                checked_left,
+                                checked_right,
+                                result,
+                                location,
+                            )),
+                            Err(message) => {
+                                self.error_reporter
+                                    .add_error(CompilerError::type_error(message, location));
+                                Err(())
+                            }
+                        };
+                    }
+
                     // Untyped integer literals adopt the width of the other side
                     // (e.g. `a32 + 1` treats 1 as int32, `f + 1` treats 1 as float).
                     if Self::is_untyped_int_literal(&checked_left)
@@ -5732,7 +5937,11 @@ impl<'a> SemanticAnalyzer<'a> {
                         if !supported {
                             self.error_reporter.add_error(CompilerError::type_error(
                                 format!("Unsupported Share arithmetic: '{}' {} '{}'", left_ty, op, right_ty), location.clone())
-                                .with_hint("Use supported Share/scalar arithmetic; use Share.add_field or Share.mul_field for field bytes"));
+                                .with_hint(if op == "/" && left_share && right_share {
+                                    "Use Share.div for two fixed-point shares"
+                                } else {
+                                    "Use supported Share/scalar arithmetic; use Share.add_field or Share.mul_field for field bytes"
+                                }));
                             return Err(());
                         }
                         let result_ty = if l_share {

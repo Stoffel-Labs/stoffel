@@ -1,4 +1,6 @@
-use super::super::{MpcCapability, MpcEngineError, MpcEngineResult, MpcExponentGroup};
+use super::super::{
+    MpcCapability, MpcEngineError, MpcEngineResult, MpcExponentGroup, SecretBinaryOp,
+};
 use super::consensus::AsyncMpcEngineConsensus;
 use super::core::MpcEngine;
 use crate::net::client_store::{
@@ -168,6 +170,23 @@ pub trait AsyncMpcEngine: MpcEngine {
             "async_divide_fixed_by_constant",
             MpcCapability::Multiplication,
             "divide_fixed_by_constant_async",
+        ))
+    }
+
+    /// Run an interactive binary operation (secret division or comparison)
+    /// on two shares of type `ty` asynchronously.
+    async fn secret_binary_op_async(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        left: &[u8],
+        right: &[u8],
+    ) -> MpcEngineResult<ShareData> {
+        let _ = (ty, left, right);
+        Err(self.async_capability_unavailable(
+            op.function_name(),
+            MpcCapability::Multiplication,
+            "secret_binary_op_async",
         ))
     }
 

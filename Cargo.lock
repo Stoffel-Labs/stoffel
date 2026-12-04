@@ -6000,8 +6000,7 @@ dependencies = [
 [[package]]
 name = "stoffelcrypto"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eb1f0d0be47417e91f1689ec93e8d72552a7cd3b41bb3c4594a9dfb52ac6b46"
+source = "git+https://github.com/Stoffel-Labs/mpc-protocols.git?branch=dev#8c90e2a32cf57d51f8c6032596d18bef22e3a9f8"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -6050,8 +6049,7 @@ dependencies = [
 [[package]]
 name = "stoffelmpc-network"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dd4ea6e0e8ce3d2b7e0b7c71d5630ffdb7880065e897f1d09fa6cb7c3c301d8"
+source = "git+https://github.com/Stoffel-Labs/mpc-protocols.git?branch=dev#8c90e2a32cf57d51f8c6032596d18bef22e3a9f8"
 dependencies = [
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
