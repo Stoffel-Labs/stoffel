@@ -357,6 +357,44 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+}
+
+/// Parses a node endpoint: `dns-name:port`, `ipv4:port` or `[ipv6]:port`. Nothing is resolved.
+fn parse_node_endpoint(endpoint: &str) -> std::result::Result<(String, u16), String> {
+    let endpoint = endpoint.trim();
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| format!("'{endpoint}' must be host:port"))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|error| format!("'{endpoint}' has an invalid port: {error}"))?;
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .filter(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            .ok_or_else(|| format!("'{endpoint}' has an invalid [IPv6] host"))?,
+        None if host.contains(':') => {
+            return Err(format!(
+                "'{endpoint}': write IPv6 hosts in brackets, e.g. [::1]:16180"
+            ))
+        }
+        None => host,
+    };
+    if host.is_empty() {
+        return Err(format!("'{endpoint}' has an empty host"));
+    }
+    if !is_ip_literal(host) && rustls::pki_types::ServerName::try_from(host).is_err() {
+        return Err(format!("'{endpoint}' has an invalid DNS name"));
+    }
+    Ok((host.to_owned(), port))
+}
+
 /// Parses a CA root certificate given as PEM (`-----BEGIN CERTIFICATE-----`) or raw DER.
 fn parse_cohort_ca_root(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if bytes.is_empty() {
@@ -389,7 +427,9 @@ pub struct OffChainClientConfig {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
     /// How to authenticate the coordinator and node servers. `None` is accepted only when every
-    /// endpoint is loopback (and then means [`CohortServerIdentity::DevSelfSigned`]).
+    /// endpoint is loopback (and then means [`CohortServerIdentity::DevSelfSigned`]). With
+    /// [`CohortServerIdentity::PinnedRoot`], `coordinator_host` and `node_rpc_addresses` must use
+    /// DNS names; IP addresses require `DevSelfSigned`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_identity: Option<CohortServerIdentity>,
     pub output_count: u64,
@@ -433,7 +473,9 @@ impl OffChainClientConfig {
             ));
         }
         for (index, address) in self.node_rpc_addresses.iter().enumerate() {
-            validate_socket_address(&format!("node RPC address at index {index}"), address)?;
+            parse_node_endpoint(address).map_err(|error| {
+                Error::Configuration(format!("node RPC address at index {index} {error}"))
+            })?;
         }
         if self.cert_der.is_empty() {
             return Err(Error::Configuration(
@@ -465,7 +507,20 @@ impl OffChainClientConfig {
     ///
     /// Without an explicit [`CohortServerIdentity`], only loopback-only deployments are allowed
     /// (as `DevSelfSigned`); a remote deployment never silently accepts unauthenticated servers.
+    ///
+    /// With a pinned root, the coordinator host and every node RPC host must be DNS names: the
+    /// servers' certificates are checked against the dialed names, and cohort certificates name
+    /// their servers by DNS name. IP addresses are allowed only when self-signed servers are
+    /// (explicitly, or implicitly for loopback-only deployments).
     fn server_identity_mode(&self) -> Result<CohortTrust> {
+        let node_hosts = self
+            .node_rpc_addresses
+            .iter()
+            .filter_map(|address| parse_node_endpoint(address).ok())
+            .map(|(host, _)| host)
+            .collect::<Vec<_>>();
+        let mut hosts = std::iter::once(self.coordinator_host.as_str())
+            .chain(node_hosts.iter().map(String::as_str));
         if let Some(identity) = &self.server_identity {
             if let CohortServerIdentity::PinnedRoot { ca_root_der } = identity {
                 if ca_root_der.is_empty() {
@@ -473,19 +528,18 @@ impl OffChainClientConfig {
                         "off-chain cohort CA root certificate must not be empty".to_owned(),
                     ));
                 }
+                if let Some(ip) = hosts.find(|host| is_ip_literal(host)) {
+                    return Err(Error::Configuration(format!(
+                        "off-chain endpoint '{ip}' is an IP address: with a pinned cohort CA \
+                         root, address the coordinator and nodes by the DNS names their \
+                         certificates carry (IP addresses are allowed only with \
+                         allow_self_signed_cohort())"
+                    )));
+                }
             }
             return Ok(identity.mode());
         }
-        let node_hosts = self
-            .node_rpc_addresses
-            .iter()
-            .filter_map(|address| address.parse::<SocketAddr>().ok())
-            .map(|address| address.ip().to_string())
-            .collect::<Vec<_>>();
-        match std::iter::once(self.coordinator_host.as_str())
-            .chain(node_hosts.iter().map(String::as_str))
-            .find(|host| !is_loopback_host(host))
-        {
+        match hosts.find(|host| !is_loopback_host(host)) {
             None => Ok(CohortTrust::DevSelfSigned),
             Some(remote) => Err(Error::Configuration(format!(
                 "off-chain client IO to non-loopback endpoint '{remote}' requires a pinned cohort \
@@ -495,14 +549,15 @@ impl OffChainClientConfig {
         }
     }
 
+    /// Node RPC endpoints as given, so each node's certificate is checked against the name the
+    /// client dials.
     fn node_rpc_endpoints(&self) -> Result<Vec<(String, u16)>> {
         self.node_rpc_addresses
             .iter()
             .map(|address| {
-                let parsed = address.parse::<SocketAddr>().map_err(|error| {
-                    Error::Configuration(format!("invalid node RPC address '{address}': {error}"))
-                })?;
-                Ok((parsed.ip().to_string(), parsed.port()))
+                parse_node_endpoint(address).map_err(|error| {
+                    Error::Configuration(format!("invalid node RPC address {error}"))
+                })
             })
             .collect()
     }
@@ -628,7 +683,9 @@ impl OffChainClientConfigBuilder {
     }
 
     /// Pin the cohort CA root (DER): coordinator and node servers must present certificates
-    /// issued under it that name the dialed address.
+    /// issued under it that name the dialed address. The coordinator host and every node RPC
+    /// address must then be DNS names (as carried by the servers' certificates); IP addresses
+    /// are allowed only with [`Self::allow_self_signed_cohort`].
     pub fn cohort_ca_root_der(mut self, ca_root_der: Vec<u8>) -> Self {
         self.cohort_ca_root_der = Some(ca_root_der);
         self

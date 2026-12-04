@@ -15,6 +15,16 @@
 //! are all loopback defaults to `DevSelfSigned` so local runs keep working, and any non-loopback
 //! endpoint is a configuration error. A remote deployment never silently falls back to accepting
 //! unauthenticated peers.
+//!
+//! # Addressing the coordinator and nodes
+//!
+//! Coordinator and node endpoints (`--off-chain-coord`, `--servers`) are `host:port`. With a
+//! pinned root, every dialed host must be a DNS name, and the server's certificate must carry
+//! that name: the name check is what tells one cohort member from another, and cohort
+//! certificates name their servers by DNS name. IP addresses (`10.0.0.5:16180`,
+//! `[::1]:16180`) are accepted only when self-signed certificates are allowed, that is with
+//! `--allow-self-signed-cohort`, or with neither flag when every endpoint is loopback. Bind
+//! addresses (`--rpc-bind`, `--bind`) are unaffected and stay IP addresses.
 
 use rustls::pki_types::CertificateDer;
 use std::net::IpAddr;
@@ -53,25 +63,79 @@ pub fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// Resolves the cohort trust policy from the explicit settings and this process's endpoints
-/// (every host it dials and every address it binds).
+/// Whether `host` (optionally in `[...]`) is an IP address literal rather than a DNS name.
+pub fn is_ip_literal(host: &str) -> bool {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .is_ok()
+}
+
+/// Parses a coordinator or node endpoint: `dns-name:port`, `ipv4:port` or `[ipv6]:port`.
+///
+/// Returns the host (without IPv6 brackets) and the port. Nothing is resolved.
+pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16), String> {
+    let endpoint = endpoint.trim();
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| format!("endpoint '{endpoint}' must be host:port"))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|error| format!("endpoint '{endpoint}' has an invalid port: {error}"))?;
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .filter(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            .ok_or_else(|| format!("endpoint '{endpoint}' has an invalid [IPv6] host"))?,
+        None if host.contains(':') => {
+            return Err(format!(
+                "endpoint '{endpoint}': write IPv6 hosts in brackets, e.g. [::1]:16180"
+            ))
+        }
+        None => host,
+    };
+    if host.is_empty() {
+        return Err(format!("endpoint '{endpoint}' has an empty host"));
+    }
+    if !is_ip_literal(host) && rustls::pki_types::ServerName::try_from(host).is_err() {
+        return Err(format!("endpoint '{endpoint}' has an invalid DNS name"));
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// Resolves the cohort trust policy from the explicit settings and this process's endpoints:
+/// the coordinator/node hosts it `dialed`, and the addresses it `bound` as a server.
 ///
 /// - Both a CA root and the self-signed opt-in: error (contradictory).
-/// - A CA root: [`CohortTrust::PinnedRoot`].
+/// - A CA root: [`CohortTrust::PinnedRoot`], provided every dialed host is a DNS name.
 /// - The self-signed opt-in: [`CohortTrust::DevSelfSigned`].
 /// - Neither: `DevSelfSigned` if every endpoint is loopback, otherwise an error.
 pub fn resolve_cohort_trust<'a>(
     cohort_ca_root: Option<CertificateDer<'static>>,
     allow_self_signed_cohort: bool,
-    endpoints: impl IntoIterator<Item = &'a str>,
+    dialed: impl IntoIterator<Item = &'a str>,
+    bound: impl IntoIterator<Item = &'a str>,
 ) -> Result<CohortTrust, String> {
+    let dialed = dialed.into_iter().collect::<Vec<_>>();
     match (cohort_ca_root, allow_self_signed_cohort) {
         (Some(_), true) => Err(format!(
             "{COHORT_CA_ROOT_FLAG} and {ALLOW_SELF_SIGNED_COHORT_FLAG} are mutually exclusive"
         )),
-        (Some(root), false) => Ok(CohortTrust::PinnedRoot(root)),
+        (Some(root), false) => match dialed.iter().find(|host| is_ip_literal(host)) {
+            None => Ok(CohortTrust::PinnedRoot(root)),
+            Some(ip) => Err(format!(
+                "coordinator/node endpoint '{ip}' is an IP address: with {COHORT_CA_ROOT_FLAG}, \
+                 address the coordinator and nodes by the DNS names their certificates carry \
+                 (IP addresses are allowed only with {ALLOW_SELF_SIGNED_COHORT_FLAG})"
+            )),
+        },
         (None, true) => Ok(CohortTrust::DevSelfSigned),
-        (None, false) => match endpoints.into_iter().find(|host| !is_loopback_host(host)) {
+        (None, false) => match dialed
+            .into_iter()
+            .chain(bound)
+            .find(|host| !is_loopback_host(host))
+        {
             None => Ok(CohortTrust::DevSelfSigned),
             Some(remote) => Err(format!(
                 "non-loopback coordinator/node endpoint '{remote}' requires \
@@ -86,7 +150,8 @@ pub fn resolve_cohort_trust<'a>(
 /// raw CLI arguments (both `--flag value` and `--flag=value` forms).
 pub fn cohort_trust_from_args<'a>(
     raw_args: &[String],
-    endpoints: impl IntoIterator<Item = &'a str>,
+    dialed: impl IntoIterator<Item = &'a str>,
+    bound: impl IntoIterator<Item = &'a str>,
 ) -> Result<CohortTrust, String> {
     let mut ca_root_path = None;
     let mut allow_self_signed = false;
@@ -108,7 +173,7 @@ pub fn cohort_trust_from_args<'a>(
         }
     }
     let root = ca_root_path.map(load_cohort_ca_root).transpose()?;
-    resolve_cohort_trust(root, allow_self_signed, endpoints)
+    resolve_cohort_trust(root, allow_self_signed, dialed, bound)
 }
 
 #[cfg(test)]
@@ -141,27 +206,82 @@ mod tests {
         }
     }
 
+    const NONE: [&str; 0] = [];
+
     #[test]
     fn explicit_settings_win_and_conflict() {
         assert!(matches!(
-            resolve_cohort_trust(Some(root()), false, ["10.0.0.5"]),
+            resolve_cohort_trust(Some(root()), false, ["coord.cohort.internal"], ["0.0.0.0"]),
             Ok(CohortTrust::PinnedRoot(_))
         ));
         assert!(matches!(
-            resolve_cohort_trust(None, true, ["10.0.0.5"]),
+            resolve_cohort_trust(None, true, ["10.0.0.5"], ["0.0.0.0"]),
             Ok(CohortTrust::DevSelfSigned)
         ));
-        assert!(resolve_cohort_trust(Some(root()), true, ["127.0.0.1"]).is_err());
+        assert!(resolve_cohort_trust(Some(root()), true, ["localhost"], NONE).is_err());
+    }
+
+    #[test]
+    fn pinned_root_requires_dns_names_for_dialed_hosts() {
+        for ip in ["10.0.0.5", "127.0.0.1", "::1", "[::1]"] {
+            let error =
+                resolve_cohort_trust(Some(root()), false, ["party-0", ip], NONE).unwrap_err();
+            assert!(
+                error.contains(ip) && error.contains(ALLOW_SELF_SIGNED_COHORT_FLAG),
+                "{error}"
+            );
+        }
+        // Bind addresses stay IP addresses.
+        assert!(matches!(
+            resolve_cohort_trust(Some(root()), false, ["localhost"], ["0.0.0.0", "127.0.0.1"]),
+            Ok(CohortTrust::PinnedRoot(_))
+        ));
     }
 
     #[test]
     fn unset_defaults_to_dev_only_for_loopback() {
         assert!(matches!(
-            resolve_cohort_trust(None, false, ["127.0.0.1", "localhost"]),
+            resolve_cohort_trust(None, false, ["127.0.0.1", "localhost"], ["127.0.0.1"]),
             Ok(CohortTrust::DevSelfSigned)
         ));
-        let error = resolve_cohort_trust(None, false, ["127.0.0.1", "10.0.0.5"]).unwrap_err();
+        let error = resolve_cohort_trust(None, false, ["127.0.0.1", "10.0.0.5"], NONE).unwrap_err();
         assert!(error.contains("10.0.0.5") && error.contains(COHORT_CA_ROOT_FLAG));
+        // A non-loopback bind address also requires an explicit choice.
+        let error = resolve_cohort_trust(None, false, ["127.0.0.1"], ["0.0.0.0"]).unwrap_err();
+        assert!(error.contains("0.0.0.0"), "{error}");
+    }
+
+    #[test]
+    fn parses_endpoints() {
+        assert_eq!(
+            parse_endpoint("party-0:16180").unwrap(),
+            ("party-0".to_owned(), 16180)
+        );
+        assert_eq!(
+            parse_endpoint(" node1.cohort.example.com:443 ").unwrap(),
+            ("node1.cohort.example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_endpoint("10.0.0.5:16180").unwrap(),
+            ("10.0.0.5".to_owned(), 16180)
+        );
+        assert_eq!(
+            parse_endpoint("[::1]:16180").unwrap(),
+            ("::1".to_owned(), 16180)
+        );
+        for invalid in [
+            "party-0",
+            "party-0:",
+            "party-0:99999",
+            ":16180",
+            "::1:16180",
+            "[party-0]:16180",
+            "bad host:16180",
+        ] {
+            assert!(parse_endpoint(invalid).is_err(), "{invalid}");
+        }
+        assert!(is_ip_literal("10.0.0.5") && is_ip_literal("[::1]"));
+        assert!(!is_ip_literal("party-0") && !is_ip_literal("localhost"));
     }
 
     #[test]
@@ -185,14 +305,15 @@ mod tests {
     fn reads_flags_from_raw_args() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(matches!(
-            cohort_trust_from_args(&args(&["--allow-self-signed-cohort"]), ["10.0.0.5"]),
+            cohort_trust_from_args(&args(&["--allow-self-signed-cohort"]), ["10.0.0.5"], NONE),
             Ok(CohortTrust::DevSelfSigned)
         ));
-        assert!(cohort_trust_from_args(&args(&[]), ["10.0.0.5"]).is_err());
-        assert!(cohort_trust_from_args(&args(&["--cohort-ca-root"]), ["127.0.0.1"]).is_err());
+        assert!(cohort_trust_from_args(&args(&[]), ["10.0.0.5"], NONE).is_err());
+        assert!(cohort_trust_from_args(&args(&["--cohort-ca-root"]), ["localhost"], NONE).is_err());
         assert!(cohort_trust_from_args(
             &args(&["--cohort-ca-root=/nonexistent/root.pem"]),
-            ["127.0.0.1"]
+            ["localhost"],
+            NONE
         )
         .unwrap_err()
         .contains("/nonexistent/root.pem"));

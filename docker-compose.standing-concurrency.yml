@@ -42,6 +42,7 @@ x-node-command: &node-command |
     --pool-id "$${STOFFEL_STANDING_POOL_ID}" \
     --off-chain-coord coordinator:31415 \
     --rpc-bind 0.0.0.0:16180 \
+    --allow-self-signed-cohort \
     $${LEADER_ARGS:-} $${BOOTSTRAP_ARGS:-} \
     --party-id "$${PARTY_ID}" \
     --bind "$${BIND_ADDR}" \
@@ -103,6 +104,9 @@ services:
       - "1"
       - --initial-mpc-nodes
       - /app/ids/nodes/cert0.crt,/app/ids/nodes/cert1.crt,/app/ids/nodes/cert2.crt,/app/ids/nodes/cert3.crt,/app/ids/nodes/cert4.crt
+      # The ids/ identities are self-signed. With a cohort CA, pass --cohort-ca-root here and
+      # on every party and client instead.
+      - --allow-self-signed-cohort
     init: true
     stop_grace_period: 15s
     healthcheck:

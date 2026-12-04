@@ -554,6 +554,31 @@ Notes:
 - `--mpc-curve` supports `bls12-381`, `bn254`, `curve25519`, `ed25519`, `secp256k1`, and `p-256` (`secp256r1`) for AVSS
 - Returning a secret share does not open or reconstruct it. Each party emits its exact local backend bytes as `Program returned: share:v1[<type>;<format>;<byte-length>] 0x<hex>`. Party outputs are expected to differ; `LocalPartyOutput::returned_shares()` decodes the record for hashing or sealing. Treat this stdout as secret material. Programs that intentionally need a clear return must call `open()` or `reveal()` explicitly.
 
+### Cohort CA root and endpoint addressing
+
+Coordinator, node RPC and client connections use mutual TLS. Two flags decide which
+certificates are trusted, in both directions:
+
+- `--cohort-ca-root <path>` (PEM or DER) pins the cohort's CA root. Clients (end users, and
+  parties connecting to the coordinator) accept only coordinator and node certificates issued
+  under the root that name the address they dialed. Node RPC listeners accept only client
+  certificates issued under the root. `run-coord` and the standing coordinator image take the
+  same flag for the coordinator listener.
+- `--allow-self-signed-cohort` accepts any self-signed certificate in both directions. It
+  verifies nothing beyond key possession; use it for local development only.
+
+Without either flag, a process whose dialed and bound addresses are all loopback defaults to
+accepting self-signed certificates; any other address is a configuration error.
+
+With `--cohort-ca-root`, address the coordinator and nodes (`--off-chain-coord`, `--servers`)
+by DNS name, for example `--servers party-0.cohort.example:16180,...`, and issue each server's
+certificate for that name. **IP addresses for the coordinator or nodes are accepted only when
+self-signed certificates are allowed** (`--allow-self-signed-cohort`, or the loopback
+default), because a pinned root is only meaningful together with a name check, and cohort
+certificates name their servers by DNS name. Bind addresses (`--bind`, `--rpc-bind`) are
+unaffected. The SDK's `OffChainClientConfig` applies the same rules
+(`cohort_ca_root_file` / `allow_self_signed_cohort`).
+
 ## Docker Flows
 
 The API/coordinator topology is runnable with the reserve-index compose stack:

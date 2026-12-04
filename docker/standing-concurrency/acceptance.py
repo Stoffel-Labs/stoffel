@@ -25,9 +25,10 @@ from typing import Any, Callable, Iterable
 
 
 PARTIES = [f"party{party}" for party in range(5)]
-NODE_RPC_SERVERS = ",".join(
-    f"172.33.0.{party + 10}:16180" for party in range(5)
-)
+# Node RPC servers are dialed by compose service name, so a pinned cohort root checks each
+# node certificate against that name. The ids/ identities are self-signed, so every
+# stoffel-run invocation passes --allow-self-signed-cohort.
+NODE_RPC_SERVERS = ",".join(f"party{party}:16180" for party in range(5))
 COORDINATOR = "coordinator:31415"
 HEX_ID = re.compile(r"^[0-9a-f]{64}$")
 
@@ -731,6 +732,7 @@ test -z "$(find /app /run/secrets -type f \( -name '*.der' -o -name '*.key' \) !
                 NODE_RPC_SERVERS,
                 "--off-chain-coord",
                 COORDINATOR,
+                "--allow-self-signed-cohort",
                 "--n-parties",
                 "5",
                 "--threshold",
@@ -1098,6 +1100,7 @@ done
             "/app/ids/clients",
             "--off-chain-coord",
             COORDINATOR,
+            "--allow-self-signed-cohort",
             "--bind",
             "127.0.0.1:19000",
             "--rpc-bind",

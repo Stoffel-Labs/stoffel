@@ -133,6 +133,20 @@ resolve_socket_addr() {
     fi
 }
 
+# Cohort trust flags (see stoffel-run --help): STOFFEL_COHORT_CA_ROOT pins the cohort CA
+# root in both directions; STOFFEL_ALLOW_SELF_SIGNED_COHORT=true accepts self-signed
+# coordinator, node and client certificates (development only). With a pinned root,
+# STOFFEL_COORD_ADDR and STOFFEL_SERVERS must use DNS names; IP addresses are accepted only
+# when self-signed certificates are allowed.
+cohort_trust_args() {
+    if [ -n "${STOFFEL_COHORT_CA_ROOT:-}" ]; then
+        printf ' --cohort-ca-root %s' "${STOFFEL_COHORT_CA_ROOT}"
+    fi
+    if [ "${STOFFEL_ALLOW_SELF_SIGNED_COHORT:-}" = "true" ]; then
+        printf ' --allow-self-signed-cohort'
+    fi
+}
+
 # Build command based on role
 build_command() {
     local cmd="/app/stoffel-run"
@@ -175,6 +189,7 @@ build_command() {
         if [ -n "${STOFFEL_MPC_CURVE:-}" ]; then
             cmd="${cmd} --mpc-curve ${STOFFEL_MPC_CURVE}"
         fi
+        cmd="${cmd}$(cohort_trust_args)"
         echo "$cmd"
         return
     fi
@@ -221,6 +236,7 @@ build_command() {
         cmd="${cmd} --cert ${STOFFEL_CERT}"
         cmd="${cmd} --key ${STOFFEL_KEY}"
         cmd="${cmd} --timestamp ${STOFFEL_TIMESTAMP:-0}"
+        cmd="${cmd}$(cohort_trust_args)"
     fi
 
     if [ -n "${STOFFEL_RPC_ADDR:-}" ] && [ "${STOFFEL_ROLE}" != "bootnode" ]; then

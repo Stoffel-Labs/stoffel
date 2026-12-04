@@ -54,7 +54,8 @@ use stoffel_vm::storage::preproc::{
 };
 use stoffel_vm::storage::{LocalStorage, RedbLocalStorage};
 use stoffel_vm_runner::cohort_trust::{
-    cohort_trust_from_args, CohortTrust, ALLOW_SELF_SIGNED_COHORT_FLAG, COHORT_CA_ROOT_FLAG,
+    cohort_trust_from_args, parse_endpoint, CohortTrust, ALLOW_SELF_SIGNED_COHORT_FLAG,
+    COHORT_CA_ROOT_FLAG,
 };
 use stoffel_vm_runner::{
     ResolvedStandingExecutionAdmissionV1, ReturnedShare, StandingClientCatalog,
@@ -2581,12 +2582,34 @@ impl Network for ServerClientAdapter {
 /// configuration error. See `stoffel_vm_runner::cohort_trust`.
 fn cohort_trust_or_exit<'a>(
     raw_args: &[String],
-    hosts: impl IntoIterator<Item = &'a str>,
+    dialed: impl IntoIterator<Item = &'a str>,
+    bound: impl IntoIterator<Item = &'a str>,
 ) -> CohortTrust {
-    cohort_trust_from_args(raw_args, hosts).unwrap_or_else(|error| {
+    cohort_trust_from_args(raw_args, dialed, bound).unwrap_or_else(|error| {
         eprintln!("Error: {error}");
         exit(2);
     })
+}
+
+/// Resolves `host:port` endpoints to socket addresses for transports that need them (direct
+/// client mode's QUIC connections), warning about and skipping endpoints that do not resolve.
+fn resolve_server_endpoints(endpoints: &[(String, u16)]) -> Vec<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    endpoints
+        .iter()
+        .filter_map(|(host, port)| {
+            (host.as_str(), *port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .or_else(|| {
+                    eprintln!(
+                        "Warning: Could not resolve server address '{host}:{port}', skipping"
+                    );
+                    None
+                })
+        })
+        .collect()
 }
 
 fn is_flag_present(raw_args: &[String], flag: &str) -> bool {
@@ -4275,7 +4298,7 @@ struct AvssOffchainCoordinatorClientArgs {
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_endpoints: Vec<(String, u16)>,
     coord_addr: (String, u16),
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -4296,7 +4319,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         client_inputs,
         client_outputs,
         output_format,
-        server_addrs,
+        server_endpoints,
         coord_addr,
         cert_der,
         key_der,
@@ -4331,7 +4354,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
             &coord_addr.0,
             coord_addr.1,
             t as u64,
-            server_addrs.len() as u64,
+            server_endpoints.len() as u64,
             output_len as u64,
             coordinator_execution_id(execution_id),
             cert_der.clone(),
@@ -4354,7 +4377,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
                 &coord_addr.0,
                 coord_addr.1,
                 t as u64,
-                server_addrs.len() as u64,
+                server_endpoints.len() as u64,
                 output_len as u64,
                 coordinator_execution_id(execution_id),
                 cert_der.clone(),
@@ -4403,10 +4426,9 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         );
         coord.reserve_mask_indices(&reserve_indices).await.unwrap();
 
-        let rpc_addrs: Vec<(String, u16)> = server_addrs
-            .iter()
-            .map(|addr| (addr.ip().to_string(), addr.port()))
-            .collect();
+        // Dial node RPC servers by the names they were given, so a pinned root checks
+        // each node certificate against that name.
+        let rpc_addrs: Vec<(String, u16)> = server_endpoints;
         let node_rpc_client = if input_values.is_empty() {
             None
         } else {
@@ -4503,7 +4525,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_endpoints: Vec<(String, u16)>,
     coord_addr: Option<(String, u16)>,
     contract_addr: Option<String>,
     cert_der: Vec<u8>,
@@ -4552,7 +4574,7 @@ async fn run_hb_coordinator_client_for_field<F>(
             &ca.0,
             ca.1,
             t as u64,
-            server_addrs.len() as u64,
+            server_endpoints.len() as u64,
             output_len as u64,
             coordinator_execution_id(execution_id),
             cert_der.clone(),
@@ -4574,7 +4596,7 @@ async fn run_hb_coordinator_client_for_field<F>(
                 &ca.0,
                 ca.1,
                 t as u64,
-                server_addrs.len() as u64,
+                server_endpoints.len() as u64,
                 output_len as u64,
                 coordinator_execution_id(execution_id),
                 cert_der.clone(),
@@ -4623,10 +4645,9 @@ async fn run_hb_coordinator_client_for_field<F>(
         );
         coord.reserve_mask_indices(&reserve_indices).await.unwrap();
 
-        let rpc_addrs: Vec<(String, u16)> = server_addrs
-            .iter()
-            .map(|a| (a.ip().to_string(), a.port()))
-            .collect();
+        // Dial node RPC servers by the names they were given, so a pinned root checks
+        // each node certificate against that name.
+        let rpc_addrs: Vec<(String, u16)> = server_endpoints;
         let node_rpc_client = if input_values.is_empty() {
             None
         } else {
@@ -4717,7 +4738,7 @@ async fn run_hb_coordinator_client(
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_endpoints: Vec<(String, u16)>,
     coord_addr: Option<(String, u16)>,
     contract_addr: Option<String>,
     cert_der: Vec<u8>,
@@ -4736,7 +4757,7 @@ async fn run_hb_coordinator_client(
                 client_inputs,
                 client_outputs,
                 output_format,
-                server_addrs,
+                server_endpoints,
                 coord_addr,
                 contract_addr,
                 cert_der,
@@ -7767,7 +7788,8 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
     let node_rpc_bind_ip = node_rpc_bind.ip().to_string();
     let cohort_trust = cohort_trust_from_args(
         raw_args,
-        [coordinator_addr.0.as_str(), node_rpc_bind_ip.as_str()],
+        [coordinator_addr.0.as_str()],
+        [node_rpc_bind_ip.as_str()],
     )?;
     let browser_rpc_bind = standing_flag_value(raw_args, "--browser-rpc-bind")
         .map(|value| value.parse::<SocketAddr>())
@@ -8181,7 +8203,7 @@ async fn main() {
     let mut client_input_total: Option<usize> = None;
     let mut _enable_nat: bool = false;
     let mut _stun_servers: Vec<SocketAddr> = Vec::new();
-    let mut server_addrs: Vec<SocketAddr> = Vec::new();
+    let mut server_endpoints: Vec<(String, u16)> = Vec::new();
     let mut client_transport_addrs: Vec<SocketAddr> = Vec::new();
     let mut mpc_backend: Option<String> = None;
     let mut mpc_curve: Option<String> = None;
@@ -8531,12 +8553,16 @@ async fn main() {
             }
             "--servers" => {
                 if let Some(v) = args_iter.next() {
-                    server_addrs = v
+                    // host:port, where host is a DNS name or (only when self-signed
+                    // certificates are allowed) an IP address; see `cohort_trust`.
+                    server_endpoints = v
                         .split(',')
                         .filter_map(|s| {
-                            let s = s.trim();
-                            s.parse::<SocketAddr>().ok().or_else(|| {
-                                eprintln!("Warning: Invalid server address '{}', skipping", s);
+                            parse_endpoint(s).ok().or_else(|| {
+                                eprintln!(
+                                    "Warning: Invalid server address '{}', skipping",
+                                    s.trim()
+                                );
                                 None
                             })
                         })
@@ -8685,13 +8711,13 @@ async fn main() {
                     client_program.is_some() || raw_client_io,
                 ),
                 ("--n-parties", n_parties.is_some()),
-                ("--servers", !server_addrs.is_empty()),
+                ("--servers", !server_endpoints.is_empty()),
                 ("--execution-id", execution_id.is_some()),
             ],
         ));
         exit_on_cli_configuration_error(validate_client_server_count(
             n_parties.expect("client requirements checked above"),
-            server_addrs.len(),
+            server_endpoints.len(),
         ));
         if raw_client_io && client_manifest_slot.is_some() {
             exit_on_cli_configuration_error(Err(
@@ -8875,7 +8901,7 @@ async fn main() {
                 backend.eq_ignore_ascii_case("avss") || backend.eq_ignore_ascii_case("adkg")
             })
         {
-            let party_count = n_parties.unwrap_or(server_addrs.len());
+            let party_count = n_parties.unwrap_or(server_endpoints.len());
             if let Err(error) = MpcBackendKind::Avss.validate_party_count(party_count) {
                 eprintln!("Error: {error}");
                 exit(2);
@@ -8896,13 +8922,11 @@ async fn main() {
                 exit(2);
             }
             let coord = coord_addr.clone().unwrap();
-            let server_ips: Vec<String> = server_addrs
-                .iter()
-                .map(|addr| addr.ip().to_string())
-                .collect();
             let cohort_trust = cohort_trust_or_exit(
                 &raw_args,
-                std::iter::once(coord.0.as_str()).chain(server_ips.iter().map(String::as_str)),
+                std::iter::once(coord.0.as_str())
+                    .chain(server_endpoints.iter().map(|(host, _)| host.as_str())),
+                [],
             );
             run_avss_offchain_coordinator_client(AvssOffchainCoordinatorClientArgs {
                 execution_id: require_network_execution_id(execution_id),
@@ -8910,7 +8934,7 @@ async fn main() {
                 client_inputs,
                 client_outputs,
                 output_format: coordinator_output_format,
-                server_addrs,
+                server_endpoints,
                 coord_addr: coord,
                 cert_der: cert_der.clone().expect("--cert required in client mode"),
                 key_der: key_der.clone().expect("--key required in client mode"),
@@ -8926,7 +8950,7 @@ async fn main() {
         // Coordinator-based client mode
         if contract_addr.is_some() || coord_addr.is_some() {
             {
-                let party_count = n_parties.unwrap_or(server_addrs.len());
+                let party_count = n_parties.unwrap_or(server_endpoints.len());
                 if let Err(error) = MpcBackendKind::HoneyBadger.validate_party_count(party_count) {
                     eprintln!("Error: {error}");
                     exit(2);
@@ -8946,16 +8970,13 @@ async fn main() {
                     eprintln!("Error: {}", e);
                     exit(2);
                 }
-                let server_ips: Vec<String> = server_addrs
-                    .iter()
-                    .map(|addr| addr.ip().to_string())
-                    .collect();
                 let cohort_trust = cohort_trust_or_exit(
                     &raw_args,
                     coord_addr
                         .iter()
-                        .map(|(host, _)| host.as_str())
-                        .chain(server_ips.iter().map(String::as_str)),
+                        .chain(server_endpoints.iter())
+                        .map(|(host, _)| host.as_str()),
+                    [],
                 );
                 run_hb_coordinator_client(
                     curve_config,
@@ -8963,7 +8984,7 @@ async fn main() {
                     client_inputs,
                     client_outputs,
                     coordinator_output_format,
-                    server_addrs,
+                    server_endpoints,
                     coord_addr,
                     None,
                     cert_der.expect("--cert required in client mode"),
@@ -8980,8 +9001,9 @@ async fn main() {
             }
         }
 
-        // Direct client mode (no coordinator)
+        // Direct client mode (no coordinator): QUIC needs socket addresses.
         {
+            let server_addrs = resolve_server_endpoints(&server_endpoints);
             run_as_client(
                 require_network_execution_id(execution_id),
                 n_parties,
@@ -9647,8 +9669,8 @@ async fn main() {
             let execution_id = require_network_execution_id(execution_id);
             let cohort_trust = cohort_trust_or_exit(
                 &raw_args,
-                std::iter::once(ca.0.as_str())
-                    .chain(rpc_addr.iter().map(|(host, _)| host.as_str())),
+                [ca.0.as_str()],
+                rpc_addr.iter().map(|(host, _)| host.as_str()),
             );
             let coord = HbOffChainCoordinator::<ark_bls12_381::Fr>::start_rpc_client_for_execution_with_server_identity(
                 &ca.0,
@@ -9928,7 +9950,7 @@ async fn main() {
                         exit(2);
                     });
                     let cohort_trust =
-                        cohort_trust_or_exit(&raw_args, [coord.0.as_str(), rpc.0.as_str()]);
+                        cohort_trust_or_exit(&raw_args, [coord.0.as_str()], [rpc.0.as_str()]);
                     if let Err(e) = run_avss_coordinated_party(
                         curve_config,
                         &mut vm,
@@ -10277,11 +10299,16 @@ Flags:
                           certificate issued under it that names the dialed address.
                           As a server (party node RPC listeners): only client
                           certificates issued under it are accepted. Required for
-                          non-loopback endpoints unless --allow-self-signed-cohort is given
+                          non-loopback endpoints unless --allow-self-signed-cohort is given.
+                          With a pinned root, --off-chain-coord and --servers must use DNS
+                          names (host:port) carried by the servers' certificates; IP
+                          addresses are accepted only when self-signed certificates are
+                          allowed
   --allow-self-signed-cohort
                           Accept any self-signed coordinator, node or client certificate.
                           Verifies nothing beyond key possession; local development only.
-                          Implied when every dialed and bound endpoint is loopback
+                          Implied when every dialed and bound endpoint is loopback.
+                          Required to address the coordinator or nodes by IP address
   --client-index <u64>    Reserved coordinator input index (coordinator client mode)
   --open                  Join an open-admission execution: bind a client slot with the
                           coordinator (--client-slot, or the lowest free one) instead of

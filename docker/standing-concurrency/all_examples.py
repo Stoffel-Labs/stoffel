@@ -577,6 +577,7 @@ class AllExamplesHarness(Harness):
                 NODE_RPC_SERVERS,
                 "--off-chain-coord",
                 COORDINATOR,
+                "--allow-self-signed-cohort",
                 "--n-parties",
                 "5",
                 "--threshold",
