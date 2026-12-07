@@ -1614,6 +1614,13 @@ async fn take_published_execution(
                     );
                     continue;
                 }
+                if request.storage.is_some() {
+                    eprintln!(
+                        "[party] declining execution {}: durable storage requires standing mode",
+                        published.registration.execution_id
+                    );
+                    continue;
+                }
                 if request.entry != entry {
                     return Err(format!(
                         "the coordinator published execution {} calling {:?}, and this party was \
@@ -5852,6 +5859,7 @@ struct StandingRunnerExecutionHandler {
     network: Arc<QuicNetworkManager>,
     mux: ExecutionTransportMux,
     local_store: Option<RedbLocalStorage>,
+    local_storage_domain: [u8; 32],
     preproc_store: Arc<dyn PreprocStore>,
     persistent_identity: DurableIdentityDigest,
     party_id: usize,
@@ -5929,7 +5937,7 @@ impl PreparedNodeExecution for StandingPreparedExecution {
         self.preprocessing_bundle.take();
         self.execution_tasks.shutdown().await;
         self.handler
-            .cleanup_execution_resources(&self.context)
+            .cleanup_execution_resources(&self.context, self.admission.storage_scope.is_none())
             .await
     }
 }
@@ -6434,6 +6442,7 @@ impl StandingRunnerExecutionHandler {
     async fn cleanup_execution_resources(
         &self,
         context: &NodeExecutionContext,
+        clear_scratch: bool,
     ) -> Result<(), String> {
         let execution_id = coordinator_execution_id(context.spec.execution_id);
         // Telling the coordinator this node is done with the execution makes
@@ -6475,13 +6484,13 @@ impl StandingRunnerExecutionHandler {
         // Preprocessing was already removed from LMDB into the execution's
         // owned in-memory bundle. Cleanup only retires local VM state; dropping
         // the bundle burns any unused correlated material.
-        let Some(storage) = self.local_store.as_ref() else {
+        let Some(storage) = self.local_store.as_ref().filter(|_| clear_scratch) else {
             return coordinator_cleanup;
         };
         let storage = storage.clone();
         let local_execution_id = context.spec.execution_id;
         tokio::task::spawn_blocking(move || {
-            let mut namespace = storage.with_namespace(*local_execution_id.as_bytes());
+            let mut namespace = storage.with_standing_scratch(*local_execution_id.as_bytes());
             namespace.clear().map_err(String::from)
         })
         .await
@@ -6849,7 +6858,16 @@ impl StandingRunnerExecutionHandler {
             &program.bytes,
             self.local_store
                 .as_ref()
-                .map(|storage| storage.with_namespace(*context.spec.execution_id.as_bytes())),
+                .map(|storage| match admission.storage_scope {
+                    Some(scope) => {
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(b"stoffel-standing-local-storage-scope-v1");
+                        hasher.update(&self.local_storage_domain);
+                        hasher.update(&scope);
+                        storage.with_standing_tenant(*hasher.finalize().as_bytes())
+                    }
+                    None => storage.with_standing_scratch(*context.spec.execution_id.as_bytes()),
+                }),
         )?;
         let client_input_types =
             manifest_client_input_types(&program.client_io_manifest, Some(admission.clients.len()));
@@ -6953,6 +6971,9 @@ impl StandingExecutionHandler for StandingRunnerExecutionHandler {
         admission: AdmittedExecution,
         context: NodeExecutionContext,
     ) -> Result<Box<dyn PreparedNodeExecution>, String> {
+        if admission.storage_scope.is_some() && self.local_store.is_none() {
+            return Err("durable storage requires --local-store on every standing node".to_owned());
+        }
         let admission = Arc::new(admission);
         let reservoir = self
             .reservoirs
@@ -7303,6 +7324,14 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         ));
     }
     let persistent_identity = durable_identity_from_cert(&cert_der);
+    let local_storage_domain = {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stoffel-standing-roster-local-storage-v1");
+        hasher.update(pool_id.as_bytes());
+        hasher.update(&node_roster.digest());
+        hasher.update(&persistent_identity.as_bytes());
+        *hasher.finalize().as_bytes()
+    };
     // Claimed by this pool and this node on the volume's first open, and
     // refused to any other pool, node or one-shot run ever after. The
     // single-ownership rule `standing_preproc_pool_program_id` documents is
@@ -7336,14 +7365,12 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("read --admitted-store: {error}"))?;
     let local_store = standing_flag_value(raw_args, "--local-store")
         .map(|path| {
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    eprintln!("[party {party_id}] standing startup removed orphaned local VM state")
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("remove stale --local-store: {error}")),
-            }
-            RedbLocalStorage::new(path).map_err(|error| format!("open --local-store: {error}"))
+            let mut store = RedbLocalStorage::new(path)
+                .map_err(|error| format!("open --local-store: {error}"))?;
+            store
+                .clear_standing_scratch()
+                .map_err(|error| format!("clear stale standing scratch storage: {error}"))?;
+            Ok::<_, String>(store)
         })
         .transpose()?;
     let reservoir_burst_capacity = standing_flag_value(raw_args, "--reservoir-burst-capacity")
@@ -7479,6 +7506,7 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         network: Arc::new(network),
         mux,
         local_store,
+        local_storage_domain,
         preproc_store,
         persistent_identity,
         party_id: protocol_party_id,

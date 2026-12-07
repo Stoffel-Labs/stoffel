@@ -100,6 +100,13 @@ RUN cargo build --release --package stoffellang && \
       --output /build/docker/standing-concurrency/target/cpu-fairness-honeybadger.stflb \
       /build/docker/standing-concurrency/programs/cpu_fairness.stfl && \
     /build/target/release/stoffellang \
+      --binary \
+      --opt-level 0 \
+      --mpc-backend honeybadger \
+      --mpc-curve bls12-381 \
+      --output /build/docker/standing-concurrency/target/tenant-storage.stflb \
+      /build/docker/standing-concurrency/programs/tenant_storage.stfl && \
+    /build/target/release/stoffellang \
       --disassemble \
       /build/docker/standing-concurrency/target/cpu-fairness-honeybadger.stflb \
       > /build/docker/standing-concurrency/target/cpu-fairness-honeybadger.disassembly && \
@@ -179,6 +186,7 @@ COPY --from=builder /build/crates/stoffel-lang/examples/mpc_aes128_circuit/targe
 COPY --from=builder /build/docker/standing-concurrency/target/single-client-io-honeybadger.stflb /app/standing-fixtures/single-client-io-honeybadger.stflb
 COPY --from=builder /build/docker/standing-concurrency/target/slow-client-io-honeybadger.stflb /app/standing-fixtures/slow-client-io-honeybadger.stflb
 COPY --from=builder /build/docker/standing-concurrency/target/cpu-fairness-honeybadger.stflb /app/standing-fixtures/cpu-fairness-honeybadger.stflb
+COPY --from=builder /build/docker/standing-concurrency/target/tenant-storage.stflb /app/standing-fixtures/tenant-storage.stflb
 COPY --from=builder /build/docker/standing-concurrency/target/multi-client-io-honeybadger.stflb /app/standing-fixtures/multi-client-io-honeybadger.stflb
 COPY --from=builder /build/docker/standing-concurrency/target/output-only-client-io-honeybadger.stflb /app/standing-fixtures/output-only-client-io-honeybadger.stflb
 COPY --from=builder /build/docker/standing-concurrency/target/single-client-io-avss.stflb /app/standing-fixtures/single-client-io-avss.stflb

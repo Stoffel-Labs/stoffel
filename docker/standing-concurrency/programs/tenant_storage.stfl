@@ -1,0 +1,22 @@
+def create() -> int64:
+  var left = Share.from_clear_int(6, 64)
+  var right = Share.from_clear_int(7, 64)
+  discard LocalStorage.store("key", left.mul(right))
+  return 0
+
+def read() -> int64:
+  if not LocalStorage.exists("key"):
+    return -1
+  var saved = LocalStorage.load_share("key")
+  var difference = saved.sub(Share.from_clear_int(42, 64))
+  return difference.mul(difference).open()
+
+def burn() -> bool:
+  return LocalStorage.delete("key")
+
+def main() -> int64:
+  # Retain the three alternate entry points in the compiled program.
+  discard create()
+  var result = read()
+  discard burn()
+  return result

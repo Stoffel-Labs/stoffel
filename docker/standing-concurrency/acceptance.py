@@ -842,6 +842,9 @@ test -z "$(find /app /run/secrets -type f \( -name '*.der' -o -name '*.key' \) !
             "--entry",
             execution.get("entry", "main"),
         ]
+        for field in ("tenant_id", "storage_instance_id"):
+            if field in execution:
+                arguments.extend([f"--{field.replace('_', '-')}", execution[field]])
         if slot_table:
             arguments.extend(["--client-slots", ",".join(slot_table)])
         # The order of `--client` is the execution-local ordinal the MPC backend
@@ -2586,17 +2589,80 @@ def run_adversarial(harness: Harness) -> None:
     )
 
 
+def run_tenant_storage(harness: Harness) -> None:
+    harness.initialize({"storage": "/app/standing-fixtures/tenant-storage.stflb"})
+    program = harness.programs["storage"]
+    tenant = execution_id(101)
+    other_tenant = execution_id(102)
+    first = execution_id(103)
+    second = execution_id(104)
+
+    def run(entry: str, expected: str, tenant_id: str | None = None,
+            instance_id: str | None = None) -> None:
+        execution = {"name": entry, "entry": entry, "program_id": program}
+        if tenant_id is not None:
+            execution["tenant_id"] = tenant_id
+        if instance_id is not None:
+            execution["storage_instance_id"] = instance_id
+        before = {party: harness.logs(party).count("Program returned: ") for party in PARTIES}
+        identifier = harness.submit(execution)
+        harness.expect_ready(execution)
+        for party in PARTIES:
+            event = harness.terminal(identifier, party)
+            returns = re.findall(r"Program returned: (.*)$", harness.logs(party), re.MULTILINE)
+            if event["event"] != "completed" or returns[before[party]:] != [expected]:
+                raise AcceptanceFailure(
+                    f"{party} {entry} returned {returns[before[party]:]}, expected {expected}: {event}"
+                )
+
+    harness.start_nodes(expected_programs=1)
+    run("create", "0", tenant, first)
+    run("read", "-1", tenant, second)
+    run("create", "0", tenant, second)
+    run("read", "-1", other_tenant, first)
+    run("create", "0", other_tenant, first)
+    run("create", "0")
+    run("read", "-1")
+    harness.stop_nodes()
+    harness.compose("stop", "coordinator")
+    harness.compose("up", "--no-build", "--detach", "--wait", "coordinator")
+
+    output = harness.operator(
+        ["list-storage-scopes", "--coordinator", COORDINATOR, "--coord-cert", COORDINATOR_CERT,
+         "--cert", OPERATOR_CERT, "--key", OPERATOR_KEY]
+    ).stdout
+    observed = {
+        tuple(line.split("\t"))
+        for line in output.splitlines()
+        if line and HEX_ID.fullmatch(line.split("\t")[0])
+    }
+    expected = {(tenant, program, first), (tenant, program, second), (other_tenant, program, first)}
+    if observed != expected:
+        raise AcceptanceFailure(f"catalog after coordinator restart: expected {expected}, got {observed}")
+
+    harness.start_nodes(expected_programs=1)
+    run("read", "0", tenant, first)
+    run("read", "0", tenant, second)
+    run("burn", "true", tenant, first)
+    run("read", "-1", tenant, first)
+    run("read", "0", tenant, second)
+    run("read", "0", other_tenant, first)
+    print("Coordinator inventory and isolated party storage survived restart.", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("campaign", choices=("concurrency", "adversarial"))
+    parser.add_argument("campaign", choices=("concurrency", "adversarial", "tenant-storage"))
     args = parser.parse_args()
     harness = Harness(args.campaign)
     success = False
     try:
         if args.campaign == "concurrency":
             run_concurrency(harness)
-        else:
+        elif args.campaign == "adversarial":
             run_adversarial(harness)
+        else:
+            run_tenant_storage(harness)
         success = True
         return 0
     except (AcceptanceFailure, subprocess.TimeoutExpired, OSError, ValueError) as error:

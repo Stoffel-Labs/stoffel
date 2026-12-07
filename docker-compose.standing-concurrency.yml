@@ -144,6 +144,10 @@ services:
       # acceptance driver submits and aborts executions with it.
       - --operator-certs
       - /app/ids/operator/cert.crt
+      - --storage-catalog
+      - /var/lib/stoffel/catalog/storage.redb
+    volumes:
+      - standing-storage-catalog:/var/lib/stoffel/catalog
     environment:
       # The coordinator reports its sub-RPC refusals through `tracing` — a caller certificate
       # it will not admit, a full connection pool for one identity, a subscriber that fell
@@ -293,6 +297,7 @@ networks:
         - {subnet: 172.33.0.0/24, gateway: 172.33.0.1}
 
 volumes:
+  standing-storage-catalog: {}
   standing-party0-preproc: {}
   standing-party0-local: {}
   # The identities party 0 has admitted. An execution identity is single use, so

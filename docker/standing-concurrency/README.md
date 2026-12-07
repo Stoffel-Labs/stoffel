@@ -41,6 +41,17 @@ slow parties are both added: pairwise RTT is `NET_RTT_MS` plus the source and
 destination `PARTY<n>_EXTRA_RTT_MS` values. Coordinator and client traffic is
 not shaped. Increase the acceptance timeouts above when testing large RTTs.
 
+## Durable storage campaign
+
+```bash
+python3 docker/standing-concurrency/acceptance.py tenant-storage
+```
+
+The campaign submits through `stoffel-coord-ctl`, restarts the coordinator and
+all parties with their volumes retained, and checks that the operator inventory
+and tenant and instance scopes survive. It also checks scratch cleanup and
+scope-local deletion.
+
 ## Concurrency campaign
 
 One wave admits and starts six executions together:
