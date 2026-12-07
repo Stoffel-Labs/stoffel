@@ -88,6 +88,13 @@ impl VMState {
         self.mpc_runtime.client_id_at_index(index)
     }
 
+    pub(crate) fn set_positional_client_roster<I>(&mut self, clients: I)
+    where
+        I: IntoIterator<Item = ClientId>,
+    {
+        self.mpc_runtime.set_positional_client_roster(clients);
+    }
+
     /// Clear all VM client inputs.
     pub(crate) fn clear_client_inputs(&self) {
         self.mpc_runtime.clear_client_inputs();

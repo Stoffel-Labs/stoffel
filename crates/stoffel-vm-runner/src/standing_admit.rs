@@ -15,6 +15,7 @@
 //! overlap.
 
 use std::fs::{self, File};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -107,14 +108,50 @@ impl StandingAdmitter {
         clients: Vec<crate::StandingClientAdmissionV1>,
         timeouts: AdmitTimeouts,
     ) -> StandingAdmitResult<ExecutionId> {
+        self.admit_with_transport(program_id, entry, clients, timeouts, None)
+            .await
+    }
+
+    /// Admit a party-direct execution, allowing absent clients after the hello window.
+    pub async fn admit_direct(
+        &self,
+        program_id: [u8; 32],
+        entry: &str,
+        clients: Vec<crate::StandingClientAdmissionV1>,
+        timeouts: AdmitTimeouts,
+        hello_timeout_seconds: NonZeroU32,
+    ) -> StandingAdmitResult<ExecutionId> {
+        self.admit_with_transport(
+            program_id,
+            entry,
+            clients,
+            timeouts,
+            Some(hello_timeout_seconds),
+        )
+        .await
+    }
+
+    async fn admit_with_transport(
+        &self,
+        program_id: [u8; 32],
+        entry: &str,
+        clients: Vec<crate::StandingClientAdmissionV1>,
+        timeouts: AdmitTimeouts,
+        hello_timeout_seconds: Option<NonZeroU32>,
+    ) -> StandingAdmitResult<ExecutionId> {
         let execution_id = ExecutionId::new();
-        let command = StandingControlCommandV1::Prepare {
-            admission: StandingExecutionAdmissionV1 {
-                execution_id: execution_id.to_string(),
-                program_id: hex::encode(program_id),
-                entry: entry.to_owned(),
-                clients,
+        let admission = StandingExecutionAdmissionV1 {
+            execution_id: execution_id.to_string(),
+            program_id: hex::encode(program_id),
+            entry: entry.to_owned(),
+            clients,
+        };
+        let command = match hello_timeout_seconds {
+            Some(hello_timeout_seconds) => StandingControlCommandV1::PrepareDirect {
+                admission,
+                hello_timeout_seconds,
             },
+            None => StandingControlCommandV1::Prepare { admission },
         };
         let sequences = self.publish_blocking(command).await?;
         let result = async {

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
+use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm_runner::{
-    run_on_standing_mesh, LocalClientInput, StandingMesh, StandingMeshConfig, StandingMeshLayout,
-    StandingRunRequest, StandingRunTimeouts,
+    run_on_standing_mesh, AdmitTimeouts, LocalClientInput, StandingClientAdmissionV1,
+    StandingInputProgressV1, StandingMesh, StandingMeshConfig, StandingMeshInfo,
+    StandingMeshLayout, StandingRunRequest, StandingRunTimeouts,
 };
 use stoffel_vm_types::compiled_binary::MpcBackend;
 
@@ -26,6 +29,19 @@ const NO_CLIENTS: &str = "def main() -> int64:\n  var share = Share.from_clear_i
 
 /// A client that only receives.
 const OUTPUT_ONLY: &str = "def main() -> int64:\n  var share = Share.from_clear_int(7, 64)\n  MpcOutput.send_to_client(0, [share])\n  return 7";
+
+const SUM_PRESENT_CLIENTS: &str = r#"
+def main() -> int64:
+  var count = ClientStore.get_number_clients()
+  if count == 0:
+    return 0
+  var sum = ClientStore.take_share(0, 0)
+  var client = 1
+  while client < count:
+    sum = sum.add(ClientStore.take_share(client, 0))
+    client = client + 1
+  return sum.open()
+"#;
 
 fn compile(source: &str, backend: MpcBackend) -> Vec<u8> {
     let options = stoffellang::CompilerOptions {
@@ -118,6 +134,13 @@ async fn parallel_executions_share_one_standing_mesh_and_survive_a_restart() {
     assert_eq!(first.returned_value, "6");
     assert_eq!(second.returned_value, "60");
     assert_eq!(third.returned_value, "7");
+    for party in 0..PARTIES {
+        let progress =
+            StandingInputProgressV1::read(&layout.control_dir(party), party, first.execution_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(progress.submitted_client_slots, vec![0, 1]);
+    }
 
     // A program without any client still reports what it returned.
     let clientless = run_on_standing_mesh(&info, request(no_clients, Vec::new()))
@@ -153,5 +176,139 @@ async fn parallel_executions_share_one_standing_mesh_and_survive_a_restart() {
     .expect("sum after restart");
     assert_eq!(again.client_outputs[0].values, vec![15]);
     assert_eq!(again.returned_value, "15");
+    mesh.shutdown().await;
+}
+
+async fn send_direct_input(
+    info: &StandingMeshInfo,
+    execution_id: ExecutionId,
+    backend: &str,
+    slot: u64,
+    input: i64,
+) {
+    let servers = info
+        .node_mesh
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_stoffel-run"));
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command
+            .kill_on_drop(true)
+            .args(["--client", "--raw-client-io", "--outputs", "0"])
+            .arg("--execution-id")
+            .arg(execution_id.to_string())
+            .arg("--mpc-backend")
+            .arg(backend)
+            .arg("--n-parties")
+            .arg(info.parties.to_string())
+            .arg("--threshold")
+            .arg(info.threshold.to_string())
+            .arg("--servers")
+            .arg(servers)
+            .arg("--cert")
+            .arg(info.layout.client_cert_path(slot))
+            .arg("--key")
+            .arg(info.layout.client_key_path(slot))
+            .arg("--inputs")
+            .arg(input.to_string())
+            .output(),
+    )
+    .await
+    .expect("client protocol timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "client {slot}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real standing mesh of stoffel-run processes"]
+async fn party_direct_uses_only_connected_clients_and_reports_submissions() {
+    let temporary = tempfile::tempdir().unwrap();
+    let layout = StandingMeshLayout::new(temporary.path());
+    let programs = [
+        (MpcBackend::HoneyBadger, "honeybadger"),
+        (MpcBackend::Avss, "avss"),
+    ]
+    .map(|(backend, name)| {
+        let id = layout
+            .install_program(&compile(SUM_PRESENT_CLIENTS, backend))
+            .unwrap();
+        (id, name)
+    });
+    let mut config = config(&layout);
+    config.min_clients = 2;
+    config.allow_dynamic_preprocessing = true;
+    let mut mesh = StandingMesh::start(config)
+        .await
+        .expect("start direct-input mesh");
+    let info = mesh.info();
+    let admitter = info.admitter();
+    let roster = (0..2)
+        .map(|slot| StandingClientAdmissionV1 {
+            certificate: format!("client{slot}.crt"),
+            manifest_slot: slot,
+        })
+        .collect::<Vec<_>>();
+    for (program_id, backend) in programs {
+        for (present, expected) in [
+            (vec![(0, 5), (1, 7)], "12"),
+            (vec![(1, 9)], "9"),
+            (vec![], "0"),
+        ] {
+            let execution = admitter
+                .admit_direct(
+                    program_id,
+                    "main",
+                    roster.clone(),
+                    AdmitTimeouts::default(),
+                    NonZeroU32::new(3).unwrap(),
+                )
+                .await
+                .unwrap();
+            futures::future::join_all(
+                present
+                    .iter()
+                    .map(|&(slot, input)| send_direct_input(info, execution, backend, slot, input)),
+            )
+            .await;
+            if let Err(error) = admitter
+                .wait_until_completed(execution, Duration::from_secs(20))
+                .await
+            {
+                for party in 0..PARTIES {
+                    eprintln!(
+                        "party {party}: {}",
+                        std::fs::read_to_string(layout.node_log(party)).unwrap_or_default()
+                    );
+                }
+                panic!("{backend} direct execution {execution}: {error}");
+            }
+            let expected_slots = present
+                .iter()
+                .map(|&(slot, _)| slot as usize)
+                .collect::<Vec<_>>();
+            for party in 0..PARTIES {
+                let progress =
+                    StandingInputProgressV1::read(&layout.control_dir(party), party, execution)
+                        .unwrap()
+                        .expect("progress event");
+                assert_eq!(progress.submitted_client_slots, expected_slots);
+                let result = std::fs::read_to_string(
+                    layout.result_dir(party).join(format!("{execution}.txt")),
+                )
+                .unwrap();
+                assert_eq!(
+                    result, expected,
+                    "{backend} party {party} execution {execution}"
+                );
+            }
+        }
+    }
     mesh.shutdown().await;
 }

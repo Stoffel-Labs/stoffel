@@ -9,6 +9,7 @@ All notable changes to the Stoffel crates are tracked here.
 - Added `stoffel start-mesh`, `stoffel stop-mesh` and `stoffel run --mesh`: start a named standing mesh of local MPC parties once and run any number of executions on it, including in parallel.
 - Added `StandingMesh`, `StandingAdmitter` and `run_on_standing_mesh` to `stoffel-vm-runner`, and `vm::execute_on_standing_mesh` to the SDK.
 - Standing nodes record each execution's VM return when `STOFFEL_STANDING_RESULT_DIR` is set, and report bootnode and node readiness through marker files.
+- Standing admissions can opt into party-direct HoneyBadger or AVSS inputs. Parties publish the submitted client slots when input collection closes.
 
 #### Changed
 
