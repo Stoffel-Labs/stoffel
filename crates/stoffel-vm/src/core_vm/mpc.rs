@@ -42,6 +42,15 @@ impl VirtualMachine {
         self.state.set_client_roster(clients);
     }
 
+    /// Index client inputs by position in the sorted roster for this MPC engine.
+    /// Input shares and output destinations retain their original client IDs.
+    pub fn set_positional_client_roster<I>(&mut self, clients: I)
+    where
+        I: IntoIterator<Item = stoffelnet::network_utils::ClientId>,
+    {
+        self.state.set_positional_client_roster(clients);
+    }
+
     pub(crate) fn client_input_store_for_async_engine<E: AsyncMpcEngine + ?Sized>(
         &self,
         engine: &E,

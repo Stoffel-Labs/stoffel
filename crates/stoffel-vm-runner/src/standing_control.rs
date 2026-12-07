@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Read};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,11 @@ pub enum StandingControlCommandV1 {
     Prepare {
         admission: StandingExecutionAdmissionV1,
     },
+    /// Collect client inputs over the authenticated party mesh.
+    PrepareDirect {
+        admission: StandingExecutionAdmissionV1,
+        hello_timeout_seconds: NonZeroU32,
+    },
     Cancel {
         execution_id: String,
     },
@@ -91,6 +97,51 @@ pub struct ResolvedStandingExecutionAdmissionV1 {
     /// Vector position is the same execution-local client ordinal.
     pub expected_client_certificate_identities: Vec<CertificateIdentity>,
     pub config_digest: [u8; 32],
+    /// Present only for party-direct admissions.
+    pub direct_hello_timeout: Option<Duration>,
+}
+
+/// Client manifest slots whose input shares were accepted at collection close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingInputProgressV1 {
+    pub execution_id: ExecutionId,
+    pub submitted_client_slots: Vec<usize>,
+}
+
+impl StandingInputProgressV1 {
+    fn path(control_root: &Path, party_id: usize, execution_id: ExecutionId) -> PathBuf {
+        control_root
+            .join("events")
+            .join(format!("party{party_id}"))
+            .join(format!("async-{execution_id}-inputs_closed.json"))
+    }
+
+    /// Read one party's report. `None` means the party has not reported a completed collection.
+    pub fn read(
+        control_root: &Path,
+        party_id: usize,
+        execution_id: ExecutionId,
+    ) -> Result<Option<Self>, StandingControlError> {
+        let path = Self::path(control_root, party_id, execution_id);
+        match read_json::<Self>(&path, "input progress") {
+            Ok(progress) if progress.execution_id == execution_id => Ok(Some(progress)),
+            Ok(_) => Err(StandingControlError::InvalidCommand(format!(
+                "input progress at {} has the wrong execution ID",
+                path.display()
+            ))),
+            Err(StandingControlError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn write(&self, control_root: &Path, party_id: usize) -> Result<(), StandingControlError> {
+        atomic_write_json(&Self::path(control_root, party_id, self.execution_id), self)
+    }
 }
 
 /// One immutable, content-addressed program loaded when the standing node starts.
@@ -300,6 +351,14 @@ impl StandingClientCatalog {
             .values()
             .map(|identity| identity.transport_public_key.clone())
     }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 // async-trait 0.1.88 emits a redundant must_use on its generated future.
@@ -483,28 +542,38 @@ impl StandingNodeControl {
                     .cancel(execution_id)
                     .map_err(|error| error.to_string())
             }
-            StandingControlCommandV1::Prepare { admission } => {
-                let resolved = self
-                    .resolve_admission(admission)
-                    .map_err(|error| error.to_string())?;
-                let id = resolved.execution_id;
-                if self.retired_executions.join(id.to_string()).is_file() {
-                    return Err(format!("execution {id} is retired"));
-                }
-                retire_execution(&self.retired_executions, id)
-                    .map_err(|error| error.to_string())?;
-                let spec = ExecutionSpecV1::new(id, resolved.program_id);
-                let handler = Arc::clone(&self.handler);
-                self.supervisor
-                    .prepare(spec, move |context| handler.prepare(resolved, context))
-                    .map_err(|error| error.to_string())
-            }
+            StandingControlCommandV1::Prepare { admission } => self.prepare(admission, None),
+            StandingControlCommandV1::PrepareDirect {
+                admission,
+                hello_timeout_seconds,
+            } => self.prepare(admission, Some(hello_timeout_seconds)),
         }
+    }
+
+    fn prepare(
+        &self,
+        admission: StandingExecutionAdmissionV1,
+        hello_timeout_seconds: Option<NonZeroU32>,
+    ) -> Result<NodeEvent, String> {
+        let resolved = self
+            .resolve_admission(admission, hello_timeout_seconds)
+            .map_err(|error| error.to_string())?;
+        let id = resolved.execution_id;
+        if self.retired_executions.join(id.to_string()).is_file() {
+            return Err(format!("execution {id} is retired"));
+        }
+        retire_execution(&self.retired_executions, id).map_err(|error| error.to_string())?;
+        let spec = ExecutionSpecV1::new(id, resolved.program_id);
+        let handler = Arc::clone(&self.handler);
+        self.supervisor
+            .prepare(spec, move |context| handler.prepare(resolved, context))
+            .map_err(|error| error.to_string())
     }
 
     fn resolve_admission(
         &self,
         admission: StandingExecutionAdmissionV1,
+        hello_timeout_seconds: Option<NonZeroU32>,
     ) -> Result<ResolvedStandingExecutionAdmissionV1, StandingControlError> {
         let execution_id = parse_execution_id(&admission.execution_id)?;
         if execution_id.is_zero() {
@@ -533,7 +602,11 @@ impl StandingNodeControl {
                 admission.entry
             )));
         }
-        validate_client_io_admission(&admission.clients, &program.client_io_manifest)?;
+        validate_client_io_admission(
+            &admission.clients,
+            &program.client_io_manifest,
+            hello_timeout_seconds.is_some(),
+        )?;
 
         let mut expected_client_public_keys = Vec::with_capacity(admission.clients.len());
         let mut expected_client_certificate_identities =
@@ -569,6 +642,10 @@ impl StandingNodeControl {
         for identity in &expected_client_certificate_identities {
             hasher.update(identity.as_bytes());
         }
+        if let Some(seconds) = hello_timeout_seconds {
+            hasher.update(b"party-direct");
+            hasher.update(&seconds.get().to_le_bytes());
+        }
         let config_digest = *hasher.finalize().as_bytes();
 
         Ok(ResolvedStandingExecutionAdmissionV1 {
@@ -579,6 +656,8 @@ impl StandingNodeControl {
             expected_client_public_keys,
             expected_client_certificate_identities,
             config_digest,
+            direct_hello_timeout: hello_timeout_seconds
+                .map(|seconds| Duration::from_secs(seconds.get().into())),
         })
     }
 
@@ -674,17 +753,12 @@ fn validate_standing_preprocessing_manifest(
     Ok(())
 }
 
-/// Require the authenticated client-to-slot mapping to cover the compiled
-/// client manifest exactly. Input-bearing slots and their per-client counts are
-/// deliberately not repeated in the admission: execution setup derives them
-/// from this same content-addressed manifest.
-///
-/// There is no one-byte client-count cap here: standing executions route every
-/// client's input and output through the coordinator, keyed by public key and
-/// u64 mask index, and never assign clients a one-byte MPC protocol ID.
+/// Require every concrete manifest slot. Direct admissions may also register
+/// slots covered by a runtime input template.
 fn validate_client_io_admission(
     clients: &[StandingClientAdmissionV1],
     manifest: &ClientIoManifest,
+    direct: bool,
 ) -> Result<(), StandingControlError> {
     let mut roster_slots = HashSet::with_capacity(clients.len());
     for client in clients {
@@ -711,7 +785,15 @@ fn validate_client_io_admission(
         }
     }
 
-    if roster_slots != manifest_slots {
+    let valid_roster = if direct {
+        manifest_slots.is_subset(&roster_slots)
+            && roster_slots
+                .difference(&manifest_slots)
+                .all(|&slot| manifest.input_types_for_client_slot(slot as u64).is_some())
+    } else {
+        roster_slots == manifest_slots
+    };
+    if !valid_roster {
         let mut admitted = roster_slots.into_iter().collect::<Vec<_>>();
         let mut compiled = manifest_slots.into_iter().collect::<Vec<_>>();
         admitted.sort_unstable();
@@ -987,13 +1069,13 @@ mod tests {
     #[test]
     fn standing_client_bindings_cover_manifest_exactly() {
         let admission = vec![client("client1.crt", 1), client("client0.crt", 0)];
-        validate_client_io_admission(&admission, &manifest(&[0, 1])).unwrap();
+        validate_client_io_admission(&admission, &manifest(&[0, 1]), false).unwrap();
 
         let duplicate_slot = vec![client("client0.crt", 0), client("client1.crt", 0)];
-        assert!(validate_client_io_admission(&duplicate_slot, &manifest(&[0, 1])).is_err());
+        assert!(validate_client_io_admission(&duplicate_slot, &manifest(&[0, 1]), false).is_err());
 
         let missing_slot = vec![client("client0.crt", 0)];
-        assert!(validate_client_io_admission(&missing_slot, &manifest(&[0, 1])).is_err());
+        assert!(validate_client_io_admission(&missing_slot, &manifest(&[0, 1]), false).is_err());
 
         // Larger than the one-byte MPC client ID domain the direct client
         // protocols use; standing admission does not depend on it.
@@ -1002,7 +1084,7 @@ mod tests {
             .iter()
             .map(|slot| client("client.crt", *slot as usize))
             .collect::<Vec<_>>();
-        validate_client_io_admission(&large, &manifest(&slots)).unwrap();
+        validate_client_io_admission(&large, &manifest(&slots), false).unwrap();
     }
 
     #[test]

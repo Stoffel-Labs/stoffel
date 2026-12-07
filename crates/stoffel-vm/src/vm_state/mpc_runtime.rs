@@ -17,6 +17,7 @@ use stoffelnet::network_utils::ClientId;
 pub(super) struct MpcRuntimeState {
     engine: Option<Arc<dyn MpcEngine>>,
     client_store: Arc<ClientInputStore>,
+    positional_client_inputs: bool,
     reveal_batcher: RevealBatcher,
 }
 
@@ -46,6 +47,7 @@ impl MpcRuntimeState {
         Self {
             engine: None,
             client_store: Arc::new(ClientInputStore::new()),
+            positional_client_inputs: false,
             reveal_batcher: RevealBatcher::new(),
         }
     }
@@ -57,6 +59,7 @@ impl MpcRuntimeState {
 
     fn clear_engine_scoped_state(&mut self) {
         self.client_store.clear();
+        self.positional_client_inputs = false;
         self.reveal_batcher.clear_all();
     }
 
@@ -75,6 +78,7 @@ impl MpcRuntimeState {
         cloned
             .client_store
             .set_client_roster(self.client_store.snapshot_client_roster());
+        cloned.positional_client_inputs = self.positional_client_inputs;
         cloned
     }
 
@@ -172,7 +176,19 @@ impl MpcRuntimeState {
     }
 
     pub(super) fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId> {
-        self.client_store.client_id_for_slot(index)
+        if self.positional_client_inputs {
+            self.client_store.client_id_at(index)
+        } else {
+            self.client_store.client_id_for_slot(index)
+        }
+    }
+
+    pub(super) fn set_positional_client_roster<I>(&mut self, clients: I)
+    where
+        I: IntoIterator<Item = ClientId>,
+    {
+        self.set_client_roster(clients);
+        self.positional_client_inputs = true;
     }
 
     pub(super) fn clear_client_inputs(&self) {
@@ -314,15 +330,12 @@ impl MpcRuntimeState {
         share_index: ClientShareIndex,
         request: ClientShareRequest,
     ) -> VmResult<Value> {
-        let client_id = self
-            .client_store
-            .client_id_for_slot(client_index)
-            .ok_or_else(|| {
-                format!(
-                    "No client share at client slot {} and share index {}",
-                    client_index, share_index
-                )
-            })?;
+        let client_id = self.client_id_at_index(client_index).ok_or_else(|| {
+            format!(
+                "No client share at client slot {} and share index {}",
+                client_index, share_index
+            )
+        })?;
         self.client_share_as(client_id, share_index, request)
     }
 

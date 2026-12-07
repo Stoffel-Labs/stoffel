@@ -55,7 +55,8 @@ use stoffel_vm::storage::preproc::{
 use stoffel_vm::storage::{LocalStorage, RedbLocalStorage};
 use stoffel_vm_runner::{
     ResolvedStandingExecutionAdmissionV1, ReturnedShare, StandingClientCatalog,
-    StandingExecutionHandler, StandingNodeControl, StandingProgram, StandingProgramCatalog,
+    StandingExecutionHandler, StandingInputProgressV1, StandingNodeControl, StandingProgram,
+    StandingProgramCatalog,
 };
 use stoffel_vm_types::compiled_binary::{
     BinaryError, ClientIoManifest, ClientIoSchema, CompiledBinary,
@@ -619,12 +620,21 @@ fn plan_preprocessing_with_input_validation(
     n_client_random: usize,
     input_types: &BTreeMap<usize, Vec<ShareType>>,
 ) -> PlannedPreprocessing {
-    let mut plan = plan_preprocessing(demand, threshold, n_client_random);
     let bits = input_types
         .values()
         .flatten()
         .filter(|ty| **ty == ShareType::boolean())
         .count();
+    plan_preprocessing_with_boolean_inputs(demand, threshold, n_client_random, bits)
+}
+
+fn plan_preprocessing_with_boolean_inputs(
+    demand: &stoffel_vm_types::compiled_binary::PreprocessingDemand,
+    threshold: usize,
+    n_client_random: usize,
+    bits: usize,
+) -> PlannedPreprocessing {
+    let mut plan = plan_preprocessing(demand, threshold, n_client_random);
     if bits > 0 {
         plan.n_triples =
             band_pow2(plan.n_triples.saturating_add(bits).max(2 * threshold + 1) as u64) as usize;
@@ -728,6 +738,7 @@ enum PreprocessingExchangePhase {
     ReservoirAllocationCommit,
     HoneyBadgerTransportReady,
     AvssTransportReady,
+    StandingClientPresence,
 }
 
 impl PreprocessingExchangePhase {
@@ -736,6 +747,7 @@ impl PreprocessingExchangePhase {
             Self::AvssEcdh => b"stoffel-avss-ecdh-transcript-v2",
             Self::HoneyBadgerTransportReady => b"stoffel-hb-transport-ready-v1",
             Self::AvssTransportReady => b"stoffel-avss-transport-ready-v1",
+            Self::StandingClientPresence => b"stoffel-standing-client-presence-v1",
             Self::HoneyBadgerInventory => b"stoffel-hb-preprocessing-inventory-v2",
             Self::HoneyBadgerReady => b"stoffel-hb-preprocessing-ready-v2",
             Self::AvssInventory => b"stoffel-avss-preprocessing-inventory-v2",
@@ -3207,14 +3219,16 @@ fn client_input_setup_plan(
 async fn prepare_party_clients(
     client_inbox: &mut mpsc::Receiver<ExecutionInboundMessage>,
     expected_count: Option<usize>,
-    expected_bindings: Option<&[ClientProtocolBinding]>,
+    admitted_bindings: Option<Vec<ClientProtocolBinding>>,
     input_types: &BTreeMap<usize, Vec<ShareType>>,
     fallback_input_count: usize,
     n_parties: usize,
 ) -> Result<PartyClients, String> {
-    let bindings =
-        admit_execution_clients(client_inbox, expected_count, expected_bindings, n_parties).await?;
-    let manifest_driven = expected_bindings.is_some();
+    let manifest_driven = admitted_bindings.is_some();
+    let bindings = match admitted_bindings {
+        Some(bindings) => bindings,
+        None => admit_execution_clients(client_inbox, expected_count, None, n_parties).await?,
+    };
     Ok(PartyClients {
         input_setup: client_input_setup_plan(
             &bindings,
@@ -3228,25 +3242,17 @@ async fn prepare_party_clients(
     })
 }
 
-fn client_preprocessing_count(
+fn one_shot_client_preprocessing_count(
     clients: &PartyClients,
-    deployment_mode: DeploymentMode,
-    input_types: &BTreeMap<usize, Vec<ShareType>>,
     client_count_hint: usize,
     fallback_input_count: usize,
 ) -> Result<usize, String> {
-    if deployment_mode == DeploymentMode::Standing {
-        checked_client_input_total(input_types.values().map(Vec::len))
-    } else if clients.manifest_driven {
-        checked_client_input_total(clients.input_setup.iter().map(|setup| setup.input_count))
-    } else {
-        clients
-            .route_ids
-            .len()
-            .max(client_count_hint)
-            .checked_mul(fallback_input_count)
-            .ok_or_else(|| "client input preprocessing demand exceeds usize".to_owned())
-    }
+    clients
+        .route_ids
+        .len()
+        .max(client_count_hint)
+        .checked_mul(fallback_input_count)
+        .ok_or_else(|| "client input preprocessing demand exceeds usize".to_owned())
 }
 
 async fn send_client_instances(
@@ -4624,36 +4630,14 @@ async fn admit_execution_clients(
     }
     let mut bindings = Vec::new();
     if let Some(expected) = wait_for {
-        let deadline = tokio::time::Instant::now() + honeybadger_protocol_timeout();
-        let mut clients = HashSet::with_capacity(expected);
-        while clients.len() < expected {
-            let inbound = tokio::time::timeout_at(deadline, client_inbox.recv())
-                .await
-                .map_err(|_| {
-                    format!(
-                        "timeout waiting for execution client hellos ({}/{expected})",
-                        clients.len()
-                    )
-                })?
-                .ok_or_else(|| {
-                    "execution client inbox closed while waiting for client hellos".to_owned()
-                })?;
-            match inbound.source {
-                ExecutionTransportSource::Client(client_id)
-                    if inbound.kind == ExecutionMessageKind::Control
-                        && inbound.payload == EXECUTION_CLIENT_HELLO_V1
-                        && expected_client_ids
-                            .as_ref()
-                            .is_none_or(|allowed| allowed.contains(&client_id)) =>
-                {
-                    clients.insert(client_id);
-                }
-                // Valid clients wait for INST before sending MPC payloads.
-                // Premature or unrelated traffic is not replayed into the
-                // execution after admission.
-                _ => {}
-            }
-        }
+        let clients = collect_execution_client_hellos(
+            client_inbox,
+            expected,
+            expected_client_ids.as_ref(),
+            honeybadger_protocol_timeout(),
+            false,
+        )
+        .await?;
         bindings = resolve_client_protocol_bindings(expected_client_bindings, clients, n_parties)?;
     } else if expected_client_bindings.is_some() {
         bindings =
@@ -4663,20 +4647,62 @@ async fn admit_execution_clients(
     Ok(bindings)
 }
 
+async fn collect_execution_client_hellos(
+    client_inbox: &mut mpsc::Receiver<ExecutionInboundMessage>,
+    expected: usize,
+    allowed: Option<&HashSet<ClientId>>,
+    timeout: Duration,
+    allow_absent: bool,
+) -> Result<HashSet<ClientId>, String> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut clients = HashSet::with_capacity(expected);
+    while clients.len() < expected {
+        let inbound = tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                if allow_absent {
+                    break;
+                }
+                return Err(format!("timeout waiting for execution client hellos ({}/{expected})", clients.len()));
+            }
+            inbound = client_inbox.recv() => inbound.ok_or_else(|| {
+                "execution client inbox closed while waiting for client hellos".to_owned()
+            })?,
+        };
+        if let ExecutionTransportSource::Client(client_id) = inbound.source {
+            if inbound.kind == ExecutionMessageKind::Control
+                && inbound.payload == EXECUTION_CLIENT_HELLO_V1
+                && allowed.is_none_or(|ids| ids.contains(&client_id))
+            {
+                clients.insert(client_id);
+            }
+        }
+    }
+    Ok(clients)
+}
+
 enum PartyPreprocessing {
     OneShot,
-    Reservoir { burst_capacity: usize },
-    Execution(OwnedPreprocBundle),
+    Reservoir(PlannedPreprocessing),
+    Execution(PlannedPreprocessing, OwnedPreprocBundle),
 }
 
 impl PartyPreprocessing {
-    fn into_parts(self) -> (DeploymentMode, usize, bool, Option<OwnedPreprocBundle>) {
+    fn into_parts(
+        self,
+    ) -> (
+        DeploymentMode,
+        Option<PlannedPreprocessing>,
+        bool,
+        Option<OwnedPreprocBundle>,
+    ) {
         match self {
-            Self::OneShot => (DeploymentMode::OneShot, 1, false, None),
-            Self::Reservoir { burst_capacity } => {
-                (DeploymentMode::Standing, burst_capacity, true, None)
+            Self::OneShot => (DeploymentMode::OneShot, None, false, None),
+            Self::Reservoir(plan) => (DeploymentMode::Standing, Some(plan), true, None),
+            Self::Execution(plan, bundle) => {
+                (DeploymentMode::Standing, Some(plan), false, Some(bundle))
             }
-            Self::Execution(bundle) => (DeploymentMode::Standing, 1, false, Some(bundle)),
         }
     }
 }
@@ -4692,7 +4718,7 @@ struct PartySetup<'a> {
     t: usize,
     instance_id: u64,
     expected_client_count: Option<usize>,
-    expected_client_bindings: Option<Arc<Vec<ClientProtocolBinding>>>,
+    admitted_client_bindings: Option<Vec<ClientProtocolBinding>>,
     expected_client_reservation_identities: Option<Arc<BTreeMap<ClientId, DurableIdentityDigest>>>,
     client_count_hint: usize,
     client_input_count: usize,
@@ -4723,7 +4749,7 @@ where
         t,
         instance_id,
         expected_client_count,
-        expected_client_bindings,
+        admitted_client_bindings,
         expected_client_reservation_identities,
         client_count_hint,
         client_input_count,
@@ -4734,12 +4760,8 @@ where
         preprocessing,
         execution_tasks,
     } = setup;
-    let (
-        deployment_mode,
-        preprocessing_burst_capacity,
-        use_program_preproc_reservoir,
-        preallocated_bundle,
-    ) = preprocessing.into_parts();
+    let (deployment_mode, standing_plan, use_program_preproc_reservoir, preallocated_bundle) =
+        preprocessing.into_parts();
 
     let protocol_network = ExecutionScopedNetwork::for_party((*net).clone(), execution_id)
         .map_err(|error| format!("invalid HoneyBadger execution transport: {error}"))?
@@ -4751,7 +4773,7 @@ where
     let clients = prepare_party_clients(
         &mut execution_inbox.client,
         expected_client_count,
-        expected_client_bindings.as_deref().map(Vec::as_slice),
+        admitted_client_bindings,
         client_input_types,
         client_input_count,
         n,
@@ -4773,20 +4795,23 @@ where
     // reveals only the program's size octave (privacy), not its exact operation
     // counts. The plan folds in the dependency that prandbit generation consumes
     // a triple + random per bit, and a baseline so light programs still run.
-    let n_client_random = client_preprocessing_count(
-        &clients,
-        deployment_mode,
-        client_input_types,
-        client_count_hint,
-        client_input_count,
-    )?;
-    let plan = plan_preprocessing_with_input_validation(
-        &preprocessing_demand,
-        t,
-        n_client_random,
-        client_input_types,
-    )
-    .checked_scale(preprocessing_burst_capacity)?;
+    let plan = match standing_plan {
+        Some(plan) => plan,
+        None => {
+            let n_client_random = one_shot_client_preprocessing_count(
+                &clients,
+                client_count_hint,
+                client_input_count,
+            )?;
+            plan_preprocessing_with_input_validation(
+                &preprocessing_demand,
+                t,
+                n_client_random,
+                client_input_types,
+            )
+        }
+    };
+
     let n_triples = plan.n_triples;
     let n_random = plan.n_random;
     let n_prandbit = plan.n_prandbit;
@@ -5258,7 +5283,7 @@ where
         t,
         instance_id,
         expected_client_count,
-        expected_client_bindings,
+        admitted_client_bindings,
         expected_client_reservation_identities: _,
         client_count_hint,
         client_input_count,
@@ -5269,12 +5294,8 @@ where
         preprocessing,
         execution_tasks,
     } = setup;
-    let (
-        deployment_mode,
-        preprocessing_burst_capacity,
-        use_program_preproc_reservoir,
-        preallocated_bundle,
-    ) = preprocessing.into_parts();
+    let (deployment_mode, standing_plan, use_program_preproc_reservoir, preallocated_bundle) =
+        preprocessing.into_parts();
 
     let protocol_network = ExecutionScopedNetwork::for_party((*net).clone(), execution_id)
         .map_err(|error| format!("invalid AVSS execution transport: {error}"))?
@@ -5286,7 +5307,7 @@ where
     let clients = prepare_party_clients(
         &mut execution_inbox.client,
         expected_client_count,
-        expected_client_bindings.as_deref().map(Vec::as_slice),
+        admitted_client_bindings,
         client_input_types,
         client_input_count,
         n,
@@ -5366,20 +5387,23 @@ where
         .map_err(|error| format!("Invalid AVSS execution identity: {error}"))?
         .with_local_identity(identity)
         .with_input_ids(mpc_input_ids);
-    let n_client_random = client_preprocessing_count(
-        &clients,
-        deployment_mode,
-        client_input_types,
-        client_count_hint,
-        client_input_count,
-    )?;
-    let planned = plan_preprocessing_with_input_validation(
-        &preprocessing_demand,
-        t,
-        n_client_random,
-        client_input_types,
-    )
-    .checked_scale(preprocessing_burst_capacity)?;
+    let planned = match standing_plan {
+        Some(plan) => plan,
+        None => {
+            let n_client_random = one_shot_client_preprocessing_count(
+                &clients,
+                client_count_hint,
+                client_input_count,
+            )?;
+            plan_preprocessing_with_input_validation(
+                &preprocessing_demand,
+                t,
+                n_client_random,
+                client_input_types,
+            )
+        }
+    };
+
     let engine = AvssMpcEngine::<F, G>::from_config(
         AvssEngineConfig::new(session, sk_i, pk_map)
             .with_deployment_mode(deployment_mode)
@@ -5815,7 +5839,7 @@ where
             t,
             instance_id,
             expected_client_count: None,
-            expected_client_bindings: None,
+            admitted_client_bindings: None,
             expected_client_reservation_identities: None,
             client_count_hint: input_ids.len(),
             client_input_count,
@@ -6095,7 +6119,8 @@ fn validate_reservoir_allocation_admission(
 struct StandingReservoirState {
     program: Arc<StandingProgram>,
     per_execution: PoolAvailability,
-    material_capacity: usize,
+    execution_plan: PlannedPreprocessing,
+    reservoir_plan: PlannedPreprocessing,
     lane: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -6154,20 +6179,42 @@ fn standing_reservoir_plan(
     manifest: &ClientIoManifest,
     threshold: usize,
     burst_capacity: usize,
-) -> Result<(PlannedPreprocessing, PlannedPreprocessing, usize), String> {
-    let client_input_total =
-        checked_client_input_total(manifest.clients.iter().map(|client| client.inputs.len()))?;
-    let per_execution = plan_preprocessing_with_input_validation(
+    direct_client_capacity: usize,
+) -> Result<(PlannedPreprocessing, PlannedPreprocessing), String> {
+    // Concrete and dynamic schemas may have different lengths and Boolean counts.
+    // Budget the largest template per possible direct client; each execution can
+    // burn unused material without changing its correlated reservoir allocation.
+    let schemas = manifest
+        .clients
+        .iter()
+        .map(|client| client.inputs.as_slice());
+    let templates = manifest
+        .dynamic_client_inputs
+        .iter()
+        .map(|client| client.inputs.as_slice());
+    let total = |count: fn(&[ShareType]) -> usize| -> Result<usize, String> {
+        let maximum = templates.clone().map(count).max().unwrap_or(0);
+        let dynamic = maximum
+            .checked_mul(direct_client_capacity)
+            .ok_or_else(|| "standing dynamic client-input demand exceeds usize".to_owned())?;
+        checked_client_input_total(schemas.clone().map(count).chain(std::iter::once(dynamic)))
+    };
+    let per_execution = plan_preprocessing_with_boolean_inputs(
         &manifest.preprocessing_demand,
         threshold,
-        client_input_total,
-        &manifest_client_input_types(manifest, None),
+        total(<[ShareType]>::len)?,
+        total(|inputs| {
+            inputs
+                .iter()
+                .filter(|ty| **ty == ShareType::boolean())
+                .count()
+        })?,
     );
     let material_capacity = burst_capacity
         .checked_add(1)
         .ok_or_else(|| "standing reservoir burst capacity overflows usize".to_owned())?;
     let high = per_execution.checked_scale(material_capacity)?;
-    Ok((per_execution, high, material_capacity))
+    Ok((per_execution, high))
 }
 
 fn availability_reached_refill_threshold(
@@ -6191,6 +6238,9 @@ struct StandingRunnerExecutionHandler {
     threshold: usize,
     pool_id: ExecutionId,
     coordinator_addr: (String, u16),
+    control_dir: PathBuf,
+    control_party_id: usize,
+    direct_client_capacity: usize,
     coordinator_cert_der: Vec<u8>,
     coordinator_key_der: Vec<u8>,
     node_rpc: Arc<OffChainNodeRPCServer>,
@@ -6238,6 +6288,7 @@ impl PreparedNodeExecution for StandingPreparedExecution {
                 execution_inbox,
                 &self.execution_tasks,
                 preprocessing_bundle,
+                self.reservoir.execution_plan,
             ) => result,
         }
     }
@@ -6279,15 +6330,21 @@ impl StandingRunnerExecutionHandler {
         {
             let manifest_slot = u64::try_from(client.manifest_slot)
                 .map_err(|_| "standing client manifest slot exceeds u64".to_owned())?;
-            let schema = schemas.get(&manifest_slot).ok_or_else(|| {
+            let schema = schemas.get(&manifest_slot);
+            if schema.is_some_and(|schema| !schema.outputs.is_empty()) {
+                output_clients.push(public_key.clone());
+            }
+            // Direct clients never reserve or submit coordinator masks. The
+            // coordinator still owns phase transitions and output delivery.
+            if admission.direct_hello_timeout.is_some() {
+                continue;
+            }
+            let schema = schema.ok_or_else(|| {
                 format!(
                     "standing client slot {} is absent from the program manifest",
                     client.manifest_slot
                 )
             })?;
-            if !schema.outputs.is_empty() {
-                output_clients.push(public_key.clone());
-            }
             if schema.inputs.is_empty() {
                 continue;
             }
@@ -6401,15 +6458,16 @@ impl StandingRunnerExecutionHandler {
         for program in programs {
             let preproc_program_id =
                 standing_preproc_pool_program_id(self.pool_id, program.program_id);
-            let (per_execution_plan, high_plan, material_capacity) = standing_reservoir_plan(
+            let (per_execution_plan, high_plan) = standing_reservoir_plan(
                 &program.client_io_manifest,
                 self.threshold,
                 burst_capacity,
+                self.direct_client_capacity,
             )?;
             let warm_execution_id =
                 standing_reservoir_warm_execution_id(self.pool_id, program.program_id);
             let generation_id = self
-                .warm_reservoir_program(&program, warm_execution_id, material_capacity)
+                .warm_reservoir_program(&program, warm_execution_id, high_plan)
                 .await?;
             let source_scope = PreprocKeyScope::new(
                 preproc_program_id,
@@ -6447,7 +6505,8 @@ impl StandingRunnerExecutionHandler {
                 Arc::new(StandingReservoirState {
                     program,
                     per_execution,
-                    material_capacity,
+                    execution_plan: per_execution_plan,
+                    reservoir_plan: high_plan,
                     lane: Arc::new(tokio::sync::Mutex::new(())),
                 }),
             );
@@ -6486,7 +6545,7 @@ impl StandingRunnerExecutionHandler {
                 result = handler.warm_reservoir_program(
                     &state.program,
                     refill_execution_id,
-                    state.material_capacity,
+                    state.reservoir_plan,
                 ) => result,
             };
             match result {
@@ -6689,7 +6748,7 @@ impl StandingRunnerExecutionHandler {
         &self,
         program: &StandingProgram,
         execution_id: ExecutionId,
-        burst_capacity: usize,
+        plan: PlannedPreprocessing,
     ) -> Result<[u8; 32], String> {
         let preproc_program_id = standing_preproc_pool_program_id(self.pool_id, program.program_id);
         let instance_id = stoffel_vm::net::session::derive_instance_id_for_execution(&execution_id);
@@ -6712,7 +6771,7 @@ impl StandingRunnerExecutionHandler {
             t: self.threshold,
             instance_id,
             expected_client_count: None,
-            expected_client_bindings: None,
+            admitted_client_bindings: None,
             expected_client_reservation_identities: None,
             client_count_hint: 0,
             client_input_count: 0,
@@ -6720,7 +6779,7 @@ impl StandingRunnerExecutionHandler {
             preprocessing_demand: program.client_io_manifest.preprocessing_demand,
             program_hash: preproc_program_id,
             preproc_store: Some(Arc::clone(&self.preproc_store)),
-            preprocessing: PartyPreprocessing::Reservoir { burst_capacity },
+            preprocessing: PartyPreprocessing::Reservoir(plan),
             execution_tasks: Some(&execution_tasks),
         });
 
@@ -6824,6 +6883,92 @@ impl StandingRunnerExecutionHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn agree_direct_client_bindings(
+        &self,
+        admission: &ResolvedStandingExecutionAdmissionV1,
+        inbox: &mut ExecutionInbox,
+        cancellation: &CancellationToken,
+        hello_timeout: Duration,
+    ) -> Result<Vec<ClientProtocolBinding>, String> {
+        if admission.clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let observed = collect_execution_client_hellos(
+            &mut inbox.client,
+            admission.clients.len(),
+            None, // The mux admits only the execution's certificate roster.
+            hello_timeout,
+            true,
+        )
+        .await?;
+        let presence = (0..admission.clients.len())
+            .map(|route_id| observed.contains(&route_id))
+            .collect::<Vec<_>>();
+        let control_network =
+            ExecutionScopedNetwork::for_party((*self.network).clone(), admission.execution_id)
+                .map_err(|error| format!("create direct-client presence transport: {error}"))?
+                .with_message_kind(ExecutionMessageKind::Control);
+        let (party_presence, _) = preprocessing_transcript_exchange(
+            &control_network,
+            &mut inbox.control,
+            admission.execution_id,
+            self.party_id,
+            self.parties,
+            cancellation,
+            execution_coordination_timeout(),
+            PreprocessingExchangePhase::StandingClientPresence,
+            &presence,
+        )
+        .await?;
+        if party_presence
+            .iter()
+            .any(|present| present.len() != presence.len())
+        {
+            return Err(
+                "standing direct-client presence report has the wrong roster size".to_owned(),
+            );
+        }
+        // One common roster makes protocol identities and ClientStore iteration
+        // agree even when a client reaches only some of the parties by the deadline.
+        admission
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(route_id, _)| party_presence.iter().all(|present| present[*route_id]))
+            .map(|(route_id, client)| {
+                Ok(ClientProtocolBinding {
+                    protocol_index: client_protocol_id(self.parties, route_id)?,
+                    route_id,
+                    manifest_slot: client.manifest_slot,
+                })
+            })
+            .collect()
+    }
+
+    fn report_closed_inputs(
+        &self,
+        vm: &VirtualMachine,
+        admission: &ResolvedStandingExecutionAdmissionV1,
+        client_input_types: &BTreeMap<usize, Vec<ShareType>>,
+    ) -> Result<(), String> {
+        use stoffel_vm::net::client_store::ClientShareIndex;
+        let submitted_client_slots = client_input_types
+            .iter()
+            .filter_map(|(&slot, types)| {
+                // Inputs are stored together in one contiguous entry per client.
+                let last = types.len().checked_sub(1)?;
+                vm.client_share_data(slot, ClientShareIndex::new(last))
+                    .map(|_| slot)
+            })
+            .collect();
+        StandingInputProgressV1 {
+            execution_id: admission.execution_id,
+            submitted_client_slots,
+        }
+        .write(&self.control_dir, self.control_party_id)
+        .map_err(|error| format!("write standing input progress: {error}"))
+    }
+
     async fn execute_hb_standing<F, G>(
         &self,
         vm: &mut VirtualMachine,
@@ -6840,7 +6985,7 @@ impl StandingRunnerExecutionHandler {
         // Installing the MPC engine clears engine-scoped VM state, including
         // ClientStore. Restore the admitted roster only after setup so
         // output-only clients remain visible to the Stoffel program.
-        if !admission.clients.is_empty() {
+        if admission.direct_hello_timeout.is_none() && !admission.clients.is_empty() {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
@@ -6882,41 +7027,44 @@ impl StandingRunnerExecutionHandler {
             .map_err(|error| error.to_string())?;
 
         engine.enable_client_output_capture().await;
-        let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
-        let client_roster = admission
-            .clients
-            .iter()
-            .map(|client| client.manifest_slot)
-            .collect::<Vec<_>>();
-        let client_input_slots = manifest_client_input_slots(client_input_types);
-        let input_client_ids = input_client_ids_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        );
-        let client_input_slots_by_id = input_client_slot_map_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        )?;
-        collect_hb_coordinator_inputs(
-            vm,
-            &engine,
-            &mut coord,
-            self.node_rpc.as_ref(),
-            execution_id,
-            &input_client_ids,
-            &client_input_slots_by_id,
-            Some(input_total),
-            client_input_count,
-            client_input_types,
-            standing_preproc_pool_program_id(self.pool_id, admission.program_id),
-            0,
-            self.party_id,
-        )
-        .await?;
+        if admission.direct_hello_timeout.is_none() {
+            let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
+            let client_roster = admission
+                .clients
+                .iter()
+                .map(|client| client.manifest_slot)
+                .collect::<Vec<_>>();
+            let client_input_slots = manifest_client_input_slots(client_input_types);
+            let input_client_ids = input_client_ids_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
+                client_input_count,
+            );
+            let client_input_slots_by_id = input_client_slot_map_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
+                client_input_count,
+            )?;
+            collect_hb_coordinator_inputs(
+                vm,
+                &engine,
+                &mut coord,
+                self.node_rpc.as_ref(),
+                execution_id,
+                &input_client_ids,
+                &client_input_slots_by_id,
+                Some(input_total),
+                client_input_count,
+                client_input_types,
+                standing_preproc_pool_program_id(self.pool_id, admission.program_id),
+                0,
+                self.party_id,
+            )
+            .await?;
+        }
+        self.report_closed_inputs(vm, admission, client_input_types)?;
 
         eprintln!("[party {}] proposing MPCExecution", self.party_id);
         lifecycle_coord
@@ -6987,7 +7135,7 @@ impl StandingRunnerExecutionHandler {
         // Installing the MPC engine clears engine-scoped VM state, including
         // ClientStore. Restore the admitted roster only after setup so
         // output-only clients remain visible to the Stoffel program.
-        if !admission.clients.is_empty() {
+        if admission.direct_hello_timeout.is_none() && !admission.clients.is_empty() {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
@@ -7029,87 +7177,90 @@ impl StandingRunnerExecutionHandler {
             .map_err(|error| error.to_string())?;
 
         engine.enable_client_output_capture().await;
-        let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
-        let client_input_slots = manifest_client_input_slots(client_input_types);
-        let client_roster = admission
-            .clients
-            .iter()
-            .map(|client| client.manifest_slot)
-            .collect::<Vec<_>>();
-        let client_input_slots_by_id = input_client_slot_map_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        )?;
-        if input_total > 0 {
-            let mask_shares = {
-                let node = engine.node_handle().lock().await;
-                let shares = node
-                    .preprocessing_material
-                    .lock()
-                    .await
-                    .take_v_random_shares(input_total)
-                    .map_err(|error| {
-                        format!(
-                            "not enough AVSS random shares for {input_total} client inputs: {error:?}"
-                        )
-                    })?;
-                shares
-            };
-            eprintln!("[party {}] proposing InputMaskReservation", self.party_id);
-            coord
-                .reserve_input_masks()
-                .await
-                .map_err(|error| error.to_string())?;
-            coord
-                .wait_for_round(Round::InputMaskReservation)
-                .await
-                .map_err(|error| error.to_string())?;
-            let client_to_indices = normalize_client_to_indices(
-                coord
-                    .wait_for_indices(input_total as u64)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
-            self.node_rpc
-                .add_assigned_reserved_indices_for_execution(
-                    execution_id,
-                    sorted_assigned_mask_reservations(&client_to_indices),
-                )
-                .await
-                .map_err(|error| format!("add AVSS reserved-index batch: {error:?}"))?;
-            let mask_share_pairs: Vec<(u64, &_)> = mask_shares
+        if admission.direct_hello_timeout.is_none() {
+            let input_total = self.coordinator_registration(admission, program)?.n_inputs as usize;
+            let client_input_slots = manifest_client_input_slots(client_input_types);
+            let client_roster = admission
+                .clients
                 .iter()
-                .enumerate()
-                .map(|(index, share)| (index as u64, share))
-                .collect();
-            self.node_rpc
-                .add_mask_shares_for_execution(execution_id, &mask_share_pairs)
-                .await
-                .map_err(|error| format!("add AVSS mask shares: {error:?}"))?;
-            eprintln!("[party {}] proposing InputCollection", self.party_id);
-            coord
-                .collect_inputs()
-                .await
-                .map_err(|error| error.to_string())?;
-            coord
-                .wait_for_round(Round::InputCollection)
-                .await
-                .map_err(|error| error.to_string())?;
-            let client_inputs = coord
-                .wait_for_inputs(input_total as u64, mask_shares)
-                .await
-                .map_err(|error| error.to_string())?;
-            store_reserved_client_inputs_feldman::<F, G, _>(
-                vm,
-                &client_to_indices,
-                client_inputs,
+                .map(|client| client.manifest_slot)
+                .collect::<Vec<_>>();
+            let client_input_slots_by_id = input_client_slot_map_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
                 client_input_count,
-                &client_input_slots_by_id,
-                client_input_types,
-            );
+            )?;
+            if input_total > 0 {
+                let mask_shares = {
+                    let node = engine.node_handle().lock().await;
+                    let shares = node
+                        .preprocessing_material
+                        .lock()
+                        .await
+                        .take_v_random_shares(input_total)
+                        .map_err(|error| {
+                            format!(
+                                "not enough AVSS random shares for {input_total} client inputs: {error:?}"
+                            )
+                        })?;
+                    shares
+                };
+                eprintln!("[party {}] proposing InputMaskReservation", self.party_id);
+                coord
+                    .reserve_input_masks()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coord
+                    .wait_for_round(Round::InputMaskReservation)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let client_to_indices = normalize_client_to_indices(
+                    coord
+                        .wait_for_indices(input_total as u64)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                );
+                self.node_rpc
+                    .add_assigned_reserved_indices_for_execution(
+                        execution_id,
+                        sorted_assigned_mask_reservations(&client_to_indices),
+                    )
+                    .await
+                    .map_err(|error| format!("add AVSS reserved-index batch: {error:?}"))?;
+                let mask_share_pairs: Vec<(u64, &_)> = mask_shares
+                    .iter()
+                    .enumerate()
+                    .map(|(index, share)| (index as u64, share))
+                    .collect();
+                self.node_rpc
+                    .add_mask_shares_for_execution(execution_id, &mask_share_pairs)
+                    .await
+                    .map_err(|error| format!("add AVSS mask shares: {error:?}"))?;
+                eprintln!("[party {}] proposing InputCollection", self.party_id);
+                coord
+                    .collect_inputs()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coord
+                    .wait_for_round(Round::InputCollection)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let client_inputs = coord
+                    .wait_for_inputs(input_total as u64, mask_shares)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                store_reserved_client_inputs_feldman::<F, G, _>(
+                    vm,
+                    &client_to_indices,
+                    client_inputs,
+                    client_input_count,
+                    &client_input_slots_by_id,
+                    client_input_types,
+                );
+            }
         }
+        self.report_closed_inputs(vm, admission, client_input_types)?;
 
         eprintln!("[party {}] proposing MPCExecution", self.party_id);
         lifecycle_coord
@@ -7167,9 +7318,10 @@ impl StandingRunnerExecutionHandler {
         admission: &ResolvedStandingExecutionAdmissionV1,
         program: &StandingProgram,
         context: &NodeExecutionContext,
-        execution_inbox: ExecutionInbox,
+        mut execution_inbox: ExecutionInbox,
         execution_tasks: &ExecutionTaskGroup,
         preprocessing_bundle: OwnedPreprocBundle,
+        preprocessing_plan: PlannedPreprocessing,
     ) -> Result<VmCooperativeExecutionMetrics, String> {
         let mut vm = load_standing_vm(
             &program.bytes,
@@ -7177,8 +7329,35 @@ impl StandingRunnerExecutionHandler {
                 .as_ref()
                 .map(|storage| storage.with_namespace(*context.spec.execution_id.as_bytes())),
         )?;
-        let client_input_types =
-            manifest_client_input_types(&program.client_io_manifest, Some(admission.clients.len()));
+        let admitted_client_bindings = match admission.direct_hello_timeout {
+            Some(timeout) => {
+                self.agree_direct_client_bindings(
+                    admission,
+                    &mut execution_inbox,
+                    &context.cancellation,
+                    timeout,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        let client_input_types = if admission.direct_hello_timeout.is_some() {
+            admitted_client_bindings
+                .iter()
+                .filter_map(|client| {
+                    program
+                        .client_io_manifest
+                        .input_types_for_client_slot(client.manifest_slot as u64)
+                        .map(|types| (client.manifest_slot, types.to_vec()))
+                })
+                .collect()
+        } else {
+            manifest_client_input_types(&program.client_io_manifest, Some(admission.clients.len()))
+        };
+        let present_slots = admitted_client_bindings
+            .iter()
+            .map(|binding| binding.manifest_slot)
+            .collect::<Vec<_>>();
         let manifest_client_input_count =
             client_input_types.values().map(Vec::len).max().unwrap_or(0);
         let execution_id = context.spec.execution_id;
@@ -7197,12 +7376,7 @@ impl StandingRunnerExecutionHandler {
             t: self.threshold,
             instance_id,
             expected_client_count: None,
-            // Standing executions bind no clients to MPC protocol IDs: inputs
-            // arrive as coordinator masked inputs and outputs are captured and
-            // delivered through the coordinator by public key, so no client
-            // is waited for (no hello barrier), sent an INST, or limited to the
-            // one-byte client ID domain. Some(empty) keeps setup manifest-driven.
-            expected_client_bindings: Some(Arc::new(Vec::new())),
+            admitted_client_bindings: Some(admitted_client_bindings),
             expected_client_reservation_identities: Some(
                 self.expected_client_identities(admission),
             ),
@@ -7212,7 +7386,7 @@ impl StandingRunnerExecutionHandler {
             preprocessing_demand: program.client_io_manifest.preprocessing_demand,
             program_hash: preproc_program_id,
             preproc_store: Some(Arc::clone(&self.preproc_store)),
-            preprocessing: PartyPreprocessing::Execution(preprocessing_bundle),
+            preprocessing: PartyPreprocessing::Execution(preprocessing_plan, preprocessing_bundle),
             execution_tasks: Some(execution_tasks),
         });
         let metrics = match program.backend {
@@ -7224,6 +7398,9 @@ impl StandingRunnerExecutionHandler {
                             setup.take().expect("execution setup is consumed once"),
                         )
                         .await?;
+                        if admission.direct_hello_timeout.is_some() {
+                            vm.set_positional_client_roster(present_slots.iter().copied());
+                        }
                         self.execute_hb_standing(
                             &mut vm,
                             engine,
@@ -7250,6 +7427,9 @@ impl StandingRunnerExecutionHandler {
                             setup.take().expect("execution setup is consumed once"),
                         )
                         .await?;
+                        if admission.direct_hello_timeout.is_some() {
+                            vm.set_positional_client_roster(present_slots.iter().copied());
+                        }
                         self.execute_avss_standing(
                             &mut vm,
                             engine,
@@ -7283,6 +7463,15 @@ impl StandingExecutionHandler for StandingRunnerExecutionHandler {
         admission: ResolvedStandingExecutionAdmissionV1,
         context: NodeExecutionContext,
     ) -> Result<Box<dyn PreparedNodeExecution>, String> {
+        if admission.direct_hello_timeout.is_some()
+            && admission.clients.len() > self.direct_client_capacity
+        {
+            return Err(format!(
+                "party-direct roster has {} clients; this mesh supports {}",
+                admission.clients.len(),
+                self.direct_client_capacity
+            ));
+        }
         let admission = Arc::new(admission);
         let reservoir = self
             .reservoirs
@@ -7714,6 +7903,9 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         threshold,
         pool_id,
         coordinator_addr,
+        control_dir: control_dir.clone(),
+        control_party_id: party_id,
+        direct_client_capacity: client_catalog.len().min(256usize.saturating_sub(parties)),
         coordinator_cert_der: cert_der,
         coordinator_key_der: key_der,
         node_rpc,
@@ -9442,7 +9634,7 @@ async fn main() {
                                 t,
                                 instance_id,
                                 expected_client_count,
-                                expected_client_bindings: None,
+                                admitted_client_bindings: None,
                                 expected_client_reservation_identities: None,
                                 client_count_hint: 0,
                                 client_input_count,
@@ -9497,7 +9689,7 @@ async fn main() {
                             t,
                             instance_id,
                             expected_client_count: None, // coordinator handles clients
-                            expected_client_bindings: None,
+                            admitted_client_bindings: None,
                             expected_client_reservation_identities: None,
                             client_count_hint: output_ids.len(),
                             client_input_count,
@@ -9655,7 +9847,7 @@ async fn main() {
                                 t,
                                 instance_id,
                                 expected_client_count,
-                                expected_client_bindings: None,
+                                admitted_client_bindings: None,
                                 expected_client_reservation_identities: None,
                                 client_count_hint: expected_client_count.unwrap_or(0),
                                 client_input_count,
@@ -10476,9 +10668,7 @@ mod tests {
             ..ClientIoManifest::default()
         };
 
-        let (per_execution, high, material_capacity) =
-            standing_reservoir_plan(&manifest, 1, 9).unwrap();
-        assert_eq!(material_capacity, 10);
+        let (per_execution, high) = standing_reservoir_plan(&manifest, 1, 9, 0).unwrap();
         assert_eq!(
             per_execution.n_random, 6,
             "one baseline pair plus four inputs"

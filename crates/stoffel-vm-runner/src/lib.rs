@@ -17,8 +17,8 @@ pub use standing_admit::{
 pub use standing_control::{
     ResolvedStandingExecutionAdmissionV1, StandingClientAdmissionV1, StandingClientCatalog,
     StandingControlCommandV1, StandingControlError, StandingControlOutcomeV1,
-    StandingExecutionAdmissionV1, StandingExecutionHandler, StandingNodeControl, StandingProgram,
-    StandingProgramCatalog,
+    StandingExecutionAdmissionV1, StandingExecutionHandler, StandingInputProgressV1,
+    StandingNodeControl, StandingProgram, StandingProgramCatalog,
 };
 pub use standing_mesh::{
     StandingMesh, StandingMeshConfig, StandingMeshError, StandingMeshInfo, StandingMeshLayout,

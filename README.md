@@ -177,6 +177,42 @@ restarts of the same mesh.
 client slot received. Programs on a mesh run exactly as it loaded them, so they
 take `ClientStore` inputs (`--client-input`) rather than named `--input` values.
 
+### Submit standing inputs directly to the parties
+
+A trusted controller can opt in per execution with
+`StandingAdmitter::admit_direct` or by publishing `operation: "prepare_direct"`
+with the usual admission payload and a positive `hello_timeout_seconds`.
+Existing `prepare` commands and `run --mesh` use coordinator-brokered inputs.
+The `clients` roster still binds each certificate to its manifest slot.
+Runtime-sized input templates also allow the controller to register additional
+slots covered by the template. The direct protocol supports up to
+`256 - number_of_parties` registered clients.
+
+After the execution is ready, each submitting client connects to all party mesh
+addresses using its registered certificate and key. For a raw integer input
+with no outputs to receive over QUIC, use:
+
+```bash
+stoffel-run --client --raw-client-io --execution-id "$EXECUTION_ID" \
+  --servers "$PARTY_MESH_ADDRESSES" --n-parties 5 --threshold 1 \
+  --mpc-backend honeybadger --cert client.crt --key client.der \
+  --inputs 42 --outputs 0
+```
+
+Use the program's backend and curve. The parties close the hello window once
+every registered client connects or the deadline expires, then agree on the
+clients that reached every party. The VM sees those clients in manifest
+slot order, with absent clients omitted from `ClientStore` indices. A connected
+input client must finish submitting within the MPC protocol timeout. Outputs
+are still delivered through the coordinator.
+
+After input collection closes, each party atomically writes
+`events/party<N>/async-<execution_id>-inputs_closed.json` under its control
+directory, for either input transport. Read it with
+`StandingInputProgressV1::read`. The report lists the registered manifest
+slots that submitted input shares. An empty list means collection completed
+without submissions. The file is absent until the party reports collection close.
+
 ### Develop with live reload
 
 ```bash
