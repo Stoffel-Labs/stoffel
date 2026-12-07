@@ -248,6 +248,7 @@ async fn open_admission_admits_run_node_clients_with_self_signed_certificates() 
         .admitter()
         .admit(
             ExecutionRequest {
+                storage: None,
                 program_hash: voting,
                 entry: "main".to_owned(),
                 client_slots: ClientSlotTable::new(vec![

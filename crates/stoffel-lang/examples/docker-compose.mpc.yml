@@ -21,7 +21,7 @@ x-party-common: &party-common
     context: ${STOFFEL_VM_DIR:-../../..}
     dockerfile: Dockerfile
     additional_contexts:
-      coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7}"
+      coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
       networking: "${STOFFEL_NETWORK_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}"
   volumes:
     - ${STOFFEL_EXAMPLES_OUT:-./dist}:/app/examples:ro
@@ -49,7 +49,7 @@ services:
       context: ${STOFFEL_VM_DIR:-../../..}
       dockerfile: docker/coordinator.Dockerfile
       additional_contexts:
-        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7}"
+        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
     hostname: coordinator
     command:
       - --bind-addr
@@ -87,7 +87,7 @@ services:
       context: ${STOFFEL_VM_DIR:-../../..}
       dockerfile: Dockerfile
       additional_contexts:
-        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7}"
+        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
         networking: "${STOFFEL_NETWORK_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}"
     volumes:
       - ${STOFFEL_EXAMPLES_OUT:-./dist}:/app/examples:ro

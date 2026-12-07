@@ -148,6 +148,8 @@ services:
       # The ids/ certificates are self-signed. With a cohort CA, pass --cohort-ca-root
       # <path> to every process instead.
       - --allow-self-signed-cohort
+      - --storage-catalog
+      - /var/lib/stoffel/catalog/storage.redb
     environment:
       # The coordinator reports its sub-RPC refusals through `tracing` — a caller certificate
       # it will not admit, a full connection pool for one identity, a subscriber that fell
@@ -164,6 +166,7 @@ services:
     networks:
       standing-net: {ipv4_address: 172.33.0.5}
     volumes:
+      - standing-storage-catalog:/var/lib/stoffel/catalog
       - ./ids/server_key.der:/app/ids/server_key.der:ro
 
   operator:
@@ -299,6 +302,7 @@ networks:
         - {subnet: 172.33.0.0/24, gateway: 172.33.0.1}
 
 volumes:
+  standing-storage-catalog: {}
   standing-party0-preproc: {}
   standing-party0-local: {}
   # The identities party 0 has admitted. An execution identity is single use, so

@@ -6,7 +6,7 @@ BASE_COMPOSE="${ROOT_DIR}/docker-compose.coordinator.reserve-index.yml"
 WAIT_TIMEOUT_SECS="${WAIT_TIMEOUT_SECS:-240}"
 COMPOSE_BUILD_FLAG="${COMPOSE_BUILD_FLAG:---build}"
 EXPECTED_OUTPUT="${EXPECTED_OUTPUT:--10}"
-COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7}}"
+COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}}"
 NETWORK_CONTEXT="${STOFFEL_NETWORK_CONTEXT:-${STOFFEL_NETWORK_DIR:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}}"
 WORKLOAD_CONTAINERS=(
     stoffel-coord-party0

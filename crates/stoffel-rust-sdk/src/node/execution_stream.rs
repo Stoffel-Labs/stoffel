@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use stoffel_mpc_coordinator_off_chain::{
-    CoordinatorIncarnation, CoordinatorLink, ExecutionNotice, PublishedExecution, Subscription,
+    CoordinatorIncarnation, CoordinatorLink, DurableStorage, ExecutionNotice, PublishedExecution,
+    Subscription,
 };
 use stoffel_mpc_coordinator_shared::admission::{
     AbortReason, AdmissionPolicy, ClientAdmissionSet, ExecutionOutcome,
@@ -98,6 +99,8 @@ pub struct AdmittedExecution {
     pub open: bool,
     /// What every party compares before consuming correlated preprocessing.
     pub config_digest: [u8; 32],
+    /// Agreed logical scope for a durable execution.
+    pub storage_scope: Option<[u8; 32]>,
 }
 
 impl AdmittedExecution {
@@ -1011,10 +1014,11 @@ impl CoordinatorExecutionStream {
         }
         let spec = ExecutionSpecV1::new(execution_id, admission.program_id);
         let handler = Arc::clone(&self.handler);
-        match self
-            .supervisor
-            .prepare(spec, move |context| handler.prepare(admission, context))
-        {
+        match self.supervisor.prepare_with_storage_scope(
+            spec,
+            admission.storage_scope,
+            move |context| handler.prepare(admission, context),
+        ) {
             Ok(_) => NoticeOutcome::Admitted { execution_id },
             Err(error) => NoticeOutcome::Refused {
                 execution_id,
@@ -1401,6 +1405,23 @@ pub fn resolve_published_execution(
         &expected_client_public_keys,
         &expected_client_certificate_identities,
     );
+    let storage_scope = if let Some(storage) = request.storage {
+        storage
+            .validate()
+            .map_err(|error| ExecutionStreamError::Admission(error.to_string()))?;
+        Some(durable_storage_scope(storage, program_id))
+    } else {
+        None
+    };
+    let config_digest = if let Some(scope) = storage_scope {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stoffel-standing-admission-storage-v1");
+        hasher.update(&config_digest);
+        hasher.update(&scope);
+        *hasher.finalize().as_bytes()
+    } else {
+        config_digest
+    };
 
     Ok(AdmittedExecution {
         execution_id,
@@ -1411,6 +1432,7 @@ pub fn resolve_published_execution(
         expected_client_certificate_identities,
         open: false,
         config_digest,
+        storage_scope,
     })
 }
 
@@ -1423,6 +1445,12 @@ fn resolve_open_execution(
     published: &PublishedExecution,
 ) -> Result<AdmittedExecution, ExecutionStreamError> {
     let request = &published.registration.request;
+    // The coordinator refuses this too: clients nobody registered must not reach a tenant's state.
+    if request.storage.is_some() {
+        return Err(ExecutionStreamError::Admission(
+            "durable storage requires a pre-registered execution".to_owned(),
+        ));
+    }
     let slots = request.client_slots.slots();
     let clients = (0..slots.len())
         .map(|manifest_slot| AdmittedClient { manifest_slot })
@@ -1468,7 +1496,23 @@ fn resolve_open_execution(
         expected_client_certificate_identities: Vec::new(),
         open: true,
         config_digest: *hasher.finalize().as_bytes(),
+        storage_scope: None,
     })
+}
+
+fn durable_storage_scope(storage: DurableStorage, program_id: [u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    if storage.storage_instance_id.is_some() {
+        hasher.update(b"stoffel-standing-tenant-program-instance-v1");
+    } else {
+        hasher.update(b"stoffel-standing-tenant-program-v1");
+    }
+    hasher.update(&storage.tenant_id);
+    hasher.update(&program_id);
+    if let Some(instance_id) = storage.storage_instance_id {
+        hasher.update(&instance_id);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// The commitment every party recomputes independently from the notice it was
@@ -1689,6 +1733,7 @@ mod tests {
             registration: ExecutionRegistration {
                 execution_id: CoordinatorExecutionId::from_bytes(execution_id),
                 request: ExecutionRequest {
+                    storage: None,
                     program_hash,
                     entry: entry.to_owned(),
                     client_slots: ClientSlotTable::new(
@@ -2099,6 +2144,44 @@ mod tests {
                 .config_digest,
             "a re-registration of one identity must not share its predecessor's digest"
         );
+    }
+
+    #[test]
+    fn durable_storage_is_committed_with_the_published_admission() {
+        let fixture = fixture();
+        let mut notice = published(
+            [11; 32],
+            fixture.program_id,
+            "main",
+            vec![
+                (fixture.client_keys[0].clone(), 0),
+                (fixture.client_keys[1].clone(), 1),
+            ],
+        );
+        let resolve = |notice: &PublishedExecution| {
+            resolve_published_execution(&fixture.programs, &fixture.clients, notice).unwrap()
+        };
+        let scratch = resolve(&notice);
+        assert!(scratch.storage_scope.is_none());
+        notice.registration.request.storage = Some(DurableStorage {
+            tenant_id: [1; 32],
+            storage_instance_id: Some([2; 32]),
+        });
+        let first = resolve(&notice);
+        notice.registration.execution_id = CoordinatorExecutionId::from_bytes([12; 32]);
+        let repeat = resolve(&notice);
+        assert_eq!(first.storage_scope, repeat.storage_scope);
+        notice
+            .registration
+            .request
+            .storage
+            .as_mut()
+            .unwrap()
+            .storage_instance_id = Some([3; 32]);
+        let second = resolve(&notice);
+        assert_ne!(first.storage_scope, second.storage_scope);
+        assert_ne!(scratch.config_digest, first.config_digest);
+        assert_ne!(repeat.config_digest, second.config_digest);
     }
 
     #[test]

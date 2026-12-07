@@ -2678,6 +2678,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "2.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eca1e9d98d5a7e9002d0013e18d5a9b000aee942eb134883a82f06ebffb6c01"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3271,7 +3280,7 @@ dependencies = [
 [[package]]
 name = "stoffel-mpc-coordinator-off-chain"
 version = "0.3.0"
-source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=60428c8c47a25110d632f49e217bc0f3f0be1ff7#60428c8c47a25110d632f49e217bc0f3f0be1ff7"
+source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=6f4cccb5228d0b409a2b5396f54c886573cafd5d#6f4cccb5228d0b409a2b5396f54c886573cafd5d"
 dependencies = [
  "ark-bls12-381",
  "ark-ff",
@@ -3284,6 +3293,7 @@ dependencies = [
  "p256",
  "rand 0.9.4",
  "rcgen",
+ "redb",
  "serde",
  "serde_json",
  "sha2",
@@ -3296,7 +3306,7 @@ dependencies = [
 [[package]]
 name = "stoffel-mpc-coordinator-shared"
 version = "0.3.0"
-source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=60428c8c47a25110d632f49e217bc0f3f0be1ff7#60428c8c47a25110d632f49e217bc0f3f0be1ff7"
+source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=6f4cccb5228d0b409a2b5396f54c886573cafd5d#6f4cccb5228d0b409a2b5396f54c886573cafd5d"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",

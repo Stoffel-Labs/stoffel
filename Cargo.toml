@@ -14,5 +14,5 @@ resolver = "2"
 exclude = ["vendor/mpc-protocols-limit-test"]
 
 [workspace.dependencies]
-stoffel-mpc-coordinator-off-chain = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "60428c8c47a25110d632f49e217bc0f3f0be1ff7" }
-stoffel-mpc-coordinator-shared = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "60428c8c47a25110d632f49e217bc0f3f0be1ff7" }
+stoffel-mpc-coordinator-off-chain = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "6f4cccb5228d0b409a2b5396f54c886573cafd5d" }
+stoffel-mpc-coordinator-shared = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "6f4cccb5228d0b409a2b5396f54c886573cafd5d" }

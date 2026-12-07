@@ -80,7 +80,7 @@ WAIT_TIMEOUT_SECS="${WAIT_TIMEOUT_SECS:-300}"
 # The only shipped program whose preprocessing targets include a Beaver triple;
 # see the overlay's header for why that is a requirement and not a preference.
 PROGRAM="${STOFFEL_PROGRAM:-/app/programs/client_mul.stflb}"
-COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7}}"
+COORDINATOR_CONTEXT="${STOFFEL_COORDINATOR_CONTEXT:-${STOFFEL_COORDINATOR_DIR:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}}"
 NETWORK_CONTEXT="${STOFFEL_NETWORK_CONTEXT:-${STOFFEL_NETWORK_DIR:-https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1}}"
 # Every container exits here, parties included: these are one-shot processes,
 # unlike the standing override's.

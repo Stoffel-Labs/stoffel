@@ -229,6 +229,7 @@ impl LocalCoordinatorRunner {
                 node_roster.clone(),
                 coord_spki.clone(),
                 ExecutionRequest {
+                    storage: None,
                     program_hash: program_id,
                     entry: self.entry.clone(),
                     client_slots: client_slots.clone(),
