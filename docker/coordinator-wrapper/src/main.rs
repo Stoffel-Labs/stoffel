@@ -71,6 +71,10 @@ struct Args {
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     operator_certs: Vec<String>,
 
+    /// Durable storage scope catalog file for standing deployments.
+    #[arg(long)]
+    storage_catalog: Option<std::path::PathBuf>,
+
     /// The corruption threshold of the node roster. `n` is the number of
     /// `--node-roster` entries.
     #[arg(long)]
@@ -208,6 +212,9 @@ async fn main() {
     );
     let mut state =
         CoordinatorRPCServerSharedBase::new(node_roster, server_spki).with_operators(operators);
+    if let Some(path) = &args.storage_catalog {
+        state = state.with_storage_catalog(path).expect("open storage catalog");
+    }
     if let Some(hash) = args.hash.as_deref() {
         let program_hash: [u8; 32] = hex::decode(hash)
             .expect("invalid hash")
@@ -216,6 +223,7 @@ async fn main() {
         let now = UnixSeconds::now();
         let registered = state
             .register_execution(ExecutionRequest {
+                storage: None,
                 program_hash,
                 entry: args.entry.clone(),
                 client_slots: ClientSlotTable::new(

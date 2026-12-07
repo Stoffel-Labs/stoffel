@@ -703,6 +703,36 @@ and let the node regenerate; there is no in-place upgrade, by design. Reservoirs
 consume them. The default nine-execution burst is admitted from ten warm
 bundles before a refill owns the program's preprocessing lane.
 
+### Durable storage and operator queries
+
+Start the coordinator with `--storage-catalog /var/lib/stoffel/catalog/storage.redb`
+and each standing party with a persistent `--local-store`. The standing Compose
+stack mounts both kinds of state. The operator resolves the authenticated tenant
+and reuses the instance ID it assigned when creating the program instance.
+`--tenant-id` selects durable storage. Include `--storage-instance-id` for an
+isolated instance or omit it to select the tenant-wide namespace explicitly.
+Both IDs use 64 hexadecimal characters and must be nonzero.
+
+```bash
+auth=(--coordinator host:31415 --coord-cert coordinator.crt --cert operator.crt --key operator.der)
+stoffel-coord-ctl submit "${auth[@]}" --program "$PROGRAM_ID" \
+  --tenant-id "$TENANT_ID" --storage-instance-id "$INSTANCE_ID"
+stoffel-coord-ctl list-tenants "${auth[@]}" --json
+stoffel-coord-ctl list-storage-scopes "${auth[@]}" --tenant-id "$TENANT_ID" --json
+```
+
+Only registered operators can query the catalog. It lists admitted scope IDs,
+including historical program builds, and survives coordinator restarts when
+its volume is retained. Party-local values stay on the parties. The CLI also
+filters by `--program-id` or `--storage-instance-id`.
+
+The standing runtime serializes access to the same scope through cleanup. The
+namespace binds the tenant, instance, compiled program, pool, roster, and
+party identity. A new build or mesh identity selects fresh state. Preserve the
+existing volumes and migrate explicitly when a deployment needs to carry
+state across that change. A run without a tenant uses execution-scoped scratch
+storage, which is cleared on cleanup and on startup.
+
 The production-shaped five-party acceptance campaigns use the current VM,
 coordinator, and networking worktrees:
 

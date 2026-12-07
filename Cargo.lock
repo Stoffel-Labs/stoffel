@@ -5681,6 +5681,7 @@ dependencies = [
  "p256",
  "rand 0.9.4",
  "rcgen",
+ "redb",
  "serde",
  "serde_json",
  "stoffel-mpc-coordinator-shared",

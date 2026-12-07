@@ -14,10 +14,13 @@
 //! hands inputs to, which are not on the node roster and so are not published
 //! anything.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::process::exit;
 
-use stoffel_mpc_coordinator_off_chain::{CoordinatorLink, ExecutionRequest};
+use stoffel_mpc_coordinator_off_chain::{
+    CoordinatorLink, DurableStorage, ExecutionRequest, STORAGE_SCOPE_PAGE_SIZE,
+};
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionId,
     PreRegisteredClient, SpkiDer, UnixSeconds,
@@ -32,10 +35,18 @@ Usage:
                            (--program <64-hex> | --program-file <path>)
                            [--entry <name>] [--client-slots <in:out,...>]
                            [--client <slot>=<cert path> ...]
+                           [--tenant-id <64-hex> [--storage-instance-id <64-hex>]]
                            [--association-timeout-secs <n>] [--input-timeout-secs <n>]
 
   stoffel-coord-ctl abort  --coordinator <host:port> --coord-cert <path>
                            --cert <path> --key <path> --execution <64-hex>
+
+  stoffel-coord-ctl list-tenants --coordinator <host:port> --coord-cert <path>
+                           --cert <path> --key <path> [--json]
+
+  stoffel-coord-ctl list-storage-scopes --coordinator <host:port> --coord-cert <path>
+                           --cert <path> --key <path> [--tenant-id <64-hex>]
+                           [--program-id <64-hex>] [--storage-instance-id <64-hex>] [--json]
 
 The coordinator mints every execution identity itself and publishes it to the
 roster, so this tool never names one: `submit` prints
@@ -48,6 +59,10 @@ roster, so this tool never names one: `submit` prints
                   certificate in --operator-certs.
   --program-file  A compiled artifact whose content address is computed here, so
                   an operator need not hash it separately.
+  --tenant-id     Tenant resolved by the operator. Selects durable storage.
+  --storage-instance-id
+                  Stable instance ID assigned by the operator. With a tenant
+                  and no instance ID, the scope is tenant-wide for this build.
   --client-slots  <inputs>:<outputs> per client slot, in slot order.
   --client        One pre-registered client per flag, in the execution-local
                   ordinal order the MPC backend numbers clients by. That ordinal
@@ -83,6 +98,10 @@ struct Flags {
     client_slots: Vec<String>,
     clients: Vec<String>,
     execution: Option<String>,
+    tenant_id: Option<[u8; 32]>,
+    storage_instance_id: Option<[u8; 32]>,
+    query_program: Option<[u8; 32]>,
+    json: bool,
     open_admission: bool,
     association_timeout_secs: u64,
     input_timeout_secs: u64,
@@ -111,6 +130,12 @@ fn parse_flags(arguments: &[String]) -> Flags {
             "--program-file" => flags.program_file = Some(value()),
             "--entry" => flags.entry = Some(value()),
             "--execution" => flags.execution = Some(value()),
+            "--tenant-id" => flags.tenant_id = Some(parse_digest(argument, &value())),
+            "--storage-instance-id" => {
+                flags.storage_instance_id = Some(parse_digest(argument, &value()))
+            }
+            "--program-id" => flags.query_program = Some(parse_digest(argument, &value())),
+            "--json" => flags.json = true,
             "--client-slots" => flags.client_slots.extend(split_list(&value())),
             "--client" => flags.clients.extend(split_list(&value())),
             "--association-timeout-secs" => {
@@ -191,11 +216,16 @@ async fn main() {
     match command.as_str() {
         "submit" => submit(&link, &flags).await,
         "abort" => abort(&link, &flags).await,
+        "list-tenants" => list_storage(&link, &flags, true).await,
+        "list-storage-scopes" => list_storage(&link, &flags, false).await,
         other => fail(format!("unknown command {other}")),
     }
 }
 
 async fn submit(link: &CoordinatorLink, flags: &Flags) {
+    if flags.storage_instance_id.is_some() && flags.tenant_id.is_none() {
+        fail("--storage-instance-id requires --tenant-id");
+    }
     let program_hash = match (&flags.program, &flags.program_file) {
         (Some(_), Some(_)) => fail("--program and --program-file name the same thing; pass one"),
         (Some(hex), None) => parse_digest("--program", hex),
@@ -204,6 +234,10 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
     };
     let now = UnixSeconds::now();
     let request = ExecutionRequest {
+        storage: flags.tenant_id.map(|tenant_id| DurableStorage {
+            tenant_id,
+            storage_instance_id: flags.storage_instance_id,
+        }),
         program_hash,
         entry: flags.entry.clone().unwrap_or_else(|| "main".to_owned()),
         client_slots: ClientSlotTable::new(
@@ -245,6 +279,80 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
         "{} {}",
         submitted.execution_id, submitted.registration_nonce
     );
+}
+
+async fn list_storage(link: &CoordinatorLink, flags: &Flags, tenants_only: bool) {
+    let mut scopes = Vec::new();
+    let mut after = None;
+    loop {
+        let page = link
+            .list_storage_scopes(after)
+            .await
+            .unwrap_or_else(|error| fail(format!("list durable storage: {error}")));
+        let exhausted = page.len() < STORAGE_SCOPE_PAGE_SIZE;
+        after = page.last().copied();
+        scopes.extend(page.into_iter().filter(|scope| {
+            flags
+                .tenant_id
+                .is_none_or(|id| id == scope.storage.tenant_id)
+                && flags
+                    .query_program
+                    .is_none_or(|id| id == scope.program_hash)
+                && flags
+                    .storage_instance_id
+                    .is_none_or(|id| scope.storage.storage_instance_id == Some(id))
+        }));
+        if exhausted {
+            break;
+        }
+    }
+
+    if tenants_only {
+        let tenants = scopes
+            .into_iter()
+            .map(|scope| hex::encode(scope.storage.tenant_id))
+            .collect::<BTreeSet<_>>();
+        if flags.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&tenants).expect("encode tenant IDs")
+            );
+        } else {
+            for tenant in tenants {
+                println!("{tenant}");
+            }
+        }
+    } else if flags.json {
+        let scopes: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                serde_json::json!({
+                    "tenant_id": hex::encode(scope.storage.tenant_id),
+                    "program_id": hex::encode(scope.program_hash),
+                    "storage_instance_id": scope.storage.storage_instance_id.map(hex::encode),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&scopes).expect("encode storage scopes")
+        );
+    } else {
+        println!("TENANT_ID\tPROGRAM_ID\tSTORAGE_INSTANCE_ID");
+        for scope in scopes {
+            println!(
+                "{}\t{}\t{}",
+                hex::encode(scope.storage.tenant_id),
+                hex::encode(scope.program_hash),
+                scope
+                    .storage
+                    .storage_instance_id
+                    .map(hex::encode)
+                    .as_deref()
+                    .unwrap_or("-")
+            );
+        }
+    }
 }
 
 async fn abort(link: &CoordinatorLink, flags: &Flags) {

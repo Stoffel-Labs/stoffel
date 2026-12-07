@@ -149,6 +149,13 @@ struct ExecutionEntry {
     cancellation: CancellationToken,
     prepare_previous: Option<CancellationToken>,
     prepare_done: CancellationToken,
+    storage_turn: Option<StorageTurn>,
+}
+
+struct StorageTurn {
+    scope: [u8; 32],
+    previous: Option<CancellationToken>,
+    done: CancellationToken,
 }
 
 impl ExecutionEntry {
@@ -156,6 +163,7 @@ impl ExecutionEntry {
         spec: ExecutionSpecV1,
         prepare_previous: Option<CancellationToken>,
         prepare_done: CancellationToken,
+        storage_turn: Option<StorageTurn>,
     ) -> Self {
         Self {
             spec,
@@ -165,6 +173,7 @@ impl ExecutionEntry {
             cancellation: CancellationToken::new(),
             prepare_previous,
             prepare_done,
+            storage_turn,
         }
     }
 
@@ -192,6 +201,7 @@ struct SupervisorState {
     accepting: bool,
     executions: HashMap<ExecutionId, Arc<ExecutionEntry>>,
     prepare_tails: HashMap<[u8; 32], (ExecutionId, CancellationToken)>,
+    storage_tails: HashMap<[u8; 32], (ExecutionId, CancellationToken)>,
 }
 
 impl NodeSupervisor {
@@ -202,6 +212,7 @@ impl NodeSupervisor {
                 accepting: true,
                 executions: HashMap::new(),
                 prepare_tails: HashMap::new(),
+                storage_tails: HashMap::new(),
             }),
             events,
         });
@@ -213,6 +224,21 @@ impl NodeSupervisor {
     pub fn prepare<F, Fut>(
         self: &Arc<Self>,
         spec: ExecutionSpecV1,
+        prepare: F,
+    ) -> Result<NodeEvent, NodeSupervisorError>
+    where
+        F: FnOnce(NodeExecutionContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Box<dyn PreparedNodeExecution>, String>> + Send + 'static,
+    {
+        self.prepare_with_storage_scope(spec, None, prepare)
+    }
+
+    /// Serialize online work and cleanup for the same durable storage scope in
+    /// coordinator publication order. Preparations and unrelated scopes can still progress.
+    pub fn prepare_with_storage_scope<F, Fut>(
+        self: &Arc<Self>,
+        spec: ExecutionSpecV1,
+        storage_scope: Option<[u8; 32]>,
         prepare: F,
     ) -> Result<NodeEvent, NodeSupervisorError>
     where
@@ -240,7 +266,19 @@ impl NodeSupervisor {
                 .prepare_tails
                 .insert(spec.program_id, (execution_id, tail.clone()))
                 .map(|(_, tail)| tail);
-            let entry = Arc::new(ExecutionEntry::new(spec, previous, tail));
+            let storage_turn = storage_scope.map(|scope| {
+                let done = CancellationToken::new();
+                let previous = state
+                    .storage_tails
+                    .insert(scope, (execution_id, done.clone()))
+                    .map(|(_, previous)| previous);
+                StorageTurn {
+                    scope,
+                    previous,
+                    done,
+                }
+            });
+            let entry = Arc::new(ExecutionEntry::new(spec, previous, tail, storage_turn));
             state.executions.insert(execution_id, Arc::clone(&entry));
             entry
         };
@@ -296,6 +334,16 @@ impl NodeSupervisor {
                 {
                     state.prepare_tails.remove(&entry.spec.program_id);
                 }
+            }
+            if let Some(previous) = entry
+                .storage_turn
+                .as_ref()
+                .and_then(|turn| turn.previous.as_ref())
+            {
+                // Release the program's preparation lane first. A cancelled
+                // middle execution still waits its turn before releasing the
+                // next same-scope execution.
+                previous.cancelled().await;
             }
             let mut prepared = match preparation {
                 Ok(prepared) => prepared,
@@ -476,11 +524,23 @@ impl NodeSupervisor {
     fn emit_terminal(&self, entry: &ExecutionEntry, kind: NodeEventKind) {
         debug_assert!(entry.phase().is_terminal());
         let event = NodeEvent::new(entry.spec.execution_id, kind);
-        self.state
-            .lock()
-            .executions
-            .remove(&entry.spec.execution_id);
+        {
+            let mut state = self.state.lock();
+            state.executions.remove(&entry.spec.execution_id);
+            if let Some(turn) = &entry.storage_turn {
+                if state
+                    .storage_tails
+                    .get(&turn.scope)
+                    .is_some_and(|(id, _)| *id == entry.spec.execution_id)
+                {
+                    state.storage_tails.remove(&turn.scope);
+                }
+            }
+        }
         self.emit(event);
+        if let Some(turn) = &entry.storage_turn {
+            turn.done.cancel();
+        }
     }
 
     /// Stop admission and cancel every active execution. The standing process
@@ -553,6 +613,20 @@ mod tests {
     }
 
     struct OrderingPrepared;
+
+    struct HoldCleanup(Arc<Notify>);
+
+    #[async_trait]
+    impl PreparedNodeExecution for HoldCleanup {
+        async fn execute(&mut self) -> Result<VmCooperativeExecutionMetrics, String> {
+            Ok(VmCooperativeExecutionMetrics::default())
+        }
+
+        async fn cleanup(&mut self) -> Result<(), String> {
+            self.0.notified().await;
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl PreparedNodeExecution for OrderingPrepared {
@@ -799,6 +873,68 @@ mod tests {
         let started = handler.started.lock().clone();
         assert_eq!(started.len(), 3);
         assert_eq!(started.last(), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn storage_scope_waits_through_cleanup_without_blocking_another_tenant() {
+        let (supervisor, mut events) = NodeSupervisor::new();
+        let release = Arc::new(Notify::new());
+        let hold = Arc::clone(&release);
+        let same_program = |byte: u8| ExecutionSpecV1::new(ExecutionId::from([byte; 32]), [1; 32]);
+        let first = same_program(1);
+        let middle = same_program(2);
+        let last = same_program(3);
+        let other = same_program(4);
+        let tenant = Some([1; 32]);
+        supervisor
+            .prepare_with_storage_scope(first.clone(), tenant, move |_| async move {
+                Ok(Box::new(HoldCleanup(hold)) as Box<dyn PreparedNodeExecution>)
+            })
+            .unwrap();
+        wait_for(&mut events, first.execution_id, |kind| {
+            matches!(kind, NodeEventKind::Ready)
+        })
+        .await;
+
+        let ready = |_| async { Ok(Box::new(OrderingPrepared) as Box<dyn PreparedNodeExecution>) };
+        supervisor
+            .prepare_with_storage_scope(middle.clone(), tenant, ready)
+            .unwrap();
+        supervisor.cancel(middle.execution_id).unwrap();
+        supervisor
+            .prepare_with_storage_scope(last.clone(), tenant, ready)
+            .unwrap();
+        supervisor
+            .prepare_with_storage_scope(other.clone(), Some([2; 32]), ready)
+            .unwrap();
+        wait_for(&mut events, other.execution_id, |kind| {
+            matches!(kind, NodeEventKind::Completed { .. })
+        })
+        .await;
+        assert_eq!(
+            supervisor
+                .state
+                .lock()
+                .executions
+                .get(&last.execution_id)
+                .map(|entry| entry.phase()),
+            Some(ExecutionPhase::Preparing)
+        );
+
+        release.notify_one();
+        wait_for(&mut events, first.execution_id, |kind| {
+            matches!(kind, NodeEventKind::Completed { .. })
+        })
+        .await;
+        wait_for(&mut events, middle.execution_id, |kind| {
+            matches!(kind, NodeEventKind::Cancelled)
+        })
+        .await;
+        wait_for(&mut events, last.execution_id, |kind| {
+            matches!(kind, NodeEventKind::Completed { .. })
+        })
+        .await;
+        assert!(supervisor.state.lock().storage_tails.is_empty());
     }
 
     #[tokio::test]

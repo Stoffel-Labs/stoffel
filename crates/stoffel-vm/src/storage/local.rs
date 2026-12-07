@@ -133,8 +133,18 @@ const NAMESPACE_CLEAR_BATCH_KEYS: usize = 256;
 #[derive(Clone)]
 pub struct RedbLocalStorage {
     db: Arc<Database>,
-    namespace: Option<[u8; 32]>,
+    namespace: StorageNamespace,
 }
+
+#[derive(Clone, Copy)]
+enum StorageNamespace {
+    Default,
+    Program([u8; 32]),
+    StandingScratch([u8; 32]),
+    StandingTenant([u8; 32]),
+}
+
+const STANDING_SCRATCH_PREFIX: [u8; 2] = [NAMESPACE_KEY_FORMAT_VERSION, 2];
 
 impl RedbLocalStorage {
     /// Creates or opens a redb database at the specified path.
@@ -168,29 +178,49 @@ impl RedbLocalStorage {
 
         Ok(RedbLocalStorage {
             db: Arc::new(db),
-            namespace: None,
+            namespace: StorageNamespace::Default,
         })
     }
 
-    /// Returns a storage view isolated to one execution ID without reopening the database.
+    /// Returns a legacy namespace view without reopening the database.
     #[must_use]
     pub fn with_namespace(&self, namespace: [u8; 32]) -> Self {
+        self.with_scope(StorageNamespace::Program(namespace))
+    }
+
+    #[must_use]
+    pub fn with_standing_scratch(&self, execution_id: [u8; 32]) -> Self {
+        self.with_scope(StorageNamespace::StandingScratch(execution_id))
+    }
+
+    #[must_use]
+    pub fn with_standing_tenant(&self, scope: [u8; 32]) -> Self {
+        self.with_scope(StorageNamespace::StandingTenant(scope))
+    }
+
+    /// Purge scratch left by a stopped standing node before admitting executions.
+    pub fn clear_standing_scratch(&mut self) -> LocalStorageResult<()> {
+        self.clear_prefix(&STANDING_SCRATCH_PREFIX)
+    }
+
+    fn with_scope(&self, namespace: StorageNamespace) -> Self {
         Self {
             db: Arc::clone(&self.db),
-            namespace: Some(namespace),
+            namespace,
         }
     }
 
     fn scope_prefix(&self) -> Vec<u8> {
-        match self.namespace {
-            Some(namespace) => {
-                let mut prefix = Vec::with_capacity(2 + namespace.len());
-                prefix.extend_from_slice(&[NAMESPACE_KEY_FORMAT_VERSION, 1]);
-                prefix.extend_from_slice(&namespace);
-                prefix
-            }
-            None => vec![NAMESPACE_KEY_FORMAT_VERSION, 0],
-        }
+        let (kind, namespace) = match &self.namespace {
+            StorageNamespace::Default => return vec![NAMESPACE_KEY_FORMAT_VERSION, 0],
+            StorageNamespace::Program(namespace) => (1, namespace),
+            StorageNamespace::StandingScratch(namespace) => (STANDING_SCRATCH_PREFIX[1], namespace),
+            StorageNamespace::StandingTenant(namespace) => (3, namespace),
+        };
+        let mut prefix = Vec::with_capacity(2 + namespace.len());
+        prefix.extend_from_slice(&[NAMESPACE_KEY_FORMAT_VERSION, kind]);
+        prefix.extend_from_slice(namespace);
+        prefix
     }
 
     fn storage_key(&self, key: &[u8]) -> Vec<u8> {
@@ -199,9 +229,8 @@ impl RedbLocalStorage {
         storage_key
     }
 
-    fn clear_batch(&mut self, maximum_keys: usize) -> LocalStorageResult<usize> {
-        let prefix = self.scope_prefix();
-        let mut upper_bound = prefix.clone();
+    fn clear_prefix(&mut self, prefix: &[u8]) -> LocalStorageResult<()> {
+        let mut upper_bound = prefix.to_vec();
         let last_non_max = upper_bound
             .iter()
             .rposition(|byte| *byte != u8::MAX)
@@ -209,23 +238,28 @@ impl RedbLocalStorage {
         upper_bound[last_non_max] += 1;
         upper_bound.truncate(last_non_max + 1);
 
-        self.with_write_txn(|table| {
-            let entries = table
-                .extract_from_if(prefix.as_slice()..upper_bound.as_slice(), |_, _| true)
-                .map_err(|error| LocalStorageError::Operation {
-                    operation: "scan storage scope",
-                    reason: error.to_string(),
-                })?;
-            let mut removed = 0;
-            for entry in entries.take(maximum_keys) {
-                entry.map_err(|error| LocalStorageError::Operation {
-                    operation: "remove storage key",
-                    reason: error.to_string(),
-                })?;
-                removed += 1;
+        loop {
+            let removed = self.with_write_txn(|table| {
+                let entries = table
+                    .extract_from_if(prefix..upper_bound.as_slice(), |_, _| true)
+                    .map_err(|error| LocalStorageError::Operation {
+                        operation: "scan storage scope",
+                        reason: error.to_string(),
+                    })?;
+                let mut removed = 0;
+                for entry in entries.take(NAMESPACE_CLEAR_BATCH_KEYS) {
+                    entry.map_err(|error| LocalStorageError::Operation {
+                        operation: "remove storage key",
+                        reason: error.to_string(),
+                    })?;
+                    removed += 1;
+                }
+                Ok(removed)
+            })?;
+            if removed < NAMESPACE_CLEAR_BATCH_KEYS {
+                return Ok(());
             }
-            Ok(removed)
-        })
+        }
     }
 
     fn with_write_txn<F, R>(&mut self, operation: F) -> LocalStorageResult<R>
@@ -322,12 +356,7 @@ impl LocalStorage for RedbLocalStorage {
     }
 
     fn clear(&mut self) -> LocalStorageResult<()> {
-        loop {
-            let removed = self.clear_batch(NAMESPACE_CLEAR_BATCH_KEYS)?;
-            if removed < NAMESPACE_CLEAR_BATCH_KEYS {
-                return Ok(());
-            }
-        }
+        self.clear_prefix(&self.scope_prefix())
     }
 }
 
@@ -417,6 +446,57 @@ mod tests {
         let storage = RedbLocalStorage::new(&path).expect("reopen storage");
         assert_eq!(storage.retrieve(b"a").expect("retrieve a"), None);
         assert_eq!(storage.retrieve(b"b").expect("retrieve b"), None);
+    }
+
+    #[test]
+    fn standing_scratch_gc_preserves_tenant_and_legacy_data_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.redb");
+        let id = [7; 32];
+        {
+            let storage = RedbLocalStorage::new(&path).unwrap();
+            storage.with_namespace(id).store(b"key", b"legacy").unwrap();
+            storage
+                .with_standing_tenant(id)
+                .store(b"key", b"durable")
+                .unwrap();
+            storage
+                .with_standing_scratch(id)
+                .store(b"key", b"scratch")
+                .unwrap();
+            storage
+                .with_standing_scratch([8; 32])
+                .store(b"key", b"orphan")
+                .unwrap();
+        }
+        let mut storage = RedbLocalStorage::new(&path).unwrap();
+        storage.with_standing_scratch(id).clear().unwrap();
+        assert!(storage
+            .with_standing_scratch([8; 32])
+            .exists(b"key")
+            .unwrap());
+        storage.clear_standing_scratch().unwrap();
+        assert!(!storage.with_standing_scratch(id).exists(b"key").unwrap());
+        assert!(!storage
+            .with_standing_scratch([8; 32])
+            .exists(b"key")
+            .unwrap());
+        assert_eq!(
+            storage
+                .with_standing_tenant(id)
+                .retrieve(b"key")
+                .unwrap()
+                .as_deref(),
+            Some(b"durable".as_slice())
+        );
+        assert_eq!(
+            storage
+                .with_namespace(id)
+                .retrieve(b"key")
+                .unwrap()
+                .as_deref(),
+            Some(b"legacy".as_slice())
+        );
     }
 
     #[test]

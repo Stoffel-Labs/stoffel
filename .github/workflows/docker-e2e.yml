@@ -100,7 +100,7 @@ jobs:
       # revision would fail the build late and confusingly.
       - name: Check out the unpublished coordinator
         run: |
-          git clone --depth 1 --branch feature/no-bootnode \
+          git clone --depth 1 --branch codex/sto-1138-storage-rpc \
             https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git \
             "${{ github.workspace }}/../coordinator-checkout"
 
@@ -150,7 +150,7 @@ jobs:
 
       - name: Check out the unpublished coordinator
         run: |
-          git clone --depth 1 --branch feature/no-bootnode \
+          git clone --depth 1 --branch codex/sto-1138-storage-rpc \
             https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git \
             "${{ github.workspace }}/../coordinator-checkout"
 

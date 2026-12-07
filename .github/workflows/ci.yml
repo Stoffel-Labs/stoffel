@@ -44,6 +44,7 @@ jobs:
       # this clone carries it. What remains TEMPORARY is only the patch itself:
       # once stoffel-mpc-coordinator 0.3.0 is published, delete this step and
       # both [patch.crates-io] tables. §9.F.5 carries the inventory.
+      # This stack uses the coordinator storage RPC branch on top of #22.
       #
       # If a cargo job here goes red at E0432 or E0599 on one of those names
       # again, check that branch's tip before suspecting this repository: the
@@ -52,7 +53,7 @@ jobs:
       # that repository's other heads or tags carries those names at all.
       - name: Check out the unpublished coordinator beside this repository
         run: |
-          git clone --depth 1 --branch feature/no-bootnode \
+          git clone --depth 1 --branch codex/sto-1138-storage-rpc \
             https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git \
             "${{ github.workspace }}/../stoffel-mpc-coordinator-roster-admission"
 
@@ -188,7 +189,7 @@ jobs:
         with:
           context: .
           build-contexts: |
-            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#feature/no-bootnode
+            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#codex/sto-1138-storage-rpc
             networking=https://github.com/Stoffel-Labs/stoffel-networking.git#49a237aa5df3211224aedf97ab0bf084ad1c8d31
           push: false
           tags: stoffelvm:test
@@ -209,7 +210,7 @@ jobs:
         with:
           context: .
           build-contexts: |
-            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#feature/no-bootnode
+            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#codex/sto-1138-storage-rpc
             networking=https://github.com/Stoffel-Labs/stoffel-networking.git#49a237aa5df3211224aedf97ab0bf084ad1c8d31
           push: true
           tags: |
