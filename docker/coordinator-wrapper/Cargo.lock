@@ -3271,7 +3271,7 @@ dependencies = [
 [[package]]
 name = "stoffel-mpc-coordinator-off-chain"
 version = "0.2.2"
-source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=4fd42c01f6441d030bd320372791513b109a6a97#4fd42c01f6441d030bd320372791513b109a6a97"
+source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=927388945d6ee99e491f442c8a604e4b6f0d7067#927388945d6ee99e491f442c8a604e4b6f0d7067"
 dependencies = [
  "ark-bls12-381",
  "ark-ff",
@@ -3295,7 +3295,7 @@ dependencies = [
 [[package]]
 name = "stoffel-mpc-coordinator-shared"
 version = "0.2.2"
-source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=4fd42c01f6441d030bd320372791513b109a6a97#4fd42c01f6441d030bd320372791513b109a6a97"
+source = "git+https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git?rev=927388945d6ee99e491f442c8a604e4b6f0d7067#927388945d6ee99e491f442c8a604e4b6f0d7067"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",

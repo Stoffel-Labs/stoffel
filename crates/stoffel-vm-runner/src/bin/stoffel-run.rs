@@ -132,6 +132,78 @@ where
     .await
 }
 
+/// `--open`: the client joins an open-admission execution by binding a client slot with
+/// `associate_client` instead of reserving a `--client-index` named in a registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenAdmission {
+    /// The slot to bind (`--client-slot`), or the lowest free one when absent.
+    client_slot: Option<u32>,
+}
+
+/// Checks the flag combination `--open` allows in client mode. An open client needs the
+/// off-chain coordinator to bind its slot, takes its input range from that binding rather than
+/// from `--client-index`, and uses `--cert`/`--key` when both are given or else a freshly
+/// generated identity.
+fn validate_open_client_flags(
+    has_offchain_coordinator: bool,
+    has_client_index: bool,
+    has_cert: bool,
+    has_key: bool,
+) -> Result<(), String> {
+    if !has_offchain_coordinator {
+        return Err("--open requires --off-chain-coord".to_owned());
+    }
+    if has_client_index {
+        return Err(
+            "--open takes its input range from the slot it binds; drop --client-index (use --client-slot to request a slot)"
+                .to_owned(),
+        );
+    }
+    if has_cert != has_key {
+        return Err("--open requires --cert and --key together, or neither".to_owned());
+    }
+    Ok(())
+}
+
+/// Binds this client to a slot of an open execution and returns the start of its input range.
+/// Fails unless the bound slot has the input and output counts this client was configured for
+/// from the program manifest, since `--client-slot` may be absent and the coordinator then
+/// picks the slot.
+async fn associate_open_client_slot<F, S>(
+    coordinator: &OffChainCoordinatorClient<F, S>,
+    open: OpenAdmission,
+    input_count: usize,
+    output_count: usize,
+) -> u64
+where
+    F: FftField,
+    S: ShareBound<F>,
+{
+    let association = coordinator
+        .associate_client(open.client_slot)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("Error: could not bind a client slot of the open execution: {error}");
+            exit(13);
+        });
+    if association.input_count != input_count as u64
+        || association.output_count != output_count as u64
+    {
+        eprintln!(
+            "Error: the coordinator bound slot {} with {} input(s) and {} output(s), but this client has {input_count} input(s) and {output_count} output(s); pass --client-slot",
+            association.client_slot, association.input_count, association.output_count
+        );
+        exit(2);
+    }
+    eprintln!(
+        "[client] bound slot {} of the open execution (inputs {}..{})",
+        association.client_slot,
+        association.input_start,
+        association.input_start + association.input_count
+    );
+    association.input_start
+}
+
 fn group_output_shares_by_client<T>(
     records: impl IntoIterator<Item = (ClientId, Vec<T>)>,
 ) -> BTreeMap<ClientId, Vec<T>> {
@@ -4193,6 +4265,7 @@ struct AvssOffchainCoordinatorClientArgs {
     key_der: Vec<u8>,
     threshold: Option<usize>,
     coordinator_client_index: Option<u64>,
+    open: Option<OpenAdmission>,
 }
 async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     args: AvssOffchainCoordinatorClientArgs,
@@ -4212,6 +4285,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         key_der,
         threshold,
         coordinator_client_index,
+        open,
     } = args;
 
     rustls::crypto::ring::default_provider()
@@ -4224,8 +4298,8 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         .map(parse_inputs_as_field::<F>)
         .unwrap_or_default();
     let output_len = client_outputs.unwrap_or(input_values.len());
-    let reserved_index = coordinator_client_index.unwrap_or_else(|| {
-        if input_values.is_empty() {
+    let mut reserved_index = coordinator_client_index.unwrap_or_else(|| {
+        if input_values.is_empty() || open.is_some() {
             return 0;
         }
         eprintln!(
@@ -4276,6 +4350,10 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     } else {
         None
     };
+    if let Some(open) = open {
+        reserved_index =
+            associate_open_client_slot(&coord, open, input_values.len(), output_len).await;
+    }
     if input_values.is_empty() && output_len > 0 {
         // Output-only clients only read from the coordinator: parties capture
         // output shares and submit them there by this client's public key, and
@@ -4411,6 +4489,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     key_der: Vec<u8>,
     threshold: Option<usize>,
     coordinator_client_index: Option<u64>,
+    open: Option<OpenAdmission>,
     eth_node_addr: Option<String>,
     wallet_sk_str: Option<String>,
 ) where
@@ -4426,8 +4505,8 @@ async fn run_hb_coordinator_client_for_field<F>(
         .map(parse_inputs_as_field::<F>)
         .unwrap_or_default();
     let output_len = client_outputs.unwrap_or(input_values.len());
-    let reserved_index = coordinator_client_index.unwrap_or_else(|| {
-        if input_values.is_empty() {
+    let mut reserved_index = coordinator_client_index.unwrap_or_else(|| {
+        if input_values.is_empty() || open.is_some() {
             return 0;
         }
         eprintln!(
@@ -4487,6 +4566,10 @@ async fn run_hb_coordinator_client_for_field<F>(
     } else {
         None
     };
+    if let Some(open) = open {
+        reserved_index =
+            associate_open_client_slot(&coord, open, input_values.len(), output_len).await;
+    }
     if input_values.is_empty() && output_len > 0 {
         // Output-only clients only read from the coordinator: parties capture
         // output shares and submit them there by this client's public key, and
@@ -4616,6 +4699,7 @@ async fn run_hb_coordinator_client(
     key_der: Vec<u8>,
     threshold: Option<usize>,
     coordinator_client_index: Option<u64>,
+    open: Option<OpenAdmission>,
     eth_node_addr: Option<String>,
     wallet_sk_str: Option<String>,
 ) {
@@ -4633,6 +4717,7 @@ async fn run_hb_coordinator_client(
                 key_der,
                 threshold,
                 coordinator_client_index,
+                open,
                 eth_node_addr,
                 wallet_sk_str,
             )
@@ -8063,6 +8148,7 @@ async fn main() {
     let mut local_store_path: Option<String> = None;
     let mut advertise_addr: Option<SocketAddr> = None;
     let mut execution_id: Option<ExecutionId> = None;
+    let mut open_admission = false;
 
     for arg in &raw_args {
         if arg == "-h" || arg == "--help" {
@@ -8081,6 +8167,8 @@ async fn main() {
             as_client = true;
         } else if arg == "--raw-client-io" {
             raw_client_io = true;
+        } else if arg == "--open" {
+            open_admission = true;
         } else if arg == "--one-off" {
             one_off = true;
         } else if arg == "--nat" {
@@ -8154,7 +8242,14 @@ async fn main() {
                 ),
             ],
         ));
-        if has_coordinator {
+        if open_admission {
+            exit_on_cli_configuration_error(validate_open_client_flags(
+                has_offchain_coordinator,
+                is_flag_present(&raw_args, "--client-index"),
+                is_flag_present(&raw_args, "--cert"),
+                is_flag_present(&raw_args, "--key"),
+            ));
+        } else if has_coordinator {
             exit_on_cli_configuration_error(validate_required_cli_parameters(
                 "coordinator client mode",
                 &[
@@ -8196,6 +8291,10 @@ async fn main() {
                     is_flag_present(&raw_args, "--wait-for-clients"),
                 ),
             ],
+        ));
+    } else if open_admission {
+        exit_on_cli_configuration_error(Err(
+            "--open is a client mode flag; pass it with --client".to_owned()
         ));
     } else if as_bootnode {
         exit_on_cli_configuration_error(validate_required_cli_parameters(
@@ -8685,7 +8784,7 @@ async fn main() {
                 "client mode requires at least one input or requested output".to_owned(),
             ));
         }
-        if has_coordinator && input_count > 0 {
+        if has_coordinator && input_count > 0 && !open_admission {
             exit_on_cli_configuration_error(validate_required_cli_parameters(
                 "coordinator input client mode",
                 &[("--client-index", coordinator_client_index.is_some())],
@@ -8695,6 +8794,22 @@ async fn main() {
             eprintln!(
                 "Warning: --client-transport-servers is deprecated and ignored; output-only clients receive outputs through the coordinator"
             );
+        }
+        let open = open_admission.then(|| OpenAdmission {
+            client_slot: client_manifest_slot.map(|slot| {
+                u32::try_from(slot).unwrap_or_else(|_| {
+                    eprintln!("Error: --client-slot {slot} exceeds the coordinator's slot range");
+                    exit(2);
+                })
+            }),
+        });
+        if open.is_some() && cert_der.is_none() {
+            // An open execution admits any identity, so a client without one gets a fresh,
+            // self-signed certificate; it lives only for this run.
+            let identity = stoffel_mpc_coordinator_shared::self_signed_certs::client_cert();
+            cert_der = Some(identity.cert.der().to_vec());
+            key_der = Some(identity.signing_key.serialize_der());
+            eprintln!("[client] --open: using a freshly generated client identity");
         }
 
         if coord_addr.is_some()
@@ -8735,6 +8850,7 @@ async fn main() {
                 key_der: key_der.clone().expect("--key required in client mode"),
                 threshold,
                 coordinator_client_index,
+                open,
             })
             .await;
             return;
@@ -8776,6 +8892,7 @@ async fn main() {
                     key_der.expect("--key required in client mode"),
                     threshold,
                     coordinator_client_index,
+                    open,
                     None,
                     None,
                 )
@@ -10066,6 +10183,10 @@ Flags:
   --cert <path>           Path to DER-encoded X.509 certificate
   --key <path>            Path to DER-encoded private key
   --client-index <u64>    Reserved coordinator input index (coordinator client mode)
+  --open                  Join an open-admission execution: bind a client slot with the
+                          coordinator (--client-slot, or the lowest free one) instead of
+                          --client-index. --cert/--key are optional; without them the
+                          client uses a freshly generated identity
   --preproc-store <path>  Persistent MPC preprocessing store directory
   --local-store <path>    Persistent VM local storage database
   --execution-id <hex>    Nonzero 256-bit execution ID (required in client/leader/party mode)
@@ -10080,7 +10201,8 @@ Required environment:
 Mode contracts:
   Client:    --client, program (or --raw-client-io), --servers, --n-parties,
              and --execution-id. Coordinator clients additionally require --cert/--key;
-             input clients require --client-index.
+             input clients require --client-index. With --open, both are replaced by
+             binding a slot of an open execution.
   Party:     program, --party-id, --bootstrap, --bind, --n-parties, and --execution-id.
   Leader:    program, --leader, --bind, --n-parties, and --execution-id.
   Bootnode:  --bootnode, --bind, and --n-parties.
@@ -10152,6 +10274,26 @@ Examples:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_clients_bind_a_slot_instead_of_naming_a_client_index() {
+        super::validate_open_client_flags(true, false, false, false)
+            .expect("an open client may run with a fresh identity");
+        super::validate_open_client_flags(true, false, true, true)
+            .expect("an open client may bring its own certificate");
+        assert!(
+            super::validate_open_client_flags(false, false, false, false)
+                .unwrap_err()
+                .contains("--off-chain-coord")
+        );
+        assert!(super::validate_open_client_flags(true, true, false, false)
+            .unwrap_err()
+            .contains("--client-index"));
+        assert!(super::validate_open_client_flags(true, false, true, false)
+            .unwrap_err()
+            .contains("together"));
+        assert!(!super::cli_option_takes_value("--open"));
+    }
+
     #[test]
     fn coordinator_output_slots_are_identity_bound() {
         let ids = vec![vec![11], vec![22]];
