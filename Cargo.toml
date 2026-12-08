@@ -14,5 +14,5 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-stoffel-mpc-coordinator-off-chain = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
-stoffel-mpc-coordinator-shared = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "21c89ea32e4852d7dcae2904e45897d7a9339af3" }
+stoffel-mpc-coordinator-off-chain = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "927388945d6ee99e491f442c8a604e4b6f0d7067" }
+stoffel-mpc-coordinator-shared = { version = "=0.2.2", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "927388945d6ee99e491f442c8a604e4b6f0d7067" }

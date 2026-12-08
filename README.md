@@ -650,7 +650,29 @@ clients. Every admission
 contains a new full 256-bit execution ID, the program ID and entry point, and an
 exact `clients` list of `{certificate, manifest_slot}` bindings. The
 program manifest supplies the MPC backend, curve, and client input shape; the
-controller does not repeat those values. Each execution receives an isolated
+controller does not repeat those values.
+
+An admission may instead set `"admission": "open"` with an empty `clients`
+list. The parties then register the program's client slots with the
+coordinator under its open admission policy. Native and browser clients fill
+the slots first come, first served, in any mix, without being in the
+`--client-cert-dir` catalog:
+
+- a native mTLS client that is not a party binds a free slot with the
+  coordinator's `associate_client`. `stoffel-run --client --open` does this,
+  taking `--client-slot` or else the lowest free slot instead of
+  `--client-index`; without `--cert`/`--key` it uses a freshly generated
+  identity;
+- a browser binds one with the coordinator's `browser_bind_open_identity`, using
+  the key it generated for its session instead of a passkey.
+
+Every party reads the bound identities back from the coordinator once every
+slot is bound. The program's manifest slots must be exactly `0..k`. Use it only
+where reaching the coordinator is access-controlled.
+`StandingAdmitter::admit_open` publishes such an admission, and
+`run_on_standing_mesh_with_admission` drives one with freshly generated client
+identities. The coordinator wrapper must serve the coordinator's
+`CoordinatorAdmissionRPC` module, as `docker/coordinator-wrapper` does. Each execution receives an isolated
 transport inbox and storage scope, with preprocessing material destructively
 allocated from its program reservoir. `--pool-id` must be globally unique for a
 live deployment; never attach copies of one preprocessing volume to two live
