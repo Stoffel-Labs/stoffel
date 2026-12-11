@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_FRACTIONAL_BITS;
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_TOTAL_BITS;
 use stoffelmpc_mpc::common::types::fixed::FixedPointPrecision;
+use stoffelmpc_mpc::honeybadger::preprocessing::PreprocDemand;
 use stoffelmpc_mpc::honeybadger::{HoneyBadgerMPCNodeOpts, MIN_STATISTICAL_SECURITY};
 const DEFAULT_MIN_PARTIES: usize = 5;
 const DEFAULT_THRESHOLD: usize = 1;
@@ -100,19 +101,29 @@ pub fn honeybadger_node_opts_with_truncation(
         DEFAULT_FIXED_POINT_FRACTIONAL_BITS,
     );
 
-    HoneyBadgerMPCNodeOpts::new(
+    let mut opts = HoneyBadgerMPCNodeOpts::new(
         n_parties,
         threshold,
-        n_triples,
-        n_random_shares,
         honeybadger_protocol_instance_id(instance_id),
-        n_randbit,
-        n_prandint,
         precision,
         MIN_STATISTICAL_SECURITY,
         honeybadger_protocol_timeout(),
     )
-    .map_err(|e| format!("Failed to create HoneyBadger node options: {:?}", e))
+    .map_err(|e| format!("Failed to create HoneyBadger node options: {:?}", e))?;
+
+    // The VM sizes pools explicitly rather than declaring an operation
+    // workload, so the counts go into `extra_demand`, which
+    // `run_preprocessing` tops up to as absolute targets. RandBit's MulPub
+    // squaring consumes one degree-2t zero share per bit.
+    opts.extra_demand = PreprocDemand {
+        triples: n_triples,
+        random_shares: n_random_shares,
+        randbit: n_randbit,
+        prandint: n_prandint,
+        zero_shares: n_randbit,
+        ..PreprocDemand::default()
+    };
+    Ok(opts)
 }
 
 fn validate_honeybadger_topology(n_parties: usize, threshold: usize) -> Result<(), String> {
@@ -194,7 +205,7 @@ mod tests {
         assert_eq!(opts.precision.k(), DEFAULT_FIXED_POINT_TOTAL_BITS);
         assert_eq!(opts.precision.f(), DEFAULT_FIXED_POINT_FRACTIONAL_BITS);
         assert_eq!(opts.statistical_security, MIN_STATISTICAL_SECURITY);
-        assert_eq!(opts.n_zero_shares, opts.n_randbit);
+        assert_eq!(opts.extra_demand.zero_shares, opts.extra_demand.randbit);
         assert_eq!(
             opts.mask_bits(),
             2 * DEFAULT_FIXED_POINT_TOTAL_BITS - DEFAULT_FIXED_POINT_FRACTIONAL_BITS

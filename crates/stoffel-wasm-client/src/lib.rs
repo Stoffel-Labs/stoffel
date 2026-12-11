@@ -61,14 +61,16 @@ export interface TypedClientInput {
   value: ClientScalarValue;
 }
 
+/** As the nodes' `browser_assigned_mask_shares` returns it: `share_bytes` is base64. */
 export interface AssignedMaskShare {
   reserved_index: number | bigint;
-  share_bytes: Uint8Array;
+  share_bytes: string;
 }
 
+/** Ready for the coordinator's `browser_submit_masked_inputs`: `masked_input` is base64. */
 export interface MaskedInput {
   reserved_index: number;
-  masked_input: Uint8Array;
+  masked_input: string;
 }
 
 export interface EncryptedOutputShare {
@@ -136,15 +138,33 @@ pub struct SignedBrowserRequest {
     pub body: Vec<u8>,
 }
 
+/// Byte payloads on the coordinator and node browser wire are base64 strings, the same
+/// encoding as the coordinator's `WireBytes`, not JSON integer arrays.
+mod wire_base64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssignedMaskShare {
     pub reserved_index: u64,
+    #[serde(with = "wire_base64")]
     pub share_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaskedInput {
     pub reserved_index: u64,
+    #[serde(with = "wire_base64")]
     pub masked_input: Vec<u8>,
 }
 
@@ -1259,6 +1279,27 @@ mod tests {
             StoffelWasmClient::from_public_key(&full_client.core.public_key, 5, 1).unwrap();
         let result = decrypt_fields_core(&public_client.core, &[0u8; 32], 1, &[]);
         assert!(matches!(result, Err(ClientError::NoSecretKey)));
+    }
+
+    /// The shapes the coordinator and the nodes put on the browser wire (`WireBytes`, see the
+    /// coordinator's `browser_payloads_are_base64` test for the same bytes).
+    #[test]
+    fn wire_payloads_are_base64() {
+        let share: AssignedMaskShare =
+            serde_json::from_str(r#"{"reserved_index":3,"share_bytes":"BwcH"}"#).unwrap();
+        assert_eq!(share.share_bytes, vec![7, 7, 7]);
+        assert!(serde_json::from_str::<AssignedMaskShare>(
+            r#"{"reserved_index":3,"share_bytes":[7,7,7]}"#
+        )
+        .is_err());
+        let masked = MaskedInput {
+            reserved_index: 0,
+            masked_input: vec![7, 7, 7],
+        };
+        assert_eq!(
+            serde_json::to_value(&masked).unwrap(),
+            serde_json::json!({ "reserved_index": 0, "masked_input": "BwcH" })
+        );
     }
 
     /// The JS-callable wrapper must produce byte-identical output to the

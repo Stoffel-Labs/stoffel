@@ -120,11 +120,21 @@ where
                 // and one degree-2t zero share during generation.
                 const RANDBIT_POOL_MULS: usize = 16;
                 let pool = f.saturating_mul(RANDBIT_POOL_MULS);
-                node.params.n_randbit = node.params.n_randbit.max(pool);
-                node.params.n_zero_shares = node.params.n_zero_shares.max(node.params.n_randbit);
-                node.params.n_prandint = node.params.n_prandint.max(RANDBIT_POOL_MULS);
-                node.params.n_triples = node.params.n_triples.saturating_add(RANDBIT_POOL_MULS);
-                node.params.n_random_shares = node.params.n_random_shares.saturating_add(pool);
+                node.params.extra_demand.randbit = node.params.extra_demand.randbit.max(pool);
+                node.params.extra_demand.zero_shares = node
+                    .params
+                    .extra_demand
+                    .zero_shares
+                    .max(node.params.extra_demand.randbit);
+                node.params.extra_demand.prandint =
+                    node.params.extra_demand.prandint.max(RANDBIT_POOL_MULS);
+                node.params.extra_demand.triples = node
+                    .params
+                    .extra_demand
+                    .triples
+                    .saturating_add(RANDBIT_POOL_MULS);
+                node.params.extra_demand.random_shares =
+                    node.params.extra_demand.random_shares.saturating_add(pool);
             }
 
             let result = node
@@ -158,7 +168,8 @@ where
                         .add(Some(triples), None, None, None);
                 } else {
                     const TRIPLE_POOL_MULS: usize = 64;
-                    node.params.n_triples = node.params.n_triples.max(TRIPLE_POOL_MULS);
+                    node.params.extra_demand.triples =
+                        node.params.extra_demand.triples.max(TRIPLE_POOL_MULS);
                 }
                 let trace = Self::trace_multiply_enabled();
                 let started_at = Instant::now();
@@ -262,10 +273,16 @@ where
             // protocol regenerate it.
             const RANDBIT_POOL_DIVS: usize = 16;
             let pool = f.saturating_mul(RANDBIT_POOL_DIVS);
-            node.params.n_randbit = node.params.n_randbit.max(pool);
-            node.params.n_zero_shares = node.params.n_zero_shares.max(node.params.n_randbit);
-            node.params.n_prandint = node.params.n_prandint.max(RANDBIT_POOL_DIVS);
-            node.params.n_random_shares = node.params.n_random_shares.saturating_add(pool);
+            node.params.extra_demand.randbit = node.params.extra_demand.randbit.max(pool);
+            node.params.extra_demand.zero_shares = node
+                .params
+                .extra_demand
+                .zero_shares
+                .max(node.params.extra_demand.randbit);
+            node.params.extra_demand.prandint =
+                node.params.extra_demand.prandint.max(RANDBIT_POOL_DIVS);
+            node.params.extra_demand.random_shares =
+                node.params.extra_demand.random_shares.saturating_add(pool);
         }
         let result = node
             .div_with_const_fixed(x, y, self.protocol_net.clone())
@@ -309,7 +326,8 @@ where
                 let mut encoded_results = Vec::with_capacity(pairs.len());
                 let mut node = self.clone_node().await;
                 if !self.is_standing() {
-                    node.params.n_triples = node.params.n_triples.max(max_pairs_per_session);
+                    node.params.extra_demand.triples =
+                        node.params.extra_demand.triples.max(max_pairs_per_session);
                 }
                 for (chunk_index, chunk) in pairs.chunks(max_pairs_per_session).enumerate() {
                     let mut left_shares = Vec::with_capacity(chunk.len());

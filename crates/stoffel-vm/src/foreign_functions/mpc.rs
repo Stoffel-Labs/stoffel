@@ -1,7 +1,9 @@
 use super::ForeignFunctionContext;
 use crate::error::{VmError, VmResult};
 use crate::net::client_store::{ClientInputIndex, ClientOutputShareCount, ClientShareIndex};
-use crate::net::mpc_engine::{MpcExponentGroup, MpcPartyId, MpcRuntimeInfo, RbcSessionId};
+use crate::net::mpc_engine::{
+    MpcExponentGroup, MpcPartyId, MpcRuntimeInfo, RbcSessionId, SecretBinaryOp,
+};
 use stoffel_vm_types::core_types::{ClearShareInput, ClearShareValue, ShareData, ShareType, Value};
 use stoffelnet::network_utils::ClientId;
 
@@ -197,6 +199,17 @@ impl<'a> ForeignFunctionContext<'a> {
         rhs_data: &ShareData,
     ) -> VmResult<ShareData> {
         self.services.secret_share_mul_data(ty, lhs_data, rhs_data)
+    }
+
+    pub(crate) fn secret_share_binary_op_data(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        lhs_data: &ShareData,
+        rhs_data: &ShareData,
+    ) -> VmResult<ShareData> {
+        self.services
+            .secret_share_binary_op_data(op, ty, lhs_data, rhs_data)
     }
 
     pub(crate) fn secret_share_batch_mul_data(

@@ -6,7 +6,7 @@ use crate::net::client_store::{
     ClientShareIndex,
 };
 use crate::net::mpc_engine::{
-    MpcEngine, MpcExponentGroup, MpcPartyId, MpcRuntimeInfo, RbcSessionId,
+    MpcEngine, MpcExponentGroup, MpcPartyId, MpcRuntimeInfo, RbcSessionId, SecretBinaryOp,
 };
 use std::sync::Arc;
 use stoffel_vm_types::core_types::{ClearShareInput, ClearShareValue, ShareData, ShareType, Value};
@@ -401,6 +401,17 @@ impl VMState {
     ) -> VmResult<ShareData> {
         self.share_runtime()?
             .multiply_share_data(ty, lhs_data, rhs_data)
+    }
+
+    pub(crate) fn secret_share_binary_op_data(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        lhs_data: &ShareData,
+        rhs_data: &ShareData,
+    ) -> VmResult<ShareData> {
+        self.share_runtime()?
+            .secret_binary_op_data(op, ty, lhs_data, rhs_data)
     }
 
     pub(crate) fn secret_share_batch_mul_data(

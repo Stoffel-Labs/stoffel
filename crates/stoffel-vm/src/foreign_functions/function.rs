@@ -2,6 +2,7 @@ use super::{
     ForeignFunctionCallbackResult, ForeignFunctionContext, ForeignFunctionError,
     ForeignFunctionResult,
 };
+use crate::net::mpc_engine::SecretBinaryOp;
 use std::sync::Arc;
 use stoffel_vm_types::core_types::Value;
 use stoffel_vm_types::functions::VMFunction;
@@ -17,6 +18,8 @@ pub(crate) enum MpcOnlineBuiltin {
     FromClearUInt,
     FromClearFixed,
     Mul,
+    /// `Share.div`, `Share.lt`, ... — see [`SecretBinaryOp`].
+    SecretBinary(SecretBinaryOp),
     BatchMul,
     Open,
     BatchOpen,
@@ -41,6 +44,7 @@ impl MpcOnlineBuiltin {
             Self::FromClearUInt => "Share.from_clear_uint",
             Self::FromClearFixed => "Share.from_clear_fixed",
             Self::Mul => "Share.mul",
+            Self::SecretBinary(op) => op.function_name(),
             Self::BatchMul => "Share.batch_mul",
             Self::Open => "Share.open",
             Self::BatchOpen => "Share.batch_open",
