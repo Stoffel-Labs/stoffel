@@ -409,6 +409,7 @@ fn named_default_and_variadic_arguments_keep_dataflow_facts() {
 
 #[test]
 fn secret_fixed_point_operators_use_share_calls_at_every_optimization_level() {
+    use stoffel_vm_types::compiled_binary::SecretOpKind;
     use stoffel_vm_types::instructions::Instruction;
 
     let source = r#"
@@ -453,8 +454,25 @@ def main(x: secret fix32, y: secret fix32):
         }
         assert_eq!(public_divisions, 1, "O{level}");
         let demand = program.client_io_manifest.preprocessing_demand;
-        assert!(demand.dynamic, "O{level}");
+        // Every secret comparison and the secret division are counted at their
+        // operand width, so the demand is exact rather than dynamic: `<`, `>`,
+        // `<=`, `>=` are one LTZ at k+1 each, `==`/`!=` two LTZ at k+2 each.
+        assert!(!demand.dynamic, "O{level}");
         assert_eq!((demand.prandbits, demand.prandints), (16, 1), "O{level}");
+        let ops: Vec<_> = demand
+            .secret_ops
+            .iter()
+            .map(|op| (op.kind, op.bit_len, op.frac_bits, op.count))
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                (SecretOpKind::Ltz, 33, 0, 4),
+                (SecretOpKind::Ltz, 34, 0, 4),
+                (SecretOpKind::FpDiv, 32, 16, 1),
+            ],
+            "O{level}"
+        );
     }
 }
 

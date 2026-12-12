@@ -469,12 +469,27 @@ where
         Ok(())
     }
 
+    /// Leave the program's declared comparisons and divisions out of a
+    /// generation run that is meant for other material. Cloned nodes inherit
+    /// them (`declare_secret_op_demand`), and `run_preprocessing` would
+    /// otherwise regenerate all of their material on every such run.
+    fn exclude_declared_secret_ops(
+        params: &mut stoffelmpc_mpc::honeybadger::HoneyBadgerMPCNodeOpts,
+    ) {
+        params.ltz_ops.clear();
+        params.eqz_ops.clear();
+        params.fpdiv_ops.clear();
+    }
+
     async fn top_up_exact(&self, needed: PoolAvailability) -> Result<(), String> {
         if needed == PoolAvailability::default() {
             return Ok(());
         }
         let (store, _hash, scope) = self.preproc_scope().await?;
         let mut node = self.lease_node_with_emptied_pool_for_top_up().await;
+        // Only the four generic pools are kept from each chunk below; the
+        // declared ops' material is generated once, after activation.
+        Self::exclude_declared_secret_ops(&mut node.params);
         let chunks = standing_top_up_chunks(needed, self.topology.threshold());
         for (chunk_index, chunk) in chunks.iter().copied().enumerate() {
             // RandBit consumes one random share and one degree-2t zero share
@@ -540,7 +555,32 @@ where
             preproc::PREPROC_LOAD_LOG_MARKER,
             hex::encode(hash),
         ));
-        Ok(())
+        self.provision_declared_secret_op_material().await
+    }
+
+    /// Generate the material for the program's declared comparisons and secret
+    /// divisions (`declare_secret_op_demand`) into the activated pools, as part
+    /// of preprocessing.
+    ///
+    /// The persistent store and its party agreement only carry the four generic
+    /// pools (`PoolAvailability`): `top_up_exact` keeps those and discards
+    /// everything else a generation run produced, PreMulC bundles and inverse
+    /// pairs included. Without this, the first comparison would find no bundle
+    /// at its width and generate one mid-execution. Every party runs this at the
+    /// same point of the same one-off flow, so the interactive generation lines
+    /// up across parties.
+    async fn provision_declared_secret_op_material(&self) -> Result<(), String> {
+        let mut node = self.clone_node().await;
+        if node.params.ltz_ops.is_empty()
+            && node.params.eqz_ops.is_empty()
+            && node.params.fpdiv_ops.is_empty()
+        {
+            return Ok(());
+        }
+        let mut rng = ark_std::rand::rngs::StdRng::from_entropy();
+        node.run_preprocessing(self.protocol_net.clone(), &mut rng)
+            .await
+            .map_err(|e| format!("Failed to provision comparison/division material: {e:?}"))
     }
 
     /// Printed as well as traced: the docker suites assert on these lines, and
@@ -789,6 +829,7 @@ where
 
     async fn regenerate_random_shares(&self, needed: usize) -> Result<(), String> {
         let mut node = self.clone_node().await;
+        Self::exclude_declared_secret_ops(&mut node.params);
         {
             let current = node.preprocessing_material.lock().await.length().random_shr;
             let target = current + needed;
@@ -805,6 +846,7 @@ where
 
     async fn regenerate_prandint_shares(&self, needed: usize) -> Result<(), String> {
         let mut node = self.clone_node().await;
+        Self::exclude_declared_secret_ops(&mut node.params);
         {
             let current = node.preprocessing_material.lock().await.length().prandint;
             let target = current + needed;
@@ -849,6 +891,7 @@ where
                 Err(error) if self.is_standing() => return Err(error),
                 Err(_) => {
                     let mut node = self.clone_node().await;
+                    Self::exclude_declared_secret_ops(&mut node.params);
                     node.params.extra_demand.randbit = node.params.extra_demand.randbit.max(1);
                     node.params.extra_demand.zero_shares =
                         node.params.extra_demand.zero_shares.max(1);
