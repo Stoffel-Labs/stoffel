@@ -36,7 +36,7 @@ use stoffel_vm::net::mpc_engine::{
 };
 use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm::net::{
-    avss_protocol_instance_id, honeybadger_node_opts_with_truncation,
+    avss_protocol_instance_id, declare_secret_op_demand, honeybadger_node_opts_with_truncation,
     honeybadger_protocol_instance_id, honeybadger_protocol_timeout, ExecutionConnectionScanner,
     ExecutionInboundMessage, ExecutionInbox, ExecutionMessageKind, ExecutionScopedNetwork,
     ExecutionTransportMux, ExecutionTransportSource, NodeExecutionContext, NodeSupervisor,
@@ -687,6 +687,35 @@ fn plan_preprocessing(
         n_prandbit: prandbits as usize,
         n_prandint: prandints as usize,
     }
+}
+
+/// The program's width-specific secret operations (comparisons, equality tests,
+/// secret divisions) to provision before execution, banded and given the same
+/// `dynamic` headroom as the other counts (see `plan_preprocessing`), then
+/// scaled by the burst capacity like `PlannedPreprocessing::checked_scale`.
+fn plan_secret_ops(
+    demand: &stoffel_vm_types::compiled_binary::PreprocessingDemand,
+    capacity: usize,
+) -> Result<Vec<stoffel_vm_types::compiled_binary::SecretOpCount>, String> {
+    let capacity = capacity.max(1) as u64;
+    demand
+        .secret_ops
+        .iter()
+        .map(|op| {
+            let count = if demand.dynamic {
+                op.count.saturating_mul(8)
+            } else {
+                op.count
+            };
+            let count = band_pow2(count).checked_mul(capacity).ok_or_else(|| {
+                format!(
+                    "{:?} reservoir target overflows u64: {} * {capacity}",
+                    op.kind, op.count
+                )
+            })?;
+            Ok(stoffel_vm_types::compiled_binary::SecretOpCount { count, ..*op })
+        })
+        .collect()
 }
 
 fn plan_preprocessing_with_input_validation(
@@ -4970,18 +4999,23 @@ where
     let n_random = plan.n_random;
     let n_prandbit = plan.n_prandbit;
     let n_prandint = plan.n_prandint;
+    let secret_ops = plan_secret_ops(&preprocessing_demand, preprocessing_burst_capacity)?;
     let protocol_timeout = honeybadger_protocol_timeout();
     eprintln!(
-        "[party {}] Creating MPC node opts (n_triples={}, n_random={}, n_prandbit={}, n_prandint={}, dynamic={}, timeout={}s)",
+        "[party {}] Creating MPC node opts (n_triples={}, n_random={}, n_prandbit={}, n_prandint={}, secret_ops={:?}, dynamic={}, timeout={}s)",
         my_id,
         n_triples,
         n_random,
         n_prandbit,
         n_prandint,
+        secret_ops
+            .iter()
+            .map(|op| (op.kind, op.bit_len, op.frac_bits, op.count))
+            .collect::<Vec<_>>(),
         preprocessing_demand.dynamic,
         protocol_timeout.as_secs()
     );
-    let mpc_opts = honeybadger_node_opts_with_truncation(
+    let mut mpc_opts = honeybadger_node_opts_with_truncation(
         n,
         t,
         n_triples,
@@ -4994,6 +5028,9 @@ where
         eprintln!("Failed to create MPC node options: {}", e);
         std::process::exit(2);
     });
+    // Comparisons and secret divisions get their material in the preprocessing
+    // phase below instead of on first use mid-execution.
+    declare_secret_op_demand(&mut mpc_opts, &secret_ops)?;
 
     // Use sequential indices (0..n_clients) as client IDs for the MPC protocol
     // because the session_id only has 8 bits for the client_id field.
@@ -6952,7 +6989,7 @@ impl StandingRunnerExecutionHandler {
             client_count_hint: 0,
             client_input_count: 0,
             client_input_types: &client_input_types,
-            preprocessing_demand: program.client_io_manifest.preprocessing_demand,
+            preprocessing_demand: program.client_io_manifest.preprocessing_demand.clone(),
             program_hash: preproc_program_id,
             preproc_store: Some(Arc::clone(&self.preproc_store)),
             preprocessing: PartyPreprocessing::Reservoir { burst_capacity },
@@ -7492,7 +7529,7 @@ impl StandingRunnerExecutionHandler {
             client_count_hint: client_count,
             client_input_count: manifest_client_input_count,
             client_input_types: &client_input_types,
-            preprocessing_demand: program.client_io_manifest.preprocessing_demand,
+            preprocessing_demand: program.client_io_manifest.preprocessing_demand.clone(),
             program_hash: preproc_program_id,
             preproc_store: Some(Arc::clone(&self.preproc_store)),
             preprocessing: PartyPreprocessing::Execution(preprocessing_bundle),
@@ -10447,9 +10484,10 @@ mod tests {
         format_vm_result, group_output_shares_by_client, hb_input_only_completion_proven,
         input_client_ids_from_output_ids, input_client_slot_map_from_output_ids,
         load_client_manifest_semantics, manifest_client_input_slots, manifest_client_input_types,
-        mpc_input_protocol_ids, plan_preprocessing, preprocessing_transcript_ack_if_complete,
-        preprocessing_transcript_digest, record_preprocessing_exchange_value,
-        render_fixed_point_i64, resolve_client_protocol_bindings, standing_preproc_pool_program_id,
+        mpc_input_protocol_ids, plan_preprocessing, plan_secret_ops,
+        preprocessing_transcript_ack_if_complete, preprocessing_transcript_digest,
+        record_preprocessing_exchange_value, render_fixed_point_i64,
+        resolve_client_protocol_bindings, standing_preproc_pool_program_id,
         standing_reservoir_plan, standing_reservoir_refill_execution_id, validate_cli_mode_flags,
         validate_cli_option_values, validate_client_server_count, validate_preprocessing_proposals,
         validate_required_cli_parameters, validate_reservoir_allocation_admission,
@@ -10805,6 +10843,7 @@ mod tests {
             prandbits,
             prandints,
             dynamic,
+            secret_ops: Vec::new(),
         }
     }
 
@@ -11223,6 +11262,47 @@ mod tests {
     #[test]
     fn client_transport_routing_rejects_shift_overflow() {
         assert_eq!(client_transport_recipient(usize::MAX, 0), None);
+    }
+
+    #[test]
+    fn secret_ops_are_banded_given_dynamic_headroom_and_scaled() {
+        use stoffel_vm_types::compiled_binary::SecretOpKind;
+
+        let mut exact = demand(0, 0, 0, false);
+        exact.add_secret_op(SecretOpKind::Ltz, 65, 0, 1);
+        exact.add_secret_op(SecretOpKind::FpDiv, 64, 16, 9);
+        let counts = |demand: &PreprocessingDemand, capacity| {
+            plan_secret_ops(demand, capacity)
+                .unwrap()
+                .iter()
+                .map(|op| (op.kind, op.bit_len, op.frac_bits, op.count))
+                .collect::<Vec<_>>()
+        };
+        // One comparison stays one; 9 is banded to the next eighth of an octave.
+        assert_eq!(
+            counts(&exact, 1),
+            [
+                (SecretOpKind::Ltz, 65, 0, 1),
+                (SecretOpKind::FpDiv, 64, 16, 9)
+            ]
+        );
+        assert_eq!(
+            counts(&exact, 3),
+            [
+                (SecretOpKind::Ltz, 65, 0, 3),
+                (SecretOpKind::FpDiv, 64, 16, 27)
+            ]
+        );
+        // A dynamic estimate gets the same 8x headroom as the generic pools.
+        let mut dynamic = exact.clone();
+        dynamic.dynamic = true;
+        assert_eq!(
+            counts(&dynamic, 1),
+            [
+                (SecretOpKind::Ltz, 65, 0, 8),
+                (SecretOpKind::FpDiv, 64, 16, 72)
+            ]
+        );
     }
 
     #[test]

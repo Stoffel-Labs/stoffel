@@ -28,7 +28,7 @@ use std::io::{self, Read, Write};
 pub const MAGIC_BYTES: &[u8; 4] = b"STFL";
 // v11 introduces an explicit field-share domain. Older bytecode must be recompiled;
 // interpreting its integer-tagged field values would change program semantics.
-pub const FORMAT_VERSION: u16 = 11;
+pub const FORMAT_VERSION: u16 = 12;
 
 const MAX_BINARY_COLLECTION_LEN: usize = 1_000_000;
 /// Per-function instruction vectors are allowed to grow far larger than the
@@ -348,12 +348,55 @@ impl ClientIoManifest {
     }
 }
 
+/// An interactive secret operation whose preprocessing material is specific to
+/// its operand width, so it cannot be expressed as generic triple/bit counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SecretOpKind {
+    /// One sign test (LTZ) at `bit_len`: each secret `<`, `>`, `<=`, `>=`.
+    Ltz,
+    /// One zero test (EQZ) at `bit_len`: each secret integer `==`.
+    Eqz,
+    /// One secret fixed-point division at `bit_len` total and `frac_bits`
+    /// fractional bits.
+    FpDiv,
+}
+
+impl SecretOpKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Ltz => 0,
+            Self::Eqz => 1,
+            Self::FpDiv => 2,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Ltz),
+            1 => Some(Self::Eqz),
+            2 => Some(Self::FpDiv),
+            _ => None,
+        }
+    }
+}
+
+/// How many times a program runs one width-specific secret operation.
+/// `frac_bits` is only meaningful for [`SecretOpKind::FpDiv`] and is 0
+/// otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SecretOpCount {
+    pub kind: SecretOpKind,
+    pub bit_len: u32,
+    pub frac_bits: u32,
+    pub count: u64,
+}
+
 /// Compiler estimate of preprocessing material a program consumes, used to size
 /// the runtime preprocessing pass. Counts are *static estimates* weighted by
 /// literal loop bounds; `dynamic` flags that the true demand may exceed the
 /// estimate (e.g. data-dependent loops, recursion, or runtime-sized batches),
 /// so the runtime should also be ready to top up on the fly.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreprocessingDemand {
     /// Beaver triples — one per secret*secret multiplication.
     pub triples: u64,
@@ -370,6 +413,12 @@ pub struct PreprocessingDemand {
     /// True when the static estimate may undercount (data-dependent loops,
     /// recursion, or runtime-sized batch operations).
     pub dynamic: bool,
+    /// Width-specific secret operations (comparisons, equality tests, secret
+    /// divisions), so the runtime can generate their material - including
+    /// PreMulC bundles at the right width - in the preprocessing phase instead
+    /// of mid-execution. Sorted by `(kind, bit_len, frac_bits)` with one entry
+    /// per key; use [`PreprocessingDemand::add_secret_op`] to keep it so.
+    pub secret_ops: Vec<SecretOpCount>,
 }
 
 impl PreprocessingDemand {
@@ -379,6 +428,32 @@ impl PreprocessingDemand {
         self.randoms = self.randoms.saturating_add(randoms);
         self.prandbits = self.prandbits.saturating_add(prandbits);
         self.prandints = self.prandints.saturating_add(prandints);
+    }
+
+    /// Add `count` runs of one width-specific secret operation, saturating.
+    pub fn add_secret_op(&mut self, kind: SecretOpKind, bit_len: u32, frac_bits: u32, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let key = (kind, bit_len, frac_bits);
+        match self
+            .secret_ops
+            .binary_search_by_key(&key, |op| (op.kind, op.bit_len, op.frac_bits))
+        {
+            Ok(index) => {
+                let op = &mut self.secret_ops[index];
+                op.count = op.count.saturating_add(count);
+            }
+            Err(index) => self.secret_ops.insert(
+                index,
+                SecretOpCount {
+                    kind,
+                    bit_len,
+                    frac_bits,
+                    count,
+                },
+            ),
+        }
     }
 }
 
@@ -1223,6 +1298,13 @@ impl CompiledBinary {
         writer.write_all(&demand.prandbits.to_le_bytes())?;
         writer.write_all(&demand.prandints.to_le_bytes())?;
         writer.write_all(&[u8::from(demand.dynamic)])?;
+        write_usize_as_u32(writer, demand.secret_ops.len(), "secret op demand count")?;
+        for op in &demand.secret_ops {
+            writer.write_all(&[op.kind.tag()])?;
+            writer.write_all(&op.bit_len.to_le_bytes())?;
+            writer.write_all(&op.frac_bits.to_le_bytes())?;
+            writer.write_all(&op.count.to_le_bytes())?;
+        }
         write_usize_as_u32(
             writer,
             manifest.dynamic_client_inputs.len(),
@@ -1836,13 +1918,28 @@ impl CompiledBinary {
                 outputs,
             });
         }
-        let preprocessing_demand = PreprocessingDemand {
+        let mut preprocessing_demand = PreprocessingDemand {
             triples: read_u64(reader)?,
             randoms: read_u64(reader)?,
             prandbits: read_u64(reader)?,
             prandints: read_u64(reader)?,
             dynamic: read_u8(reader)? != 0,
+            secret_ops: Vec::new(),
         };
+        let secret_op_count =
+            read_u32_len_bounded(reader, "secret op demand count", MAX_BINARY_COLLECTION_LEN)?;
+        for _ in 0..secret_op_count {
+            let tag = read_u8(reader)?;
+            let kind = SecretOpKind::from_tag(tag).ok_or_else(|| {
+                BinaryError::InvalidData(format!("unknown secret op demand kind {tag}"))
+            })?;
+            let bit_len = read_u32(reader)?;
+            let frac_bits = read_u32(reader)?;
+            let count = read_u64(reader)?;
+            // Merging through add_secret_op keeps the list canonical even for a
+            // hand-built binary with unsorted or repeated entries.
+            preprocessing_demand.add_secret_op(kind, bit_len, frac_bits, count);
+        }
         let dynamic_client_inputs = {
             let schema_count = read_u32_len_bounded(
                 reader,
@@ -2883,6 +2980,40 @@ mod tests {
     }
 
     #[test]
+    fn secret_op_demand_round_trips_and_stays_canonical() {
+        let mut demand = PreprocessingDemand::default();
+        demand.add_secret_op(SecretOpKind::FpDiv, 64, 16, 1);
+        demand.add_secret_op(SecretOpKind::Ltz, 65, 0, 3);
+        demand.add_secret_op(SecretOpKind::Ltz, 33, 0, 1);
+        demand.add_secret_op(SecretOpKind::Ltz, 65, 0, 2);
+        demand.add_secret_op(SecretOpKind::Eqz, 64, 0, 0);
+        let key = |op: &SecretOpCount| (op.kind, op.bit_len, op.frac_bits, op.count);
+        assert_eq!(
+            demand.secret_ops.iter().map(key).collect::<Vec<_>>(),
+            [
+                (SecretOpKind::Ltz, 33, 0, 1),
+                (SecretOpKind::Ltz, 65, 0, 5),
+                (SecretOpKind::FpDiv, 64, 16, 1),
+            ],
+            "sorted, merged, zero counts dropped"
+        );
+
+        let binary = CompiledBinary {
+            version: FORMAT_VERSION,
+            constants: vec![],
+            functions: vec![],
+            client_io_manifest: ClientIoManifest {
+                preprocessing_demand: demand.clone(),
+                ..ClientIoManifest::default()
+            },
+        };
+        let mut bytes = Vec::new();
+        binary.serialize(&mut bytes).unwrap();
+        let read = CompiledBinary::deserialize(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(read.client_io_manifest.preprocessing_demand, demand);
+    }
+
+    #[test]
     fn binary_io_rejects_every_noncurrent_version_before_processing_contents() {
         for version in (0..FORMAT_VERSION).chain([FORMAT_VERSION + 1, u16::MAX]) {
             let bytes = binary_header_with_version(version);
@@ -3718,6 +3849,7 @@ mod tests {
                     prandbits: 0,
                     prandints: 0,
                     dynamic: false,
+                    secret_ops: Vec::new(),
                 },
                 ..ClientIoManifest::default()
             },
