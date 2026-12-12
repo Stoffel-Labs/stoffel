@@ -25,8 +25,11 @@
 use std::{collections::HashMap, rc::Rc};
 
 use crate::ast::{AstNode, Parameter, Value};
-use stoffel_vm_types::compiled_binary::{MpcBackend, PreprocessingDemand};
-use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_FRACTIONAL_BITS;
+use stoffel_vm_types::compiled_binary::{MpcBackend, PreprocessingDemand, SecretOpKind};
+use stoffel_vm_types::core_types::{ShareType, DEFAULT_FIXED_POINT_FRACTIONAL_BITS};
+
+use crate::codegen::share_type_for_secret_scalar_symbol_type;
+use crate::symbol_table::SymbolType;
 
 /// Statically known list shape of a value: its length and, recursively, the
 /// shape of its elements (so nested lists like `list[list[secret bool]]` can be
@@ -110,6 +113,9 @@ struct AbstractValue {
     int: Option<u64>,
     /// Fractional bits of a secret fixed-point value, for `/` truncation cost.
     frac_bits: Option<usize>,
+    /// Share type of a secret scalar, when known: secret comparisons and
+    /// divisions need material specific to their operand width.
+    share: Option<ShareType>,
 }
 
 impl AbstractValue {
@@ -119,6 +125,7 @@ impl AbstractValue {
             secrecy: Secrecy::Unknown,
             int: None,
             frac_bits: None,
+            share: None,
         }
     }
 
@@ -128,6 +135,7 @@ impl AbstractValue {
             secrecy: Secrecy::Clear,
             int: Some(value),
             frac_bits: None,
+            share: None,
         }
     }
 
@@ -137,6 +145,7 @@ impl AbstractValue {
             secrecy: Secrecy::Clear,
             int: None,
             frac_bits: None,
+            share: None,
         }
     }
 
@@ -146,6 +155,7 @@ impl AbstractValue {
             secrecy: Secrecy::Secret,
             int: None,
             frac_bits: None,
+            share: None,
         }
     }
 }
@@ -416,13 +426,29 @@ fn collect_functions<'a>(node: &'a AstNode, out: &mut Vec<(String, FunctionInfo<
 
 /// Element-wise maximum of two demands (`dynamic` is OR'd).
 fn max_demand(a: PreprocessingDemand, b: PreprocessingDemand) -> PreprocessingDemand {
-    PreprocessingDemand {
+    let mut max = PreprocessingDemand {
         triples: a.triples.max(b.triples),
         randoms: a.randoms.max(b.randoms),
         prandbits: a.prandbits.max(b.prandbits),
         prandints: a.prandints.max(b.prandints),
         dynamic: a.dynamic || b.dynamic,
+        secret_ops: a.secret_ops,
+    };
+    // Per operation and width, the larger branch's count.
+    for op in b.secret_ops {
+        let current = max
+            .secret_ops
+            .iter()
+            .find(|existing| {
+                (existing.kind, existing.bit_len, existing.frac_bits)
+                    == (op.kind, op.bit_len, op.frac_bits)
+            })
+            .map_or(0, |existing| existing.count);
+        if op.count > current {
+            max.add_secret_op(op.kind, op.bit_len, op.frac_bits, op.count - current);
+        }
     }
+    max
 }
 
 impl<'a> Planner<'a> {
@@ -494,6 +520,7 @@ impl<'a> Planner<'a> {
                     secrecy,
                     int: arg_ints.get(index).copied().flatten(),
                     frac_bits: param_frac_bits(param),
+                    share: param_share_type(param),
                 },
             );
         }
@@ -546,6 +573,13 @@ impl<'a> Planner<'a> {
                     || type_annotation
                         .as_deref()
                         .is_some_and(annotation_contains_secret);
+                if value.share.is_none() {
+                    value.share = type_annotation
+                        .as_deref()
+                        .map(SymbolType::from_ast)
+                        .as_ref()
+                        .and_then(share_type_for_secret_scalar_symbol_type);
+                }
                 if declared_secret {
                     value.secrecy = Secrecy::Secret;
                     // `secret fix64` pins the fixed-point scale even when the
@@ -818,6 +852,7 @@ impl<'a> Planner<'a> {
                     secrecy: collection.secrecy,
                     int: None,
                     frac_bits: None,
+                    share: None,
                 };
                 (count, element)
             }
@@ -915,6 +950,7 @@ impl<'a> Planner<'a> {
                     secrecy,
                     int: None,
                     frac_bits: None,
+                    share: None,
                 }
             }
             AstNode::BinaryOperation {
@@ -928,6 +964,7 @@ impl<'a> Planner<'a> {
                     secrecy: value.secrecy,
                     int: None,
                     frac_bits: value.frac_bits,
+                    share: value.share,
                 }
             }
             AstNode::FunctionCall {
@@ -949,6 +986,14 @@ impl<'a> Planner<'a> {
                 {
                     value.frac_bits = Some(DEFAULT_FIXED_POINT_FRACTIONAL_BITS);
                 }
+                // The checker's resolved type pins a secret scalar's share type
+                // (e.g. `ClientStore.take_share` -> secret int64), which the
+                // comparison/division demand below needs.
+                if value.share.is_none() {
+                    value.share = resolved_return_type
+                        .as_ref()
+                        .and_then(share_type_for_secret_scalar_symbol_type);
+                }
                 value
             }
             AstNode::IndexAccess { base, index, .. } => {
@@ -962,6 +1007,7 @@ impl<'a> Planner<'a> {
                     secrecy: base.secrecy,
                     int: None,
                     frac_bits: base.frac_bits,
+                    share: base.share,
                 }
             }
             AstNode::FieldAccess { object, .. } => {
@@ -1092,6 +1138,7 @@ impl<'a> Planner<'a> {
             secrecy: left_value.secrecy.join_arith(right_value.secrecy),
             int,
             frac_bits: left_value.frac_bits.or(right_value.frac_bits),
+            share: left_value.share.or(right_value.share),
         }
     }
 
@@ -1144,12 +1191,28 @@ impl<'a> Planner<'a> {
                     ..AbstractValue::secret()
                 }
             }
-            // These one-shot protocols provision their own width-specific
-            // material, including PreMulC bundles that the manifest cannot express.
+            // These protocols need material specific to their operand width
+            // (PreMulC bundles at that width, inverse pairs), recorded as
+            // secret ops so the runtime can generate it before execution. An
+            // operand of unknown type leaves only the dynamic flag, and the
+            // runtime tops up on first use.
             "Share.div" | "Share.lt" | "Share.gt" | "Share.le" | "Share.ge" | "Share.eq"
             | "Share._lt" | "Share._gt" | "Share._le" | "Share._ge" | "Share._eq" => {
-                demand.dynamic = true;
+                let operands = arg_values.iter().find_map(|value| value.share);
+                match operands.map(|ty| secret_op_demand(&name, ty)) {
+                    Some(ops) => {
+                        for (kind, bit_len, frac_bits, count) in ops {
+                            demand.add_secret_op(kind, bit_len, frac_bits, count);
+                        }
+                    }
+                    None => demand.dynamic = true,
+                }
                 AbstractValue {
+                    share: if name.starts_with("Share._") {
+                        Some(ShareType::boolean())
+                    } else {
+                        operands
+                    },
                     frac_bits: match name.as_str() {
                         "Share.div" => Some(
                             fixed_frac_bits(&arg_values)
@@ -1180,6 +1243,7 @@ impl<'a> Planner<'a> {
                     secrecy: Secrecy::Secret,
                     int: None,
                     frac_bits: None,
+                    share: None,
                 }
             }
 
@@ -1232,6 +1296,7 @@ impl<'a> Planner<'a> {
                 secrecy: Secrecy::Unknown,
                 int: None,
                 frac_bits: None,
+                share: None,
             },
             "create_object"
             | "set_field"
@@ -1250,6 +1315,7 @@ impl<'a> Planner<'a> {
                     secrecy: collection.secrecy,
                     int: None,
                     frac_bits: collection.frac_bits,
+                    share: collection.share,
                 })
                 .unwrap_or_else(AbstractValue::unknown),
             "slice" => {
@@ -1275,6 +1341,7 @@ impl<'a> Planner<'a> {
                         .unwrap_or(Secrecy::Unknown),
                     int: None,
                     frac_bits: source.and_then(|value| value.frac_bits),
+                    share: source.and_then(|value| value.share),
                 }
             }
             "contains" => AbstractValue::clear(),
@@ -1321,6 +1388,7 @@ impl<'a> Planner<'a> {
             "Share.add" | "Share.sub" | "Share.mul_scalar" | "Share.add_constant"
             | "Share.add_scalar" => AbstractValue {
                 frac_bits: fixed_frac_bits(&arg_values),
+                share: arg_values.iter().find_map(|value| value.share),
                 ..AbstractValue::secret()
             },
             "Share.from_field"
@@ -1336,6 +1404,15 @@ impl<'a> Planner<'a> {
                         .map(|f| f as usize)
                         .unwrap_or(DEFAULT_FIXED_POINT_FRACTIONAL_BITS),
                 ),
+                // An explicit `(total_bits, frac_bits)` precision overrides the
+                // resolved `fixN` type's default fractional bits.
+                share: arg_values
+                    .get(1)
+                    .and_then(|value| value.int)
+                    .zip(arg_values.get(2).and_then(|value| value.int))
+                    .and_then(|(k, f)| {
+                        ShareType::try_secret_fixed_point_from_bits(k as usize, f as usize).ok()
+                    }),
                 ..AbstractValue::secret()
             },
             "Share.open" => AbstractValue::clear(),
@@ -1455,6 +1532,7 @@ fn merge_value(a: AbstractValue, b: AbstractValue) -> AbstractValue {
         } else {
             None
         },
+        share: if a.share == b.share { a.share } else { None },
     }
 }
 
@@ -1555,6 +1633,9 @@ fn add_demand(target: &mut PreprocessingDemand, addend: &PreprocessingDemand) {
         addend.prandints,
     );
     target.dynamic |= addend.dynamic;
+    for op in &addend.secret_ops {
+        target.add_secret_op(op.kind, op.bit_len, op.frac_bits, op.count);
+    }
 }
 
 /// Multiply a demand by an iteration count (saturating).
@@ -1565,6 +1646,15 @@ fn scale_demand(demand: &PreprocessingDemand, count: u64) -> PreprocessingDemand
         prandbits: demand.prandbits.saturating_mul(count),
         prandints: demand.prandints.saturating_mul(count),
         dynamic: demand.dynamic,
+        secret_ops: demand
+            .secret_ops
+            .iter()
+            .filter(|_| count > 0)
+            .map(|op| stoffel_vm_types::compiled_binary::SecretOpCount {
+                count: op.count.saturating_mul(count),
+                ..*op
+            })
+            .collect(),
     }
 }
 
@@ -1634,7 +1724,71 @@ fn apply_loop_length_growth_unknown<'a>(env: &mut Env<'a>, body_env: &Env<'a>) {
 
 /// Whether a demand carries any preprocessing material at all.
 fn has_any_material(demand: &PreprocessingDemand) -> bool {
-    demand.triples > 0 || demand.randoms > 0 || demand.prandbits > 0 || demand.prandints > 0
+    demand.triples > 0
+        || demand.randoms > 0
+        || demand.prandbits > 0
+        || demand.prandints > 0
+        || !demand.secret_ops.is_empty()
+}
+
+/// The width-specific secret ops one `name(left, right)` call runs on operands
+/// of share type `ty`, as `(kind, bit_len, frac_bits, count)`. Mirrors the
+/// HoneyBadger engine (stoffel-vm `net/mpc/honeybadger/secret_ops.rs`) and
+/// mpc-protocols' `{lt,gt,le,ge}_{int,fixed}`, `eq_int`, `eq_fixed` and
+/// `div_fixed`, so the material generated up front is exactly what the call
+/// draws. A combination the engine rejects (e.g. integer division, a boolean
+/// operand) needs no material.
+fn secret_op_demand(name: &str, ty: ShareType) -> Vec<(SecretOpKind, u32, u32, u64)> {
+    let ordering = matches!(
+        name,
+        "Share.lt"
+            | "Share.gt"
+            | "Share.le"
+            | "Share.ge"
+            | "Share._lt"
+            | "Share._gt"
+            | "Share._le"
+            | "Share._ge"
+    );
+    let width = |bits: usize| u32::try_from(bits).unwrap_or(u32::MAX);
+    match ty {
+        ShareType::SecretFixedPoint { precision } => {
+            let (k, f) = (precision.total_bits(), precision.fractional_bits());
+            match name {
+                "Share.div" => vec![(SecretOpKind::FpDiv, width(k), width(f), 1)],
+                // The difference of two k-bit values needs a k+1-bit sign test.
+                _ if ordering => vec![(SecretOpKind::Ltz, width(k + 1), 0, 1)],
+                // Exact fixed-point equality: two sign tests one bit wider.
+                "Share._eq" => vec![(SecretOpKind::Ltz, width(k + 2), 0, 2)],
+                _ => Vec::new(),
+            }
+        }
+        ShareType::SecretInt { .. } | ShareType::SecretUInt { .. } => {
+            // Unsigned operands compare one bit wider, as signed values.
+            let k = match ty {
+                ShareType::SecretUInt { bit_length } => bit_length + 1,
+                ShareType::SecretInt { bit_length } => bit_length,
+                _ => unreachable!(),
+            };
+            match name {
+                _ if ordering => vec![(SecretOpKind::Ltz, width(k + 1), 0, 1)],
+                "Share.eq" | "Share._eq" => vec![(SecretOpKind::Eqz, width(k), 0, 1)],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Share type of a `secret` scalar parameter, from its annotation.
+fn param_share_type(param: &Parameter) -> Option<ShareType> {
+    let ty = SymbolType::from_ast(param.type_annotation.as_deref()?);
+    let ty = if param.is_secret && !ty.is_secret() {
+        SymbolType::Secret(Box::new(ty))
+    } else {
+        ty
+    };
+    share_type_for_secret_scalar_symbol_type(&ty)
 }
 
 /// Element secrecy of a parameter, derived from its type annotation. A
@@ -2319,5 +2473,113 @@ def main() -> fix64:
                 "{example} should consume some preprocessing triples"
             );
         }
+    }
+
+    fn secret_ops_of(src: &str) -> (Vec<(SecretOpKind, u32, u32, u64)>, bool) {
+        let demand = demand_for(src);
+        let ops = demand
+            .secret_ops
+            .iter()
+            .map(|op| (op.kind, op.bit_len, op.frac_bits, op.count))
+            .collect();
+        (ops, demand.dynamic)
+    }
+
+    #[test]
+    fn a_secret_comparison_records_one_sign_test_at_its_operand_width() {
+        // An int64 difference needs a 65-bit sign test; the demand is exact,
+        // not dynamic, so the runtime generates it before execution.
+        let (ops, dynamic) = secret_ops_of(
+            r#"
+def main() -> bool:
+  var x: secret int64 = ClientStore.take_share(0, 0)
+  var zero: secret int64 = Share.from_clear(0)
+  return reveal(x < zero)
+"#,
+        );
+        assert_eq!(ops, [(SecretOpKind::Ltz, 65, 0, 1)]);
+        assert!(!dynamic);
+
+        let (ops, dynamic) = secret_ops_of(
+            r#"
+def main() -> bool:
+  var x: secret fix64 = ClientStore.take_share_fixed(0, 0)
+  return reveal(x > 0.0)
+"#,
+        );
+        assert_eq!(ops, [(SecretOpKind::Ltz, 65, 0, 1)]);
+        assert!(!dynamic);
+    }
+
+    #[test]
+    fn secret_comparisons_scale_with_loop_trips_and_take_the_larger_branch() {
+        let (ops, dynamic) = secret_ops_of(
+            r#"
+def main() -> int64:
+  var x: secret int64 = ClientStore.take_share(0, 0)
+  var y: secret int64 = ClientStore.take_share(0, 1)
+  var hits: secret int64 = Share.from_clear(0)
+  var i: int64 = 0
+  while i < 10:
+    if i < 5:
+      var a = x < y
+      var b = x > y
+    else:
+      var c = x <= y
+    i = i + 1
+  return reveal(hits)
+"#,
+        );
+        // Ten iterations of the larger branch (two comparisons).
+        assert_eq!(ops, [(SecretOpKind::Ltz, 65, 0, 20)]);
+        assert!(!dynamic);
+    }
+
+    #[test]
+    fn unsigned_comparisons_and_equality_use_the_engines_widths() {
+        let (ops, _) = secret_ops_of(
+            r#"
+def main() -> bool:
+  var x: secret uint8 = Share.from_clear_uint(3, 8)
+  var y: secret uint8 = Share.from_clear_uint(5, 8)
+  var less = x < y
+  return reveal(x == y)
+"#,
+        );
+        // uint8 compares as a 9-bit signed value: LTZ at 10, EQZ at 9.
+        assert_eq!(
+            ops,
+            [(SecretOpKind::Ltz, 10, 0, 1), (SecretOpKind::Eqz, 9, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn secret_op_demand_mirrors_the_engine() {
+        let int64 = ShareType::secret_int(64);
+        let fix = ShareType::secret_fixed_point_from_bits(32, 16);
+        assert_eq!(
+            secret_op_demand("Share._ge", int64),
+            [(SecretOpKind::Ltz, 65, 0, 1)]
+        );
+        assert_eq!(
+            secret_op_demand("Share.eq", int64),
+            [(SecretOpKind::Eqz, 64, 0, 1)]
+        );
+        assert_eq!(
+            secret_op_demand("Share._eq", fix),
+            [(SecretOpKind::Ltz, 34, 0, 2)]
+        );
+        assert_eq!(
+            secret_op_demand("Share.div", fix),
+            [(SecretOpKind::FpDiv, 32, 16, 1)]
+        );
+        // A secret bool is a 1-bit integer share, so `==` is a 1-bit EQZ.
+        assert_eq!(
+            secret_op_demand("Share._eq", ShareType::boolean()),
+            [(SecretOpKind::Eqz, 1, 0, 1)]
+        );
+        // Combinations the engine rejects need no material.
+        assert!(secret_op_demand("Share.eq", fix).is_empty());
+        assert!(secret_op_demand("Share.div", int64).is_empty());
     }
 }

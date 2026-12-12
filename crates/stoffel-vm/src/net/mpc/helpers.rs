@@ -5,6 +5,7 @@
 use super::backend::MpcBackendKind;
 use super::protocol_ids::derive_protocol_instance_id_u32;
 use serde::{Deserialize, Serialize};
+use stoffel_vm_types::compiled_binary::{SecretOpCount, SecretOpKind};
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_FRACTIONAL_BITS;
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_TOTAL_BITS;
 use stoffelmpc_mpc::common::types::fixed::FixedPointPrecision;
@@ -124,6 +125,32 @@ pub fn honeybadger_node_opts_with_truncation(
         ..PreprocDemand::default()
     };
     Ok(opts)
+}
+
+/// Declare a program's width-specific secret operations (comparisons,
+/// equality tests, secret divisions) on HoneyBadger node options, so
+/// `run_preprocessing` generates their material - PreMulC bundles at each
+/// width, inverse pairs, random bits and integers - in the preprocessing phase.
+/// Without this, the first such operation generates its material in the middle
+/// of execution.
+pub fn declare_secret_op_demand(
+    opts: &mut HoneyBadgerMPCNodeOpts,
+    ops: &[SecretOpCount],
+) -> Result<(), String> {
+    for op in ops {
+        let bit_len = usize::try_from(op.bit_len)
+            .map_err(|_| format!("secret op width {} does not fit usize", op.bit_len))?;
+        let frac_bits = usize::try_from(op.frac_bits)
+            .map_err(|_| format!("secret op precision {} does not fit usize", op.frac_bits))?;
+        let count = usize::try_from(op.count)
+            .map_err(|_| format!("secret op count {} does not fit usize", op.count))?;
+        match op.kind {
+            SecretOpKind::Ltz => opts.add_ltz_ops(bit_len, count),
+            SecretOpKind::Eqz => opts.add_eqz_ops(bit_len, count),
+            SecretOpKind::FpDiv => opts.add_fpdiv_ops(bit_len, frac_bits, count),
+        }
+    }
+    Ok(())
 }
 
 fn validate_honeybadger_topology(n_parties: usize, threshold: usize) -> Result<(), String> {

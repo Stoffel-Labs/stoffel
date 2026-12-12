@@ -301,7 +301,7 @@ where
         &self,
         new_instance_id: u64,
     ) -> Result<HoneyBadgerMPCNode<F, RBCImpl>, String> {
-        let (n_triples, n_random_shares, n_randbit, n_prandint, n_zero_shares) = {
+        let (n_triples, n_random_shares, n_randbit, n_prandint, n_zero_shares, ltz, eqz, fpdiv) = {
             let node = self.node.lock().await;
             let demand = &node.params.extra_demand;
             (
@@ -310,6 +310,9 @@ where
                 demand.randbit,
                 demand.prandint,
                 demand.zero_shares,
+                node.params.ltz_ops.clone(),
+                node.params.eqz_ops.clone(),
+                node.params.fpdiv_ops.clone(),
             )
         };
         let mut mpc_opts = honeybadger_node_opts_with_truncation(
@@ -322,6 +325,11 @@ where
             new_instance_id,
         )?;
         mpc_opts.extra_demand.zero_shares = n_zero_shares;
+        // The program's declared comparisons and divisions (see
+        // `declare_secret_op_demand`) carry over like the pool sizes above.
+        mpc_opts.ltz_ops = ltz;
+        mpc_opts.eqz_ops = eqz;
+        mpc_opts.fpdiv_ops = fpdiv;
         let mut node = <HoneyBadgerMPCNode<F, RBCImpl> as MPCProtocol<
             F,
             RobustShare<F>,

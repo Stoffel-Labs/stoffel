@@ -1769,6 +1769,16 @@ fn validate_standing_preprocessing_manifest(
             "standing execution requires statically bounded preprocessing demand".to_owned(),
         );
     }
+    // The standing reservoir holds no width-specific material (PreMulC bundles,
+    // inverse pairs), so the engine rejects these operations mid-execution;
+    // refuse the program when the node loads it.
+    if !demand.secret_ops.is_empty() {
+        return Err(
+            "standing execution does not support secret comparisons or secret division yet; \
+             run the program one-off"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -1947,6 +1957,18 @@ mod tests {
 
         validate_standing_preprocessing_manifest(&dynamic, true)
             .expect("explicit example/test policy admits a dynamic demand floor");
+
+        // The standing reservoir has no comparison/division material, so such
+        // programs are refused at load even when their demand is exact.
+        let mut compares = PreprocessingDemand::default();
+        compares.add_secret_op(
+            stoffel_vm_types::compiled_binary::SecretOpKind::Ltz,
+            65,
+            0,
+            1,
+        );
+        let refused = validate_standing_preprocessing_manifest(&compares, true).unwrap_err();
+        assert!(refused.contains("secret comparisons"));
     }
 
     #[test]
