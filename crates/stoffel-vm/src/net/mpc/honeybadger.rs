@@ -57,7 +57,6 @@ pub fn configure_session_history<F: SupportedMpcField>(node: &mut HoneyBadgerMPC
         .extra_demand
         .triples
         .saturating_add(node.params.extra_demand.randbit)
-        .saturating_add(node.params.extra_demand.prandint)
         .max(DEFAULT_RETIRED_CAP);
     for multiplication in [&mut node.operations.mul, &mut node.type_ops.fpmul.mult_node] {
         multiplication.mult_storage = Arc::new(Mutex::new(SessionStore::new(sessions)));
@@ -115,6 +114,10 @@ where
     /// keeps repeated `Share.random_field()` calls linear overall while
     /// preserving the party-aligned share order.
     random_share_cache: Mutex<VecDeque<RobustShare<F>>>,
+    /// Exec id of the next `Share.random_int` PRSS draw. Every party's VM
+    /// makes these draws in the same program order, so the ids, and with them
+    /// the shared secrets, line up across parties.
+    prandint_draws: AtomicU64,
     /// Optional in-process capture used by coordinator-backed output delivery.
     client_output_capture: Mutex<Option<Vec<HoneyBadgerClientOutputRecord<F>>>>,
     /// Maps VM-visible manifest slots to transport-derived client IDs.
@@ -301,14 +304,13 @@ where
         &self,
         new_instance_id: u64,
     ) -> Result<HoneyBadgerMPCNode<F, RBCImpl>, String> {
-        let (n_triples, n_random_shares, n_randbit, n_prandint, n_zero_shares, ltz, eqz, fpdiv) = {
+        let (n_triples, n_random_shares, n_randbit, n_zero_shares, ltz, eqz, fpdiv) = {
             let node = self.node.lock().await;
             let demand = &node.params.extra_demand;
             (
                 demand.triples,
                 demand.random_shares,
                 demand.randbit,
-                demand.prandint,
                 demand.zero_shares,
                 node.params.ltz_ops.clone(),
                 node.params.eqz_ops.clone(),
@@ -321,7 +323,6 @@ where
             n_triples,
             n_random_shares,
             n_randbit,
-            n_prandint,
             new_instance_id,
         )?;
         mpc_opts.extra_demand.zero_shares = n_zero_shares;
@@ -377,6 +378,8 @@ where
 
         self.current_instance_id
             .store(new_instance_id, Ordering::SeqCst);
+        // The new instance id is part of every PRSS draw's context.
+        self.prandint_draws.store(0, Ordering::SeqCst);
         *self.reservation.write().await = None;
         self.reserved_mask_shares.lock().await.clear();
         self.random_share_cache.lock().await.clear();
@@ -479,6 +482,7 @@ where
             reservation: tokio::sync::RwLock::new(None),
             reserved_mask_shares: Mutex::new(BTreeMap::new()),
             random_share_cache: Mutex::new(VecDeque::new()),
+            prandint_draws: AtomicU64::new(0),
             client_output_capture: Mutex::new(None),
             client_output_id_map: RwLock::new(BTreeMap::new()),
             strict_client_output_id_map: AtomicBool::new(false),
@@ -681,6 +685,7 @@ where
             reservation: tokio::sync::RwLock::new(None),
             reserved_mask_shares: Mutex::new(BTreeMap::new()),
             random_share_cache: Mutex::new(VecDeque::new()),
+            prandint_draws: AtomicU64::new(0),
             client_output_capture: Mutex::new(None),
             client_output_id_map: RwLock::new(BTreeMap::new()),
             strict_client_output_id_map: AtomicBool::new(false),

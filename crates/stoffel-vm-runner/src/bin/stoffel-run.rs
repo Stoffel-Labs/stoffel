@@ -559,7 +559,6 @@ struct PlannedPreprocessing {
     n_triples: usize,
     n_random: usize,
     n_prandbit: usize,
-    n_prandint: usize,
 }
 
 impl PlannedPreprocessing {
@@ -571,8 +570,6 @@ impl PlannedPreprocessing {
                 .map_err(|_| "random-share target exceeds LMDB metadata domain".to_owned())?,
             prand_bit: u32::try_from(self.n_prandbit)
                 .map_err(|_| "random-bit target exceeds LMDB metadata domain".to_owned())?,
-            prand_int: u32::try_from(self.n_prandint)
-                .map_err(|_| "random-integer target exceeds LMDB metadata domain".to_owned())?,
         })
     }
 }
@@ -589,7 +586,6 @@ impl PlannedPreprocessing {
             n_triples: scale(self.n_triples, "triple")?,
             n_random: scale(self.n_random, "random-share")?,
             n_prandbit: scale(self.n_prandbit, "random-bit")?,
-            n_prandint: scale(self.n_prandint, "random-integer")?,
         })
     }
 }
@@ -657,7 +653,6 @@ fn plan_preprocessing(
     let prandbits = env_u64("STOFFEL_PREPROCESSING_PRANDBITS")
         .map(band_pow2)
         .unwrap_or_else(|| band_pow2(with_headroom(demand.prandbits)));
-    let prandints = band_pow2(with_headroom(demand.prandints));
     let direct_randoms = band_pow2(with_headroom(demand.randoms));
 
     let direct_triples = env_u64("STOFFEL_PREPROCESSING_TRIPLES")
@@ -685,7 +680,6 @@ fn plan_preprocessing(
         n_triples: n_triples as usize,
         n_random: n_random as usize,
         n_prandbit: prandbits as usize,
-        n_prandint: prandints as usize,
     }
 }
 
@@ -4998,16 +4992,14 @@ where
     let n_triples = plan.n_triples;
     let n_random = plan.n_random;
     let n_prandbit = plan.n_prandbit;
-    let n_prandint = plan.n_prandint;
     let secret_ops = plan_secret_ops(&preprocessing_demand, preprocessing_burst_capacity)?;
     let protocol_timeout = honeybadger_protocol_timeout();
     eprintln!(
-        "[party {}] Creating MPC node opts (n_triples={}, n_random={}, n_prandbit={}, n_prandint={}, secret_ops={:?}, dynamic={}, timeout={}s)",
+        "[party {}] Creating MPC node opts (n_triples={}, n_random={}, n_prandbit={}, secret_ops={:?}, dynamic={}, timeout={}s)",
         my_id,
         n_triples,
         n_random,
         n_prandbit,
-        n_prandint,
         secret_ops
             .iter()
             .map(|op| (op.kind, op.bit_len, op.frac_bits, op.count))
@@ -5015,19 +5007,12 @@ where
         preprocessing_demand.dynamic,
         protocol_timeout.as_secs()
     );
-    let mut mpc_opts = honeybadger_node_opts_with_truncation(
-        n,
-        t,
-        n_triples,
-        n_random,
-        n_prandbit,
-        n_prandint,
-        instance_id,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("Failed to create MPC node options: {}", e);
-        std::process::exit(2);
-    });
+    let mut mpc_opts =
+        honeybadger_node_opts_with_truncation(n, t, n_triples, n_random, n_prandbit, instance_id)
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to create MPC node options: {}", e);
+                std::process::exit(2);
+            });
     // Comparisons and secret divisions get their material in the preprocessing
     // phase below instead of on first use mid-execution.
     declare_secret_op_demand(&mut mpc_opts, &secret_ops)?;
@@ -6399,7 +6384,6 @@ fn availability_reached_refill_threshold(
     (per_execution.beaver > 0 && actual.beaver <= per_execution.beaver)
         || (per_execution.random > 0 && actual.random <= per_execution.random)
         || (per_execution.prand_bit > 0 && actual.prand_bit <= per_execution.prand_bit)
-        || (per_execution.prand_int > 0 && actual.prand_int <= per_execution.prand_int)
 }
 
 struct StandingRunnerExecutionHandler {
@@ -10836,12 +10820,11 @@ mod tests {
             .expect("dropping the queued direct-client message releases its lease");
     }
 
-    fn demand(triples: u64, prandbits: u64, prandints: u64, dynamic: bool) -> PreprocessingDemand {
+    fn demand(triples: u64, prandbits: u64, dynamic: bool) -> PreprocessingDemand {
         PreprocessingDemand {
             triples,
             randoms: 0,
             prandbits,
-            prandints,
             dynamic,
             secret_ops: Vec::new(),
         }
@@ -10936,7 +10919,6 @@ mod tests {
                 beaver: per_execution.beaver.saturating_mul(2),
                 random: per_execution.random.saturating_mul(2),
                 prand_bit: per_execution.prand_bit.saturating_mul(2),
-                prand_int: per_execution.prand_int.saturating_mul(2),
             },
             per_execution,
         ));
@@ -10982,7 +10964,6 @@ mod tests {
                 beaver: 2,
                 random: 1,
                 prand_bit: 0,
-                prand_int: 0,
             },
             inventory: StandingPreprocSnapshot {
                 generation_id: Some([0x94; 32]),
@@ -10997,7 +10978,6 @@ mod tests {
                     item_size: 32,
                 },
                 prand_bit: PreprocMeta::default(),
-                prand_int: PreprocMeta::default(),
             },
         };
 
@@ -11135,7 +11115,6 @@ mod tests {
             beaver: 3,
             random: 5,
             prand_bit: 7,
-            prand_int: 11,
         };
         let proposal = |nonce| StandingPreprocessingProposal {
             snapshot: 13u64,
@@ -11168,7 +11147,6 @@ mod tests {
             beaver: 2,
             random: 4,
             prand_bit: 6,
-            prand_int: 8,
         };
         let mut divergent = expected;
         divergent.random += 1;
@@ -11200,7 +11178,6 @@ mod tests {
                 beaver: 1,
                 random: 2,
                 prand_bit: 3,
-                prand_int: 4,
             },
             nonce: [0x41; 32],
         };
@@ -11268,7 +11245,7 @@ mod tests {
     fn secret_ops_are_banded_given_dynamic_headroom_and_scaled() {
         use stoffel_vm_types::compiled_binary::SecretOpKind;
 
-        let mut exact = demand(0, 0, 0, false);
+        let mut exact = demand(0, 0, false);
         exact.add_secret_op(SecretOpKind::Ltz, 65, 0, 1);
         exact.add_secret_op(SecretOpKind::FpDiv, 64, 16, 9);
         let counts = |demand: &PreprocessingDemand, capacity| {
@@ -11307,23 +11284,22 @@ mod tests {
 
     #[test]
     fn plan_for_single_division_folds_prandbit_cost_into_triples_and_randoms() {
-        // 16 prandbits + 1 prandint (one secure fix64 / constant). prandbit
+        // 16 prandbits (one secure fix64 / constant; its random-integer mask
+        // comes from PRSS). prandbit
         // generation consumes a triple + random per bit, so the planned triple
         // and random pools must cover the banded prandbit count. HoneyBadger
         // generates the random shares needed to build triples internally, so the
         // visible random pool is only the baseline plus prandbits.
-        let plan = plan_preprocessing(&demand(0, 16, 1, false), 1, 0);
+        let plan = plan_preprocessing(&demand(0, 16, false), 1, 0);
         assert_eq!(plan.n_prandbit, 16);
-        assert_eq!(plan.n_prandint, 1);
         assert_eq!(plan.n_triples, 16);
         assert_eq!(plan.n_random, 18);
     }
 
     #[test]
     fn plan_for_clear_program_still_provisions_minimal_random_pool() {
-        let plan = plan_preprocessing(&demand(0, 0, 0, false), 1, 0);
+        let plan = plan_preprocessing(&demand(0, 0, false), 1, 0);
         assert_eq!(plan.n_prandbit, 0);
-        assert_eq!(plan.n_prandint, 0);
         assert_eq!(plan.n_triples, 0);
         assert_eq!(plan.n_random, 2);
     }
@@ -11335,7 +11311,7 @@ mod tests {
         // granularity is 1). The requested random pool stays at the baseline
         // because HoneyBadger generates the random shares used to build triples
         // inside preprocessing.
-        let plan = plan_preprocessing(&demand(1, 0, 0, false), 1, 0);
+        let plan = plan_preprocessing(&demand(1, 0, false), 1, 0);
         assert_eq!(plan.n_prandbit, 0);
         assert_eq!(plan.n_triples, 3);
         assert_eq!(plan.n_random, 2);
@@ -11343,8 +11319,8 @@ mod tests {
 
     #[test]
     fn plan_gives_dynamic_programs_three_extra_octaves_of_headroom() {
-        let stat = plan_preprocessing(&demand(0, 16, 1, false), 1, 0);
-        let dyn_ = plan_preprocessing(&demand(0, 16, 1, true), 1, 0);
+        let stat = plan_preprocessing(&demand(0, 16, false), 1, 0);
+        let dyn_ = plan_preprocessing(&demand(0, 16, true), 1, 0);
         // The dynamic flag multiplies the estimate by eight before banding, so
         // the prandbit pool is three octaves larger than the static plan's.
         assert_eq!(stat.n_prandbit, 16);

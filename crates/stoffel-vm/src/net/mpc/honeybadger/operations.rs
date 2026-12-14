@@ -91,9 +91,10 @@ where
         // multiply (the raw integer multiply would leave the product with 2f
         // fractional bits) plus the same probabilistic-truncation preprocessing
         // the fixed-point division path provisions. Route it through `mul_fixed`
-        // and provision a pool of randbit/prandint (and the randoms RandBit
+        // and provision a pool of random bits (and the randoms RandBit
         // generation consumes) so it is self-sufficient without a protocol
-        // change, mirroring `divide_fixed_by_constant_async`.
+        // change, mirroring `divide_fixed_by_constant_async`. Truncation's
+        // random-integer mask is derived per operation from PRSS.
         if let ShareType::SecretFixedPoint { precision } = ty {
             let left_share = Self::decode_share(left)?;
             let right_share = Self::decode_share(right)?;
@@ -107,17 +108,14 @@ where
             if self.is_standing() {
                 let triples = self.reserve_beaver_triples(1).await?;
                 let randbits = self.reserve_randbit_shares(f).await?;
-                let prandints = self.reserve_prandint_shares(1).await?;
-                node.preprocessing_material.lock().await.add(
-                    Some(triples),
-                    None,
-                    Some(randbits),
-                    Some(prandints),
-                );
+                node.preprocessing_material
+                    .lock()
+                    .await
+                    .add(Some(triples), None, Some(randbits));
             } else {
-                // Each multiply consumes one triple, `f` random bits and one
-                // random integer; each random bit consumes one random share
-                // and one degree-2t zero share during generation.
+                // Each multiply consumes one triple and `f` random bits; each
+                // random bit consumes one random share and one degree-2t zero
+                // share during generation.
                 const RANDBIT_POOL_MULS: usize = 16;
                 let pool = f.saturating_mul(RANDBIT_POOL_MULS);
                 node.params.extra_demand.randbit = node.params.extra_demand.randbit.max(pool);
@@ -126,8 +124,6 @@ where
                     .extra_demand
                     .zero_shares
                     .max(node.params.extra_demand.randbit);
-                node.params.extra_demand.prandint =
-                    node.params.extra_demand.prandint.max(RANDBIT_POOL_MULS);
                 node.params.extra_demand.triples = node
                     .params
                     .extra_demand
@@ -165,7 +161,7 @@ where
                     node.preprocessing_material
                         .lock()
                         .await
-                        .add(Some(triples), None, None, None);
+                        .add(Some(triples), None, None);
                 } else {
                     const TRIPLE_POOL_MULS: usize = 64;
                     node.params.extra_demand.triples =
@@ -175,16 +171,14 @@ where
                 let started_at = Instant::now();
                 if trace {
                     let _m = node.preprocessing_material.lock().await.length();
-                    let (triples, randoms, bits, exp_points) =
-                        (_m.beaver_triples, _m.random_shr, _m.randbit, _m.prandint);
+                    let (triples, randoms, bits) = (_m.beaver_triples, _m.random_shr, _m.randbit);
                     eprintln!(
-                        "[hb multiply start] party={} items=1 ty={:?} material=triples:{} randoms:{} bits:{} exp_points:{}",
+                        "[hb multiply start] party={} items=1 ty={:?} material=triples:{} randoms:{} bits:{}",
                         self.topology.party_id(),
                         ty,
                         triples,
                         randoms,
                         bits,
-                        exp_points
                     );
                 }
                 let result_shares = node
@@ -197,16 +191,14 @@ where
                     .map_err(|e| format!("MPC multiplication failed: {:?}", e))?;
                 if trace {
                     let _m = node.preprocessing_material.lock().await.length();
-                    let (triples, randoms, bits, exp_points) =
-                        (_m.beaver_triples, _m.random_shr, _m.randbit, _m.prandint);
+                    let (triples, randoms, bits) = (_m.beaver_triples, _m.random_shr, _m.randbit);
                     eprintln!(
-                        "[hb multiply done] party={} items=1 elapsed_ms={} material=triples:{} randoms:{} bits:{} exp_points:{}",
+                        "[hb multiply done] party={} items=1 elapsed_ms={} material=triples:{} randoms:{} bits:{}",
                         self.topology.party_id(),
                         started_at.elapsed().as_millis(),
                         triples,
                         randoms,
                         bits,
-                        exp_points
                     );
                 }
 
@@ -258,17 +250,14 @@ where
         let f = precision.fractional_bits();
         if self.is_standing() {
             let randbits = self.reserve_randbit_shares(f).await?;
-            let prandints = self.reserve_prandint_shares(1).await?;
-            node.preprocessing_material.lock().await.add(
-                None,
-                None,
-                Some(randbits),
-                Some(prandints),
-            );
+            node.preprocessing_material
+                .lock()
+                .await
+                .add(None, None, Some(randbits));
         } else {
-            // Each division's truncation consumes `f` random bits and one random
-            // integer; each random bit consumes one random share and one
-            // degree-2t zero share during generation. One-shot mode preserves
+            // Each division's truncation consumes `f` random bits (its
+            // random-integer mask comes from PRSS); each random bit consumes one
+            // random share and one degree-2t zero share during generation. One-shot mode preserves
             // the legacy behavior of provisioning a local pool and letting the
             // protocol regenerate it.
             const RANDBIT_POOL_DIVS: usize = 16;
@@ -279,8 +268,6 @@ where
                 .extra_demand
                 .zero_shares
                 .max(node.params.extra_demand.randbit);
-            node.params.extra_demand.prandint =
-                node.params.extra_demand.prandint.max(RANDBIT_POOL_DIVS);
             node.params.extra_demand.random_shares =
                 node.params.extra_demand.random_shares.saturating_add(pool);
         }
@@ -340,28 +327,25 @@ where
 
                     if self.is_standing() {
                         let triples = self.reserve_beaver_triples(chunk.len()).await?;
-                        node.preprocessing_material.lock().await.add(
-                            Some(triples),
-                            None,
-                            None,
-                            None,
-                        );
+                        node.preprocessing_material
+                            .lock()
+                            .await
+                            .add(Some(triples), None, None);
                     }
 
                     let chunk_started_at = Instant::now();
                     if trace {
                         let _m = node.preprocessing_material.lock().await.length();
-                        let (triples, randoms, bits, exp_points) =
-                            (_m.beaver_triples, _m.random_shr, _m.randbit, _m.prandint);
+                        let (triples, randoms, bits) =
+                            (_m.beaver_triples, _m.random_shr, _m.randbit);
                         eprintln!(
-                            "[hb batch_multiply chunk start] party={} chunk={} items={} material=triples:{} randoms:{} bits:{} exp_points:{}",
+                            "[hb batch_multiply chunk start] party={} chunk={} items={} material=triples:{} randoms:{} bits:{}",
                             self.topology.party_id(),
                             chunk_index,
                             chunk.len(),
                             triples,
                             randoms,
                             bits,
-                            exp_points
                         );
                     }
 
@@ -371,10 +355,10 @@ where
                         .map_err(|e| format!("MPC batch multiplication failed: {:?}", e))?;
                     if trace {
                         let _m = node.preprocessing_material.lock().await.length();
-                        let (triples, randoms, bits, exp_points) =
-                            (_m.beaver_triples, _m.random_shr, _m.randbit, _m.prandint);
+                        let (triples, randoms, bits) =
+                            (_m.beaver_triples, _m.random_shr, _m.randbit);
                         eprintln!(
-                            "[hb batch_multiply chunk done] party={} chunk={} items={} elapsed_ms={} material=triples:{} randoms:{} bits:{} exp_points:{}",
+                            "[hb batch_multiply chunk done] party={} chunk={} items={} elapsed_ms={} material=triples:{} randoms:{} bits:{}",
                             self.topology.party_id(),
                             chunk_index,
                             chunk.len(),
@@ -382,7 +366,6 @@ where
                             triples,
                             randoms,
                             bits,
-                            exp_points
                         );
                     }
 

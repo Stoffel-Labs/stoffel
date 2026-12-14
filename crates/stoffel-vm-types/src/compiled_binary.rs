@@ -13,14 +13,14 @@
 //! This module is designed to be portable and can be copied directly to the compiler
 //! codebase without modification.
 
-use crate::core_types::{F64, FixedPointPrecision, ShareType, Value};
+use crate::core_types::{FixedPointPrecision, ShareType, Value, F64};
 use crate::functions::{FunctionError, ResolvedFunctionHeader, VMFunction};
 use crate::instructions::{
     Instruction, ReducedOpcode, ResolvedInstruction, ResolvedInstructionInput,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 
@@ -406,10 +406,6 @@ pub struct PreprocessingDemand {
     pub randoms: u64,
     /// Random bits — `frac_bits` per secret fixed-point division (truncation).
     pub prandbits: u64,
-    /// Random integers — one per direct `Share.random_int` request (including
-    /// typed `Share.random`, which lowers to it) and one per secret fixed-point
-    /// division (truncation).
-    pub prandints: u64,
     /// True when the static estimate may undercount (data-dependent loops,
     /// recursion, or runtime-sized batch operations).
     pub dynamic: bool,
@@ -423,11 +419,10 @@ pub struct PreprocessingDemand {
 
 impl PreprocessingDemand {
     /// Add another op's demand, saturating.
-    pub fn add(&mut self, triples: u64, randoms: u64, prandbits: u64, prandints: u64) {
+    pub fn add(&mut self, triples: u64, randoms: u64, prandbits: u64) {
         self.triples = self.triples.saturating_add(triples);
         self.randoms = self.randoms.saturating_add(randoms);
         self.prandbits = self.prandbits.saturating_add(prandbits);
-        self.prandints = self.prandints.saturating_add(prandints);
     }
 
     /// Add `count` runs of one width-specific secret operation, saturating.
@@ -1296,7 +1291,6 @@ impl CompiledBinary {
         writer.write_all(&demand.triples.to_le_bytes())?;
         writer.write_all(&demand.randoms.to_le_bytes())?;
         writer.write_all(&demand.prandbits.to_le_bytes())?;
-        writer.write_all(&demand.prandints.to_le_bytes())?;
         writer.write_all(&[u8::from(demand.dynamic)])?;
         write_usize_as_u32(writer, demand.secret_ops.len(), "secret op demand count")?;
         for op in &demand.secret_ops {
@@ -1922,7 +1916,6 @@ impl CompiledBinary {
             triples: read_u64(reader)?,
             randoms: read_u64(reader)?,
             prandbits: read_u64(reader)?,
-            prandints: read_u64(reader)?,
             dynamic: read_u8(reader)? != 0,
             secret_ops: Vec::new(),
         };
@@ -3847,7 +3840,6 @@ mod tests {
                     triples: 7,
                     randoms: 2,
                     prandbits: 0,
-                    prandints: 0,
                     dynamic: false,
                     secret_ops: Vec::new(),
                 },

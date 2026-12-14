@@ -820,7 +820,6 @@ fn standing_avss_inventory_agreement_rebuilds_every_party_on_divergence() {
         beaver: 8,
         random: 16,
         prand_bit: 0,
-        prand_int: 0,
     };
     let generation = [0x31; 32];
     let fresh = [0x52; 32];

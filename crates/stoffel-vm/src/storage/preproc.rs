@@ -80,7 +80,9 @@ pub enum MaterialKind {
     // Tag 2 was the retired PRandBit kind (a big-field share plus an unused GF(256) byte per
     // item). It is not reused, so stores written before the switch to RandBit are never
     // decoded with the wrong item layout.
-    PRandInt = 3,
+    // Tag 3 was the retired PRandInt kind: mpc-protocols derives random-integer
+    // masks per operation from PRSS, so they are no longer stored. It is not
+    // reused either.
     RandBit = 4,
 }
 
@@ -195,10 +197,6 @@ impl PreprocKeyScope {
     pub fn rand_bit(self) -> PreprocKey {
         self.key(MaterialKind::RandBit)
     }
-
-    pub fn prand_int(self) -> PreprocKey {
-        self.key(MaterialKind::PRandInt)
-    }
 }
 
 fn field_kind_tag(fk: MpcFieldKind) -> u8 {
@@ -215,7 +213,6 @@ fn material_kind_tag(kind: MaterialKind) -> u8 {
     match kind {
         MaterialKind::BeaverTriple => 0,
         MaterialKind::RandomShare => 1,
-        MaterialKind::PRandInt => 3,
         MaterialKind::RandBit => 4,
     }
 }
@@ -250,7 +247,6 @@ pub struct StandingPreprocSnapshot {
     pub beaver: PreprocMeta,
     pub random: PreprocMeta,
     pub prand_bit: PreprocMeta,
-    pub prand_int: PreprocMeta,
 }
 
 impl StandingPreprocSnapshot {
@@ -259,7 +255,6 @@ impl StandingPreprocSnapshot {
             beaver: self.beaver.available(),
             random: self.random.available(),
             prand_bit: self.prand_bit.available(),
-            prand_int: self.prand_int.available(),
         }
     }
 }
@@ -292,7 +287,6 @@ pub fn agree_standing_preproc_plan(
         beaver: targets.beaver.saturating_sub(available.beaver),
         random: targets.random.saturating_sub(available.random),
         prand_bit: targets.prand_bit.saturating_sub(available.prand_bit),
-        prand_int: targets.prand_int.saturating_sub(available.prand_int),
     };
     let action = if needed == PoolAvailability::default() {
         StandingPreprocAction::Reuse
@@ -340,7 +334,6 @@ pub struct PoolAvailability {
     pub beaver: u32,
     pub random: u32,
     pub prand_bit: u32,
-    pub prand_int: u32,
 }
 
 impl PoolAvailability {
@@ -348,7 +341,6 @@ impl PoolAvailability {
         self.beaver >= required.beaver
             && self.random >= required.random
             && self.prand_bit >= required.prand_bit
-            && self.prand_int >= required.prand_int
     }
 
     const fn get(self, kind: MaterialKind) -> u32 {
@@ -356,7 +348,6 @@ impl PoolAvailability {
             MaterialKind::BeaverTriple => self.beaver,
             MaterialKind::RandomShare => self.random,
             MaterialKind::RandBit => self.prand_bit,
-            MaterialKind::PRandInt => self.prand_int,
         }
     }
 
@@ -365,7 +356,6 @@ impl PoolAvailability {
             MaterialKind::BeaverTriple => self.beaver = count,
             MaterialKind::RandomShare => self.random = count,
             MaterialKind::RandBit => self.prand_bit = count,
-            MaterialKind::PRandInt => self.prand_int = count,
         }
     }
 }
@@ -380,7 +370,6 @@ pub struct OwnedPreprocBundle {
     pub beaver: Option<TakenPreproc>,
     pub random: Option<TakenPreproc>,
     pub prand_bit: Option<TakenPreproc>,
-    pub prand_int: Option<TakenPreproc>,
     pub remaining: PoolAvailability,
 }
 
@@ -390,7 +379,6 @@ impl OwnedPreprocBundle {
             beaver: self.beaver.as_ref().map_or(0, |material| material.count),
             random: self.random.as_ref().map_or(0, |material| material.count),
             prand_bit: self.prand_bit.as_ref().map_or(0, |material| material.count),
-            prand_int: self.prand_int.as_ref().map_or(0, |material| material.count),
         }
     }
 
@@ -399,7 +387,6 @@ impl OwnedPreprocBundle {
             MaterialKind::BeaverTriple => self.beaver = Some(material),
             MaterialKind::RandomShare => self.random = Some(material),
             MaterialKind::RandBit => self.prand_bit = Some(material),
-            MaterialKind::PRandInt => self.prand_int = Some(material),
         }
     }
 }
@@ -580,7 +567,6 @@ pub async fn standing_preproc_snapshot(
             .unwrap_or_default(),
         random: store.meta(&scope.random_share()).await?.unwrap_or_default(),
         prand_bit: store.meta(&scope.rand_bit()).await?.unwrap_or_default(),
-        prand_int: store.meta(&scope.prand_int()).await?.unwrap_or_default(),
     })
 }
 
@@ -685,11 +671,10 @@ pub async fn clear_standing_preproc_scope(
 type LmdbDatabase = heed::Database<heed::types::Bytes, heed::types::Bytes>;
 type DbJob = Box<dyn FnOnce(&heed::Env, &LmdbDatabase) + Send + 'static>;
 
-const MATERIAL_KINDS: [MaterialKind; 4] = [
+const MATERIAL_KINDS: [MaterialKind; 3] = [
     MaterialKind::BeaverTriple,
     MaterialKind::RandomShare,
     MaterialKind::RandBit,
-    MaterialKind::PRandInt,
 ];
 struct ReservoirMaterialKeys {
     kind: MaterialKind,
@@ -1628,8 +1613,6 @@ mod tests {
         let base = scope.beaver_triple();
         let random = scope.random_share();
         let rand_bit = scope.rand_bit();
-        let prand_int = scope.prand_int();
-
         assert_eq!(base.program_hash, [0xCD; 32]);
         assert_eq!(base.n, 7);
         assert_eq!(base.t, 2);
@@ -1637,7 +1620,6 @@ mod tests {
         assert_eq!(base.kind, MaterialKind::BeaverTriple);
         assert_eq!(random, base.with_kind(MaterialKind::RandomShare));
         assert_eq!(rand_bit, base.with_kind(MaterialKind::RandBit));
-        assert_eq!(prand_int, base.with_kind(MaterialKind::PRandInt));
     }
 
     #[test]
@@ -1808,7 +1790,6 @@ mod tests {
         assert_eq!(availability.random, 3);
         assert_eq!(availability.beaver, 0);
         assert_eq!(availability.prand_bit, 0);
-        assert_eq!(availability.prand_int, 0);
     }
 
     #[tokio::test]
@@ -1876,7 +1857,6 @@ mod tests {
                     beaver: 4,
                     random: 1,
                     prand_bit: 0,
-                    prand_int: 0,
                 },
             )
             .await
@@ -1884,7 +1864,6 @@ mod tests {
         assert_eq!(bundle.random.unwrap().data, vec![20, 21]);
         assert_eq!(bundle.beaver.unwrap().data, vec![40, 41, 42, 43]);
         assert!(bundle.prand_bit.is_none());
-        assert!(bundle.prand_int.is_none());
         assert_eq!(bundle.remaining.random, 1);
         assert_eq!(bundle.remaining.beaver, 0);
 
@@ -1924,7 +1903,6 @@ mod tests {
                     beaver: 2,
                     random: 2,
                     prand_bit: 0,
-                    prand_int: 0,
                 },
             )
             .await
@@ -1981,7 +1959,6 @@ mod tests {
         assert!(bundle.random.is_none());
         assert!(bundle.beaver.is_none());
         assert!(bundle.prand_bit.is_none());
-        assert!(bundle.prand_int.is_none());
         assert_eq!(bundle.remaining.random, 2);
 
         let remaining = store.load(&source.random_share()).await.unwrap().unwrap();
@@ -2014,7 +1991,6 @@ mod tests {
                     beaver: 1,
                     random: 1,
                     prand_bit: 0,
-                    prand_int: 0,
                 },
             )
             .await

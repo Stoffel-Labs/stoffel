@@ -17,7 +17,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 libc = "=0.2.186"
-stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "dev", features = ["statistics"] }
+stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "security", features = ["statistics"] }
 stoffelnet = "=0.1.1"
 stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
 alloy = "=1.8.3"
@@ -40,7 +40,7 @@ rustc-hash = "=2.1.3"
 smallvec = "=1.15.2"
 parking_lot = "=0.12.5"
 once_cell = "=1.21.3"
-serde = { version = "=1.0.229", features = ["derive", "default"] }
+serde = { version = "=1.0.230", features = ["derive", "default"] }
 ark-ff = "=0.5.0"
 ark-ec = "=0.5.0"
 ark-poly = "=0.5.0"

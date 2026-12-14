@@ -219,7 +219,7 @@ async fn individual_random_reservations_transfer_the_upstream_vec_once_in_order(
         .preprocessing_material
         .lock()
         .await
-        .add(None, Some(shares.clone()), None, None);
+        .add(None, Some(shares.clone()), None);
 
     for (index, expected) in shares.iter().enumerate() {
         let taken = engine.reserve_random_share().await.unwrap();
@@ -292,12 +292,7 @@ def main() -> int64:
         .preprocessing_material
         .lock()
         .await
-        .add(
-            None,
-            Some(vec![expected.clone(); RANDOM_SHARE_COUNT]),
-            None,
-            None,
-        );
+        .add(None, Some(vec![expected.clone(); RANDOM_SHARE_COUNT]), None);
     engine.ready.store(true, Ordering::SeqCst);
 
     let mut vm = crate::core_vm::VirtualMachine::builder()
@@ -397,6 +392,28 @@ async fn preprocess_reserves_persistent_random_shares_when_loaded() {
         .await
         .unwrap();
     assert_eq!(plan.action, preproc::StandingPreprocAction::Reuse);
+    // Preprocessing ends with the PRSS keys installed, which normally takes one
+    // RISS run with the other parties. This lone engine has none, so install
+    // the keys this party would hold.
+    let prss_keys = stoffelmpc_mpc::honeybadger::prss::prss::held_ranks(n, t, party_id)
+        .into_iter()
+        .map(|rank| {
+            (
+                rank,
+                [rank as u8; stoffelmpc_mpc::honeybadger::prss::PRSS_KEY_LEN],
+            )
+        })
+        .collect::<Vec<_>>();
+    engine
+        .clone_node()
+        .await
+        .preprocess
+        .prand_int
+        .install_prss_keys(
+            stoffelmpc_mpc::honeybadger::prss::prss::PrssKeys::new(party_id, n, t, &prss_keys)
+                .unwrap(),
+        )
+        .await;
     engine.preprocess().await.unwrap();
 
     assert_eq!(
@@ -1219,12 +1236,10 @@ async fn one_bit_randomness_consumes_bits_not_wide_integers() {
         .into_iter()
         .map(|v| RobustShare::new(ark_bls12_381::Fr::from(v), 0, 1))
         .collect();
-    node.preprocessing_material.lock().await.add(
-        None,
-        None,
-        Some(bits),
-        Some(vec![RobustShare::new(ark_bls12_381::Fr::from(7u64), 0, 1)]),
-    );
+    node.preprocessing_material
+        .lock()
+        .await
+        .add(None, None, Some(bits));
     for expected in [0u64, 1] {
         let value = engine
             .random_integer_share_async_impl(ShareType::boolean())
@@ -1233,10 +1248,9 @@ async fn one_bit_randomness_consumes_bits_not_wide_integers() {
         let share = Engine::decode_share(value.as_bytes()).unwrap();
         assert_eq!(share.share[0], ark_bls12_381::Fr::from(expected));
     }
-    assert_eq!(
-        node.preprocessing_material.lock().await.length().prandint,
-        1
-    );
+    // Both draws came from the random-bit pool; wide random integers are
+    // derived from PRSS and never pooled.
+    assert_eq!(node.preprocessing_material.lock().await.length().randbit, 0);
 }
 
 #[tokio::test]

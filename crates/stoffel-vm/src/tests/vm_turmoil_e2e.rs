@@ -1460,7 +1460,6 @@ fn hb_vm_turmoil_mul_open_e2e() {
                     Some(party_triples),
                     None,
                     None,
-                    None,
                 );
                 let router = Arc::new(OpenMessageRouter::new());
                 let engine = Arc::new(HbTurmoilVmEngine::new(
@@ -1804,7 +1803,7 @@ fn hb_vm_turmoil_full_client_flow_e2e() {
                         .preprocessing_material
                         .lock()
                         .await
-                        .add(Some(party_triples), None, None, None);
+                        .add(Some(party_triples), None, None);
                     let router = Arc::new(OpenMessageRouter::new());
                     let engine = Arc::new(HbTurmoilVmEngine::new(
                         topology_for(party_id),

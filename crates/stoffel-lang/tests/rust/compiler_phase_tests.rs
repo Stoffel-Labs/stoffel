@@ -4749,7 +4749,6 @@ def main() -> int64:
     assert_eq!(demand.triples, 0);
     assert_eq!(demand.randoms, 0);
     assert_eq!(demand.prandbits, 0);
-    assert_eq!(demand.prandints, 0);
     assert!(!demand.dynamic);
 }
 
@@ -4765,7 +4764,6 @@ def main() -> int64:
 "#,
     );
     assert_eq!(demand.randoms, 1);
-    assert_eq!(demand.prandints, 2);
     assert_eq!(demand.triples, 0);
     // Generic random() is lowered using its contextual type after planning.
     // Reserve both pools so a one-bit lowering cannot exhaust its allocation.
@@ -4784,7 +4782,6 @@ def main() -> int64:
 "#,
     );
     assert_eq!(demand.randoms, 4);
-    assert_eq!(demand.prandints, 0);
     assert!(!demand.dynamic);
 }
 
@@ -4802,7 +4799,6 @@ def main() -> int64:
         MpcBackend::Avss,
     );
     assert_eq!(demand.randoms, 12);
-    assert_eq!(demand.prandints, 0);
     assert_eq!(demand.triples, 0);
     assert_eq!(demand.prandbits, 0);
     assert!(!demand.dynamic);
@@ -4822,7 +4818,6 @@ def main() -> int64:
         MpcBackend::HoneyBadger,
     );
     assert_eq!(demand.randoms, 4);
-    assert_eq!(demand.prandints, 8);
     assert_eq!(demand.triples, 0);
     // Generic random() is lowered using its contextual type after planning.
     // Reserve both pools so a one-bit lowering cannot exhaust its allocation.
@@ -4843,14 +4838,14 @@ def main() -> int64:
     );
     assert_eq!(demand.triples, 1);
     assert_eq!(demand.prandbits, 0);
-    assert_eq!(demand.prandints, 0);
     assert!(!demand.dynamic);
 }
 
 #[test]
-fn single_secret_division_emits_frac_bits_prandbits_and_one_prandint() {
+fn single_secret_division_emits_frac_bits_prandbits() {
     // One secure fix64 / constant runs the truncation protocol: f random bits
-    // (f = the operand's fractional bits, 16 by default) + 1 random integer.
+    // (f = the operand's fractional bits, 16 by default). Its random-integer
+    // mask is derived from PRSS and needs no preprocessing.
     let demand = demand_of(
         r#"
 def main() -> fix64:
@@ -4861,13 +4856,12 @@ def main() -> fix64:
     );
     assert_eq!(demand.triples, 0);
     assert_eq!(demand.prandbits, 16);
-    assert_eq!(demand.prandints, 1);
     assert!(!demand.dynamic);
 }
 
 #[test]
 fn literal_bounded_loop_multiplies_division_demand_by_iteration_count() {
-    // Four iterations of one division each => 4 * (16 prandbits + 1 prandint).
+    // Four iterations of one division each => 4 * 16 prandbits.
     // The loop bound is a literal range, so the estimate stays static.
     let demand = demand_of(
         r#"
@@ -4880,7 +4874,6 @@ def main() -> fix64:
 "#,
     );
     assert_eq!(demand.prandbits, 64);
-    assert_eq!(demand.prandints, 4);
     assert_eq!(demand.triples, 0);
     assert!(!demand.dynamic);
 }

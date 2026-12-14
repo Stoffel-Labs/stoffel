@@ -212,7 +212,6 @@ fn secp256k1_ecdsa_keeps_preprocessing_minimal_and_batched() {
     );
     assert_eq!(demand.randoms, 3, "key, mask, and nonce are random fields");
     assert_eq!(demand.prandbits, 0);
-    assert_eq!(demand.prandints, 0);
     assert!(!demand.dynamic);
 
     let call_count = |symbol: &str| {

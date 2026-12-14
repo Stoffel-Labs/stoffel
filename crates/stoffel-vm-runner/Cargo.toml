@@ -19,7 +19,7 @@ stoffel-vm = { version = "=0.2.0", path = "../stoffel-vm" }
 stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
 stoffel-mpc-coordinator-shared.workspace = true
 stoffel-mpc-coordinator-off-chain.workspace = true
-stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "dev", features = ["statistics"] }
+stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "security", features = ["statistics"] }
 stoffelnet = "=0.1.1"
 ark-bls12-381 = "=0.5.0"
 ark-bn254 = "=0.5.0"
@@ -38,7 +38,7 @@ futures = "=0.3.31"
 hex = "=0.4.3"
 libc = "=0.2.186"
 rustls = "=0.23.45"
-serde = { version = "=1.0.229", features = ["derive", "default"] }
+serde = { version = "=1.0.230", features = ["derive", "default"] }
 serde_json = "=1.0.150"
 tempfile = "=3.27.0"
 thiserror = "=2.0.12"

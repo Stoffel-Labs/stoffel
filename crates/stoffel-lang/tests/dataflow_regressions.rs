@@ -458,7 +458,7 @@ def main(x: secret fix32, y: secret fix32):
         // operand width, so the demand is exact rather than dynamic: `<`, `>`,
         // `<=`, `>=` are one LTZ at k+1 each, `==`/`!=` two LTZ at k+2 each.
         assert!(!demand.dynamic, "O{level}");
-        assert_eq!((demand.prandbits, demand.prandints), (16, 1), "O{level}");
+        assert_eq!(demand.prandbits, 16, "O{level}");
         let ops: Vec<_> = demand
             .secret_ops
             .iter()

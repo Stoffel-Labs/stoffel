@@ -430,7 +430,6 @@ fn max_demand(a: PreprocessingDemand, b: PreprocessingDemand) -> PreprocessingDe
         triples: a.triples.max(b.triples),
         randoms: a.randoms.max(b.randoms),
         prandbits: a.prandbits.max(b.prandbits),
-        prandints: a.prandints.max(b.prandints),
         dynamic: a.dynamic || b.dynamic,
         secret_ops: a.secret_ops,
     };
@@ -1094,8 +1093,8 @@ impl<'a> Planner<'a> {
             {
                 // Secret fixed-point `*` additionally truncates, like `mul`.
                 match fixed_frac_bits(&[left_value.clone(), right_value.clone()]) {
-                    Some(f) if op == "*" => demand.add(1, 0, f as u64, 1),
-                    _ => demand.add(1, 0, 0, 0),
+                    Some(f) if op == "*" => demand.add(1, 0, f as u64),
+                    _ => demand.add(1, 0, 0),
                 }
             }
             // Field access through a user-defined object is not yet represented
@@ -1108,17 +1107,17 @@ impl<'a> Planner<'a> {
                 if left_value.secrecy != Secrecy::Clear
                     || right_value.secrecy != Secrecy::Clear =>
             {
-                demand.add(1, 0, 0, 0);
+                demand.add(1, 0, 0);
                 demand.dynamic = true;
             }
             // secret fixed-point division runs the truncation protocol: `f`
-            // random bits + 1 random int, where `f` is the left operand's
-            // fractional-bit count.
+            // random bits, where `f` is the left operand's fractional-bit
+            // count. Its random-integer mask is derived from PRSS.
             "/" if left_value.secrecy == Secrecy::Secret => {
                 let f = left_value
                     .frac_bits
                     .unwrap_or(DEFAULT_FIXED_POINT_FRACTIONAL_BITS) as u64;
-                demand.add(0, 0, f, 1);
+                demand.add(0, 0, f);
             }
             _ => {}
         }
@@ -1183,8 +1182,8 @@ impl<'a> Planner<'a> {
             "Share.mul" | "mul" => {
                 let frac_bits = fixed_frac_bits(&arg_values);
                 match frac_bits {
-                    Some(f) => demand.add(1, 0, f as u64, 1),
-                    None => demand.add(1, 0, 0, 0),
+                    Some(f) => demand.add(1, 0, f as u64),
+                    None => demand.add(1, 0, 0),
                 }
                 AbstractValue {
                     frac_bits,
@@ -1230,10 +1229,10 @@ impl<'a> Planner<'a> {
                     .map(|value| value.len.clone())
                     .unwrap_or(Len::Unknown);
                 match input_len.count() {
-                    Some(len) => demand.add(len as u64, 0, 0, 0),
+                    Some(len) => demand.add(len as u64, 0, 0),
                     None => {
                         // Runtime-sized batch: provision one and flag dynamic.
-                        demand.add(1, 0, 0, 0);
+                        demand.add(1, 0, 0);
                         demand.dynamic = true;
                     }
                 }
@@ -1360,20 +1359,21 @@ impl<'a> Planner<'a> {
             // `Share.random()` is lowered to random_int(bit_length), whose
             // backing pool depends on the selected runtime backend.
             "Share.random_field" => {
-                demand.add(0, 1, 0, 0);
+                demand.add(0, 1, 0);
                 AbstractValue::secret()
             }
             "Share.random" | "Share.random_int" => {
                 match self.mpc_backend {
                     MpcBackend::HoneyBadger => {
+                        // A one-bit draw takes a random bit; wider random
+                        // integers are derived from PRSS and need no
+                        // preprocessing. A runtime bit width may be one bit.
                         match arg_values.first().and_then(|v| v.int) {
-                            Some(1) => demand.add(0, 0, 1, 0),
-                            Some(_) => demand.add(0, 0, 0, 1),
-                            // A runtime bit width may select either pool.
-                            None => demand.add(0, 0, 1, 1),
+                            Some(1) | None => demand.add(0, 0, 1),
+                            Some(_) => {}
                         }
                     }
-                    MpcBackend::Avss => demand.add(0, 1, 0, 0),
+                    MpcBackend::Avss => demand.add(0, 1, 0),
                 }
                 AbstractValue::secret()
             }
@@ -1621,12 +1621,7 @@ fn while_step(body: &AstNode, var: &str) -> Option<WhileStep> {
 
 /// Add `addend` into `target` (saturating), preserving/propagating `dynamic`.
 fn add_demand(target: &mut PreprocessingDemand, addend: &PreprocessingDemand) {
-    target.add(
-        addend.triples,
-        addend.randoms,
-        addend.prandbits,
-        addend.prandints,
-    );
+    target.add(addend.triples, addend.randoms, addend.prandbits);
     target.dynamic |= addend.dynamic;
     for op in &addend.secret_ops {
         target.add_secret_op(op.kind, op.bit_len, op.frac_bits, op.count);
@@ -1639,7 +1634,6 @@ fn scale_demand(demand: &PreprocessingDemand, count: u64) -> PreprocessingDemand
         triples: demand.triples.saturating_mul(count),
         randoms: demand.randoms.saturating_mul(count),
         prandbits: demand.prandbits.saturating_mul(count),
-        prandints: demand.prandints.saturating_mul(count),
         dynamic: demand.dynamic,
         secret_ops: demand
             .secret_ops
@@ -1722,7 +1716,6 @@ fn has_any_material(demand: &PreprocessingDemand) -> bool {
     demand.triples > 0
         || demand.randoms > 0
         || demand.prandbits > 0
-        || demand.prandints > 0
         || !demand.secret_ops.is_empty()
 }
 
@@ -1961,14 +1954,12 @@ mod tests {
             "def main() -> bool:\n  var bit: secret bool = Share.random()\n  return bit.reveal()\n",
         );
         assert_eq!(demand.prandbits, 1);
-        assert_eq!(demand.prandints, 1);
     }
 
     #[test]
     fn one_bit_randomness_uses_randbit_material() {
         let demand = demand_for("def main() -> Share:\n  return Share.random_int(1)\n");
         assert_eq!(demand.prandbits, 1);
-        assert_eq!(demand.prandints, 0);
     }
 
     #[test]
@@ -2385,7 +2376,6 @@ def main() -> int64:
         let demand = demand_for(src);
         assert_eq!(demand.triples, 1);
         assert_eq!(demand.prandbits, 0);
-        assert_eq!(demand.prandints, 0);
     }
 
     /// A secret fixed-point multiply truncates its product, consuming `f`
@@ -2412,7 +2402,6 @@ def main() -> fix64:
         let f = DEFAULT_FIXED_POINT_FRACTIONAL_BITS as u64;
         assert_eq!(demand.triples, 2);
         assert_eq!(demand.prandbits, 2 * f);
-        assert_eq!(demand.prandints, 2);
     }
 
     #[test]
@@ -2429,7 +2418,6 @@ def main() -> fix64:
         let demand = demand_for(src);
         assert_eq!(demand.triples, 1);
         assert_eq!(demand.prandbits, DEFAULT_FIXED_POINT_FRACTIONAL_BITS as u64);
-        assert_eq!(demand.prandints, 1);
     }
 
     /// Compile each bundled AES-128 example via the real example/bindgen compile
@@ -2456,8 +2444,8 @@ def main() -> fix64:
             };
             let demand = demand_for(&source);
             println!(
-                "{example}: triples={} randoms={} prandbits={} prandints={} dynamic={}",
-                demand.triples, demand.randoms, demand.prandbits, demand.prandints, demand.dynamic,
+                "{example}: triples={} randoms={} prandbits={} dynamic={}",
+                demand.triples, demand.randoms, demand.prandbits, demand.dynamic,
             );
             assert!(
                 !demand.dynamic,

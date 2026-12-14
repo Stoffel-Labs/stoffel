@@ -18,10 +18,11 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use stoffel_vm_types::core_types::{ShareData, ShareType};
 use stoffelmpc_mpc::common::PreprocessingMPCProtocol;
+use stoffelmpc_mpc::common::ProtocolSessionId;
 use stoffelmpc_mpc::honeybadger::preprocessing::HoneyBadgerMPCNodePreprocMaterial;
 use stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::RobustShare;
 use stoffelmpc_mpc::honeybadger::triple_gen::ShamirBeaverTriple;
-use stoffelmpc_mpc::honeybadger::HoneyBadgerError;
+use stoffelmpc_mpc::honeybadger::{HoneyBadgerMPCNode, ProtocolType, SessionId};
 
 fn ensure_decoded_count(label: &str, actual: usize, expected: u32) -> Result<(), String> {
     let expected = usize::try_from(expected)
@@ -112,10 +113,6 @@ fn standing_top_up_chunks(needed: PoolAvailability, threshold: usize) -> Vec<Poo
             u64::from(needed.prand_bit),
             STANDING_TOP_UP_DERIVED_SHARE_LIMIT,
         ))
-        .max(div_ceil_u64(
-            u64::from(needed.prand_int),
-            STANDING_TOP_UP_DERIVED_SHARE_LIMIT,
-        ))
         .max(1);
 
     loop {
@@ -148,7 +145,6 @@ fn standing_top_up_chunks(needed: PoolAvailability, threshold: usize) -> Vec<Poo
                     beaver,
                     random,
                     prand_bit,
-                    prand_int: split_u32(needed.prand_int, part_count, index),
                 }
             })
             .filter(|chunk| *chunk != PoolAvailability::default())
@@ -156,7 +152,6 @@ fn standing_top_up_chunks(needed: PoolAvailability, threshold: usize) -> Vec<Poo
         let within_limits = chunks.iter().all(|chunk| {
             standing_top_up_random_work(*chunk, threshold) <= random_work_limit
                 && u64::from(chunk.prand_bit) <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT
-                && u64::from(chunk.prand_int) <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT
         });
         if within_limits {
             return chunks;
@@ -176,12 +171,18 @@ where
     }
 
     pub async fn preprocess(&self) -> Result<(), String> {
+        // Operations derive their random-integer masks from PRSS during
+        // execution, so every path ends with the PRSS keys installed. The
+        // standing and store paths can skip `run_preprocessing` (which would
+        // install them) when their pools are already full.
         if self.is_standing() {
-            return self.preprocess_standing().await;
+            self.preprocess_standing().await?;
+            return self.ensure_engine_prss_keys().await;
         }
 
         if self.preproc_store.read().await.is_some() {
-            return self.preprocess_persistent_execution().await;
+            self.preprocess_persistent_execution().await?;
+            return self.ensure_engine_prss_keys().await;
         }
 
         {
@@ -281,10 +282,8 @@ where
                 node.params.extra_demand.randbit as u64,
                 "HB randbit target",
             )?,
-            prand_int: preproc::u32_index(
-                node.params.extra_demand.prandint as u64,
-                "HB prandint target",
-            )?,
+            // Random-integer masks are derived per operation from PRSS
+            // (mpc-protocols' PRandInt), so the reservoir no longer holds any.
         })
     }
 
@@ -355,14 +354,6 @@ where
                     .map_err(|error| error.to_string())
             },
         )?;
-        let prand_int = decode(
-            bundle.prand_int,
-            "preallocated PRandInt shares",
-            |data, item_size| {
-                preproc::deserialize_robust_shares::<F>(data, item_size, 0)
-                    .map_err(|error| error.to_string())
-            },
-        )?;
         // Standing executions never return their owned preprocessing bundle to
         // persistent storage. Install program-visible random shares directly
         // into the O(1) front-pop cache instead of the upstream Vec, whose
@@ -382,7 +373,7 @@ where
             .preprocessing_material
             .lock()
             .await
-            .add(beaver, random, rand_bit, prand_int);
+            .add(beaver, random, rand_bit);
         self.ready.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -472,7 +463,6 @@ where
                 (chunk.random as usize).saturating_add(chunk.prand_bit as usize);
             node.params.extra_demand.randbit = chunk.prand_bit as usize;
             node.params.extra_demand.zero_shares = chunk.prand_bit as usize;
-            node.params.extra_demand.prandint = chunk.prand_int as usize;
 
             eprintln!(
                 "[party {}] standing preprocessing top-up chunk {}/{}: {:?}",
@@ -523,14 +513,6 @@ where
                     let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
                     let added = preproc::u32_index(items.len() as u64, "generated randbit")?;
                     to_append.push((scope.rand_bit(), item_size, added, data));
-                }
-                if chunk.prand_int > 0 {
-                    let items = prep
-                        .take_prandint_shares(chunk.prand_int as usize)
-                        .map_err(|e| format!("{e:?}"))?;
-                    let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
-                    let added = preproc::u32_index(items.len() as u64, "generated prandint")?;
-                    to_append.push((scope.prand_int(), item_size, added, data));
                 }
                 // Protocol batch sizes can overproduce a few items. The
                 // persistent agreement is exact, so do not carry those extras
@@ -672,33 +654,51 @@ where
         }
     }
 
+    /// `num_shares` random-integer shares for `Share.random_int`, derived
+    /// locally from PRSS (mpc-protocols' PRandInt) rather than taken from a
+    /// pool. Each call is its own PRSS session: `prandint_draws` numbers the
+    /// calls, which every party's VM makes in the same order.
     pub(super) async fn reserve_prandint_shares(
         &self,
         num_shares: usize,
     ) -> Result<Vec<RobustShare<F>>, String> {
-        loop {
-            let attempt = {
-                let node = self.clone_node().await;
-                let mut prep_material = node.preprocessing_material.lock().await;
-                prep_material.take_prandint_shares(num_shares)
-            };
+        let mut node = self.clone_node().await;
+        self.ensure_prss_keys(&mut node).await?;
+        let exec_id = self.prandint_draws.fetch_add(1, Ordering::SeqCst);
+        // sub_id 1 keeps these draws apart from the PRSS key setup session.
+        let session = SessionId::new(
+            ProtocolType::PRandInt,
+            SessionId::pack_slot(exec_id, 1, 0),
+            node.params.instance_id,
+        );
+        let bits = node.params.mask_bits();
+        node.preprocess
+            .prand_int
+            .generate_prss_at(session, 0, num_shares, bits)
+            .await
+            .map_err(|e| format!("Failed to derive PRandInt shares: {e:?}"))
+    }
 
-            match attempt {
-                Ok(shares) => return Ok(shares),
-                Err(HoneyBadgerError::NotEnoughPreprocessing) if self.is_standing() => {
-                    return Err(format!(
-                        "standing execution exhausted its owned PRandInt bundle (need {num_shares})"
-                    ));
-                }
-                Err(HoneyBadgerError::NotEnoughPreprocessing) => {
-                    self.regenerate_prandint_shares(num_shares).await?;
-                    continue;
-                }
-                Err(other) => {
-                    return Err(format!("Failed to take PRandInt shares: {:?}", other));
-                }
-            }
+    /// [`Self::ensure_prss_keys`] for the engine's node. Clones share the
+    /// installed keys, so installing them through a clone is enough.
+    async fn ensure_engine_prss_keys(&self) -> Result<(), String> {
+        let mut node = self.clone_node().await;
+        self.ensure_prss_keys(&mut node).await
+    }
+
+    /// Install this node's PRSS keys if it has none yet. This runs RISS once
+    /// over the network, so every party must reach it at the same point; it
+    /// is a no-op once the keys exist.
+    pub(super) async fn ensure_prss_keys(
+        &self,
+        node: &mut HoneyBadgerMPCNode<F, super::RBCImpl>,
+    ) -> Result<(), String> {
+        if node.prss_keys_installed().await {
+            return Ok(());
         }
+        node.setup_prss_keys(self.protocol_net.clone())
+            .await
+            .map_err(|e| format!("Failed to set up PRSS keys: {e:?}"))
     }
 
     pub(super) async fn reserve_beaver_triples(
@@ -746,28 +746,6 @@ where
             .map_err(|e| format!("Failed to regenerate preprocessing material: {:?}", e))
     }
 
-    async fn regenerate_prandint_shares(&self, needed: usize) -> Result<(), String> {
-        let mut node = self.clone_node().await;
-        Self::exclude_declared_secret_ops(&mut node.params);
-        {
-            let current = node.preprocessing_material.lock().await.length().prandint;
-            let target = current + needed;
-            if node.params.extra_demand.prandint < target {
-                node.params.extra_demand.prandint = target;
-            }
-        }
-
-        let mut rng = ark_std::rand::rngs::StdRng::from_entropy();
-        node.run_preprocessing(self.protocol_net.clone(), &mut rng)
-            .await
-            .map_err(|e| {
-                format!(
-                    "Failed to regenerate PRandInt preprocessing material: {:?}",
-                    e
-                )
-            })
-    }
-
     /// Pull one pre-generated random share from the preprocessing pool.
     /// If the pool is empty, `reserve_random_shares` auto-regenerates via
     /// the RanSha protocol over the network.
@@ -779,7 +757,7 @@ where
         Self::encode_share(&share).map(|v| ShareData::Opaque(v.into()))
     }
 
-    /// Pull one pre-generated PRandInt share from the preprocessing pool.
+    /// One random-integer share, derived from PRSS (see `reserve_prandint_shares`).
     pub(super) async fn random_integer_share_async_impl(
         &self,
         ty: ShareType,
@@ -835,11 +813,6 @@ mod standing_agreement_tests {
                 consumed: 1,
                 item_size: 49,
             },
-            prand_int: preproc::PreprocMeta {
-                count: 6,
-                consumed: 2,
-                item_size: 48,
-            },
         }
     }
 
@@ -850,7 +823,6 @@ mod standing_agreement_tests {
                 beaver: sum.beaver + chunk.beaver,
                 random: sum.random + chunk.random,
                 prand_bit: sum.prand_bit + chunk.prand_bit,
-                prand_int: sum.prand_int + chunk.prand_int,
             })
     }
 
@@ -860,7 +832,6 @@ mod standing_agreement_tests {
             beaver: 2_048,
             random: 128,
             prand_bit: 64,
-            prand_int: 32,
         };
         assert_eq!(standing_top_up_chunks(needed, 1), vec![needed]);
     }
@@ -871,7 +842,6 @@ mod standing_agreement_tests {
             beaver: 131_072,
             random: 1_152,
             prand_bit: 0,
-            prand_int: 0,
         };
         let chunks = standing_top_up_chunks(needed, 1);
         assert_eq!(chunks.len(), 9);
@@ -889,14 +859,12 @@ mod standing_agreement_tests {
             beaver: 262_145,
             random: 200_003,
             prand_bit: 131_073,
-            prand_int: 65_537,
         };
         let chunks = standing_top_up_chunks(needed, 2);
         assert_eq!(sum_chunks(&chunks), needed);
         assert!(chunks.iter().all(|chunk| {
             standing_top_up_random_work(*chunk, 2) <= STANDING_TOP_UP_RANDOM_WORK_LIMIT
                 && u64::from(chunk.prand_bit) <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT
-                && u64::from(chunk.prand_int) <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT
         }));
     }
 
@@ -906,14 +874,12 @@ mod standing_agreement_tests {
             beaver: 1_664,
             random: 1_792,
             prand_bit: 1_664,
-            prand_int: 104,
         };
         let chunks = standing_top_up_chunks(needed, 1);
         assert_eq!(chunks.len(), 7);
         assert_eq!(sum_chunks(&chunks), needed);
         assert!(chunks.iter().all(|chunk| {
             chunk.prand_bit <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT as u32
-                && chunk.prand_int <= STANDING_TOP_UP_DERIVED_SHARE_LIMIT as u32
                 && chunk.prand_bit % 2 == 0
                 && chunk.beaver >= chunk.prand_bit
                 && chunk.random >= chunk.prand_bit
@@ -929,7 +895,6 @@ mod standing_agreement_tests {
                 beaver: 16,
                 random: 16,
                 prand_bit: 8,
-                prand_int: 4,
             },
             &[retained, retained, empty, retained],
             [9; 32],
@@ -942,7 +907,6 @@ mod standing_agreement_tests {
                 beaver: 16,
                 random: 16,
                 prand_bit: 8,
-                prand_int: 4,
             }
         );
         assert_eq!(plan.generation_id, [9; 32]);
@@ -982,7 +946,6 @@ mod standing_agreement_tests {
                 beaver: 13,
                 random: 16,
                 prand_bit: 7,
-                prand_int: 4,
             },
             &[retained, retained],
             [88; 32],
@@ -1001,7 +964,6 @@ mod standing_agreement_tests {
                 beaver: 20,
                 random: 20,
                 prand_bit: 10,
-                prand_int: 8,
             },
             &[retained, retained, retained],
             [5; 32],
@@ -1014,7 +976,6 @@ mod standing_agreement_tests {
                 beaver: 7,
                 random: 4,
                 prand_bit: 3,
-                prand_int: 4,
             }
         );
         assert_eq!(plan.generation_id, [5; 32]);
@@ -1023,7 +984,6 @@ mod standing_agreement_tests {
                 beaver: 20,
                 random: 20,
                 prand_bit: 10,
-                prand_int: 8,
             },
             &[retained, retained, retained],
             [5; 32],

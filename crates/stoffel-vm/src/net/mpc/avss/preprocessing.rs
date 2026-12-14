@@ -135,7 +135,6 @@ where
             beaver: preproc::u32_index(node.params.n_triples as u64, "AVSS beaver target")?,
             random: preproc::u32_index(node.params.n_v_random_shares as u64, "AVSS random target")?,
             prand_bit: 0,
-            prand_int: 0,
         })
     }
 
@@ -184,7 +183,7 @@ where
                 Ok::<_, String>(decoded)
             })
             .transpose()?;
-        if bundle.prand_bit.is_some() || bundle.prand_int.is_some() {
+        if bundle.prand_bit.is_some() {
             return Err("AVSS bundle contains HoneyBadger-only material".to_owned());
         }
         self.clone_avss_node()

@@ -18,10 +18,6 @@ const DEFAULT_PROTOCOL_TIMEOUT_SECONDS: u64 = 600;
 fn derive_randbit_count(n_random_shares: usize) -> usize {
     std::cmp::max(n_random_shares, DEFAULT_FIXED_POINT_FRACTIONAL_BITS)
 }
-#[allow(dead_code)]
-fn derive_prandint_count(n_triples: usize, n_random_shares: usize) -> usize {
-    std::cmp::max(n_triples.max(1), n_random_shares.max(1))
-}
 pub fn honeybadger_protocol_instance_id(instance_id: u64) -> u32 {
     derive_protocol_instance_id_u32(b"honeybadger", instance_id)
 }
@@ -73,14 +69,14 @@ pub fn honeybadger_node_opts(
         n_triples,
         n_random_shares,
         0,
-        0,
         instance_id,
     )
 }
 
-/// Build HoneyBadger node options with explicit truncation-preprocessing counts
-/// (`n_randbit` random bits, `n_prandint` random integers) for fixed-point
-/// division/multiplication. Note: RandBit generation consumes one random share
+/// Build HoneyBadger node options with an explicit truncation-preprocessing
+/// count (`n_randbit` random bits) for fixed-point division/multiplication.
+/// Truncation's random-integer masks are derived per operation from PRSS and
+/// need no preprocessing. Note: RandBit generation consumes one random share
 /// per bit, so callers should already have folded that cost into
 /// `n_random_shares`. The degree-`2t` zero shares it also consumes are sized
 /// from `n_randbit` by the protocol itself.
@@ -90,7 +86,6 @@ pub fn honeybadger_node_opts_with_truncation(
     n_triples: usize,
     n_random_shares: usize,
     n_randbit: usize,
-    n_prandint: usize,
     instance_id: u64,
 ) -> Result<HoneyBadgerMPCNodeOpts, String> {
     validate_honeybadger_topology(n_parties, threshold)?;
@@ -120,7 +115,6 @@ pub fn honeybadger_node_opts_with_truncation(
         triples: n_triples,
         random_shares: n_random_shares,
         randbit: n_randbit,
-        prandint: n_prandint,
         zero_shares: n_randbit,
         ..PreprocDemand::default()
     };
@@ -227,7 +221,7 @@ mod tests {
 
     #[test]
     fn truncation_opts_mask_covers_fixed_point_width() {
-        let opts = honeybadger_node_opts_with_truncation(5, 1, 16, 18, 16, 1, 1).unwrap();
+        let opts = honeybadger_node_opts_with_truncation(5, 1, 16, 18, 16, 1).unwrap();
 
         assert_eq!(opts.precision.k(), DEFAULT_FIXED_POINT_TOTAL_BITS);
         assert_eq!(opts.precision.f(), DEFAULT_FIXED_POINT_FRACTIONAL_BITS);

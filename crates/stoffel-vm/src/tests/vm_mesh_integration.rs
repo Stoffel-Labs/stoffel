@@ -1120,11 +1120,10 @@ async fn test_vm_mesh_large_preprocessing() {
         let triples_count = material_len.beaver_triples;
         let random_shares_count = material_len.random_shr;
         let randbit_count = material_len.randbit;
-        let prandint_count = material_len.prandint;
 
         info!(
-            "  Server {}: {} triples, {} random shares, {} randbits, {} prandints",
-            i, triples_count, random_shares_count, randbit_count, prandint_count
+            "  Server {}: {} triples, {} random shares, {} randbits",
+            i, triples_count, random_shares_count, randbit_count
         );
 
         assert!(
@@ -2625,7 +2624,7 @@ async fn test_vm_mesh_matrix_average_fixed_point_integration() {
         .map(|(server, shares)| async move {
             let mut material = server.node.preprocessing_material.lock().await;
             let count = shares.len();
-            material.add(None, Some(shares), None, None);
+            material.add(None, Some(shares), None);
             count
         })
         .collect();
