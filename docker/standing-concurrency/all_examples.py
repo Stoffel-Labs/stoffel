@@ -472,7 +472,7 @@ class AllExamplesHarness(Harness):
                 raise AcceptanceFailure(f"compile failed for {name}:\n{result.stdout}")
             report = json.loads(
                 self.command(
-                    [str(inspector), "--print-program-manifest", str(artifact)],
+                    [str(inspector), "run-node", "--print-program-manifest", str(artifact)],
                     capture=True,
                 ).stdout.strip()
             )
