@@ -19,8 +19,8 @@ use std::process::exit;
 
 use stoffel_mpc_coordinator_off_chain::{CoordinatorLink, ExecutionRequest};
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionId,
-    PreRegisteredClient, SpkiDer, UnixSeconds,
+    AdmissionPolicy, ClientIdentity, ClientIndex, ClientSlotSpec, ClientSlotTable,
+    ExecutionDeadlines, ExecutionId, PinError, PreRegisteredClient, SpkiDer, UnixSeconds,
 };
 use stoffel_vm::net::program_id_from_bytes;
 
@@ -49,7 +49,9 @@ roster, so this tool never names one: `submit` prints
   --program-file  A compiled artifact whose content address is computed here, so
                   an operator need not hash it separately.
   --client-slots  <inputs>:<outputs> per client slot, in slot order.
-  --client        One pre-registered client per flag, in the execution-local
+  --client        One pre-registered client per flag: its DER certificate, or its
+                  raw 65-byte P-256 public key (a passkey has no certificate).
+                  The flags go in the execution-local
                   ordinal order the MPC backend numbers clients by. That ordinal
                   and the program slot are different index spaces and need not
                   agree, so the order matters.
@@ -302,9 +304,8 @@ fn parse_slot(value: &str) -> ClientSlotSpec {
     }
 }
 
-/// `<slot>=<certificate path>`. The identity published to the nodes is the
-/// certificate's `subject_public_key`; the certificate itself never travels, so
-/// a node admits only clients it already holds a certificate for.
+/// `<slot>=<path>`, a certificate or a raw public key. Only the client's public key is
+/// published to the nodes, so a node admits only clients it already holds a file for.
 fn parse_client(value: &str) -> PreRegisteredClient {
     let (slot, path) = value.split_once('=').unwrap_or_else(|| {
         fail(format!(
@@ -315,11 +316,40 @@ fn parse_client(value: &str) -> PreRegisteredClient {
         .trim()
         .parse::<u32>()
         .unwrap_or_else(|error| fail(format!("--client slot in {value:?}: {error}")));
-    let identity = SpkiDer::from_certificate_der(&read_file(path.trim()))
-        .unwrap_or_else(|error| fail(format!("client certificate {path:?}: {error}")))
-        .client_identity();
+    let identity = client_identity(&read_file(path.trim()))
+        .unwrap_or_else(|error| fail(format!("client certificate {path:?}: {error}")));
     PreRegisteredClient {
         identity,
         client_slot: ClientIndex(slot),
+    }
+}
+
+/// Reads the same client files a node's `--client-cert-dir` does: a DER certificate, or the
+/// raw uncompressed P-256 point a passkey registration leaves, which has no certificate.
+fn client_identity(bytes: &[u8]) -> Result<ClientIdentity, PinError> {
+    if bytes.len() == 65 && bytes[0] == 0x04 {
+        return Ok(bytes.to_vec());
+    }
+    Ok(SpkiDer::from_certificate_der(bytes)?.client_identity())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_file_is_a_certificate_or_its_raw_public_key() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["client".to_owned()]).unwrap();
+        let from_certificate = client_identity(certificate.cert.der()).unwrap();
+        assert_eq!(from_certificate.len(), 65);
+        assert_eq!(
+            client_identity(&from_certificate).unwrap(),
+            from_certificate
+        );
+
+        assert!(client_identity(&from_certificate[..64]).is_err());
+        let mut compressed = from_certificate[..33].to_vec();
+        compressed[0] = 0x02;
+        assert!(client_identity(&compressed).is_err());
     }
 }
