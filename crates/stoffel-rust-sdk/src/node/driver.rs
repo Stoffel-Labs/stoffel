@@ -9700,9 +9700,9 @@ Flags:
   --cert <path>           Path to DER-encoded X.509 certificate
   --key <path>            Path to DER-encoded private key
   --preproc-store <path>  Persistent MPC preprocessing store directory. A standing node
-                          keeps its whole reservoir here. A one-shot party banks only
-                          the material it does not use itself, so nothing it leaves
-                          behind can be drawn by a second execution
+                          keeps its whole reservoir here. One-shot parties agree on
+                          their stores, refill them, and take an execution's material
+                          out before using it, so no second execution can draw it
   --local-store <path>    Persistent VM local storage database
   --execution-id <hex>    Nonzero 256-bit execution ID of the run to join (client mode;
                           a party is published its execution by the coordinator)
