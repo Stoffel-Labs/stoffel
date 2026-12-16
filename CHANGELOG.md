@@ -12,6 +12,7 @@ All notable changes to the Stoffel crates are tracked here.
 - Added open executions on standing nodes, for clients nobody registered: `--allow-open-admission` (also on `stoffel start-mesh`) lets a node run them, `stoffel run-node --client --open` joins one, with a freshly generated identity unless it is given one, and `run_on_standing_mesh_with_admission` drives one from the SDK.
 - One-off nodes run open executions too: with `--allow-open-admission` and no `--expected-clients`, a node takes the client slots from the execution its coordinator publishes and learns the clients once they have joined. `docker/entrypoint.sh` sets the flag for `STOFFEL_ALLOW_OPEN_ADMISSION=true`.
 - Added `--cohort-ca-root`: nodes, clients, operators and the coordinator image then require certificates issued under the cohort's CA root, in addition to the pinned keys, and dial each other by DNS name. Any deployment that is not all loopback must now pass it or `--allow-self-signed-cohort`; the SDK's `OffChainClientConfig` and `OffChainServerConfig` have matching settings.
+- Changed the WASM client for coordinator 0.3.0: signed requests name the server and session they are for, masked inputs are submitted with a signature the nodes check (`masked_inputs_message`, `sign`), and `verify_outputs` checks the nodes' signatures on output shares.
 - Added `--browser-audience` to standing nodes and the coordinator wrapper: the `host[:port]` browsers dial, which they sign into every request so that no other server can reuse it.
 
 #### Changed
