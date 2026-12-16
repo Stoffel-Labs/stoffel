@@ -5,12 +5,14 @@
 //! drives, so a program behaves the same under `--local` and on a mesh.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use stoffel_mpc_coordinator_off_chain::ExecutionRequest;
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable, PreRegisteredClient, SpkiDer,
+    self_signed_certs, AdmissionPolicy, AdmissionPolicyKind, ClientIndex, ClientSlotSpec,
+    ClientSlotTable, ExecutionDeadlines, PreRegisteredClient, SpkiDer, UnixSeconds,
 };
 use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm::net::MpcBackendKind;
@@ -103,34 +105,72 @@ pub async fn run_on_standing_mesh(
     info: &StandingMeshInfo,
     request: StandingRunRequest,
 ) -> StandingRunResult<StandingRunOutput> {
+    run_on_standing_mesh_with_admission(info, request, AdmissionPolicyKind::PreRegistered).await
+}
+
+/// [`run_on_standing_mesh`] under a chosen admission policy. Under
+/// [`AdmissionPolicyKind::Open`] no client is named: each gets a fresh identity
+/// the mesh has never seen and binds its slot with the coordinator itself. The
+/// mesh must allow it ([`crate::node::StandingMeshConfig::allow_open_admission`]).
+pub async fn run_on_standing_mesh_with_admission(
+    info: &StandingMeshInfo,
+    request: StandingRunRequest,
+    admission: AdmissionPolicyKind,
+) -> StandingRunResult<StandingRunOutput> {
     // The clients open TLS connections; a process that has not chosen a
     // provider yet would panic there.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let program = load_program(info, request.program_id)?;
-    let clients = plan_clients(info, &program, &request)?;
+    // The identities of open clients live here until every client is done.
+    let fresh_identities = match admission {
+        AdmissionPolicyKind::Open => Some(tempfile::tempdir().map_err(|error| {
+            StandingRunError::Program(format!("create client identity directory: {error}"))
+        })?),
+        AdmissionPolicyKind::PreRegistered => None,
+    };
+    let clients = plan_clients(
+        info,
+        &program,
+        &request,
+        fresh_identities.as_ref().map(|directory| directory.path()),
+    )?;
     let execution = ExecutionRequest {
         program_hash: request.program_id,
         entry: request.entry.clone(),
         client_slots: client_slot_table(&clients)?,
-        admission: AdmissionPolicy::PreRegistered {
-            clients: clients
-                .iter()
-                .map(|client| {
-                    Ok(PreRegisteredClient {
-                        identity: SpkiDer::from_certificate_der(&client.cert_der)
-                            .map_err(|error| {
-                                StandingRunError::Program(format!(
-                                    "{}: {error}",
-                                    client.cert_path.display()
-                                ))
-                            })?
-                            .client_identity(),
-                        client_slot: ClientIndex(client.client_slot as u32),
+        admission: match admission {
+            AdmissionPolicyKind::Open => AdmissionPolicy::Open,
+            AdmissionPolicyKind::PreRegistered => AdmissionPolicy::PreRegistered {
+                clients: clients
+                    .iter()
+                    .map(|client| {
+                        Ok(PreRegisteredClient {
+                            identity: SpkiDer::from_certificate_der(&client.cert_der)
+                                .map_err(|error| {
+                                    StandingRunError::Program(format!(
+                                        "{}: {error}",
+                                        client.cert_path.display()
+                                    ))
+                                })?
+                                .client_identity(),
+                            client_slot: ClientIndex(client.client_slot as u32),
+                        })
                     })
-                })
-                .collect::<StandingRunResult<Vec<_>>>()?,
+                    .collect::<StandingRunResult<Vec<_>>>()?,
+            },
         },
-        deadlines: None,
+        // Clients that never show up must not hold an open execution forever.
+        deadlines: fresh_identities.is_some().then(|| {
+            let deadline = UnixSeconds(
+                UnixSeconds::now()
+                    .0
+                    .saturating_add(request.timeouts.execution.as_secs().max(1)),
+            );
+            ExecutionDeadlines {
+                association: deadline,
+                input: deadline,
+            }
+        }),
     };
 
     let admitter = info.admitter();
@@ -260,11 +300,13 @@ fn load_program(
 }
 
 /// One client per manifest slot, in slot order, which is the order the coordinator lays out
-/// the slots' input index blocks in.
+/// the slots' input index blocks in. Each uses the mesh's identity for its slot, or a new one
+/// written to `fresh_identity_dir`.
 fn plan_clients(
     info: &StandingMeshInfo,
     program: &StandingProgram,
     request: &StandingRunRequest,
+    fresh_identity_dir: Option<&Path>,
 ) -> StandingRunResult<Vec<LocalClientIdentity>> {
     let schemas = program
         .client_io_manifest
@@ -299,7 +341,7 @@ fn plan_clients(
     let mut next_input_index = 0u64;
     let mut clients = Vec::with_capacity(schemas.len());
     for (&slot, schema) in &schemas {
-        if !info.client_slots.contains(&slot) {
+        if fresh_identity_dir.is_none() && !info.client_slots.contains(&slot) {
             return Err(StandingRunError::Program(format!(
                 "the mesh has no identity for client slot {slot}; restart it so it creates one"
             )));
@@ -322,13 +364,19 @@ fn plan_clients(
                 .unwrap_or(0),
             declared => declared,
         };
-        let cert_path = info.layout.client_cert_path(slot);
+        let (cert_path, key_path) = match fresh_identity_dir {
+            Some(directory) => write_fresh_client_identity(directory, slot)?,
+            None => (
+                info.layout.client_cert_path(slot),
+                info.layout.client_key_path(slot),
+            ),
+        };
         let cert_der = std::fs::read(&cert_path).map_err(|error| {
             StandingRunError::Program(format!("read {}: {error}", cert_path.display()))
         })?;
         clients.push(LocalClientIdentity {
             input,
-            key_path: info.layout.client_key_path(slot),
+            key_path,
             cert_path,
             cert_der,
             // An output-only client is admitted without an input range.
@@ -343,6 +391,24 @@ fn plan_clients(
         next_input_index += schema.inputs.len() as u64;
     }
     Ok(clients)
+}
+
+/// A new self-signed client identity for `slot`: its certificate and key files.
+fn write_fresh_client_identity(
+    directory: &Path,
+    slot: u64,
+) -> StandingRunResult<(PathBuf, PathBuf)> {
+    let identity = self_signed_certs::client_cert();
+    let cert_path = directory.join(format!("client{slot}.crt"));
+    let key_path = directory.join(format!("client{slot}.der"));
+    let write = |path: &Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).map_err(|error| {
+            StandingRunError::Program(format!("write {}: {error}", path.display()))
+        })
+    };
+    write(&cert_path, identity.cert.der())?;
+    write(&key_path, &identity.signing_key.serialize_der())?;
+    Ok((cert_path, key_path))
 }
 
 async fn drive_clients(

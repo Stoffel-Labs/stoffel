@@ -5705,6 +5705,8 @@ dependencies = [
  "predicates",
  "serde",
  "serde_json",
+ "stoffel-mpc-coordinator-off-chain",
+ "stoffel-mpc-coordinator-shared",
  "stoffel-rust-sdk",
  "stoffel-vm",
  "stoffel-vm-types",

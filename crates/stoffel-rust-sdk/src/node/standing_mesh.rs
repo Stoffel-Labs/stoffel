@@ -186,6 +186,8 @@ pub struct StandingMeshConfig {
     pub min_clients: usize,
     pub reservoir_burst_capacity: usize,
     pub allow_dynamic_preprocessing: bool,
+    /// Run open executions too, whose clients the mesh has never seen.
+    pub allow_open_admission: bool,
     /// How long the parties may take to form the mesh and warm every program's
     /// preprocessing reservoir.
     pub startup_timeout: Duration,
@@ -201,6 +203,7 @@ impl StandingMeshConfig {
             min_clients: 0,
             reservoir_burst_capacity: 9,
             allow_dynamic_preprocessing: false,
+            allow_open_admission: false,
             startup_timeout: Duration::from_secs(600),
         }
     }
@@ -521,6 +524,9 @@ impl StandingMesh {
             .stderr(Stdio::from(stderr));
         if config.allow_dynamic_preprocessing {
             command.arg("--allow-dynamic-preprocessing");
+        }
+        if config.allow_open_admission {
+            command.arg("--allow-open-admission");
         }
         let mut child = command
             .spawn()

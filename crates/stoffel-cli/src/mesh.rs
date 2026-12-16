@@ -45,6 +45,10 @@ pub(crate) struct StartMeshArgs {
     /// Accept programs whose preprocessing demand is only bounded at run time.
     #[arg(long)]
     allow_dynamic_preprocessing: bool,
+    /// Also run open executions: anyone who can reach the coordinator may take a
+    /// free client slot of one.
+    #[arg(long)]
+    allow_open_admission: bool,
     /// How long the parties may take to form the mesh and prepare preprocessing.
     #[arg(long, default_value_t = 600, value_parser = crate::parse_positive_u64_arg)]
     startup_timeout_secs: u64,
@@ -138,6 +142,7 @@ pub(crate) async fn start_mesh(args: StartMeshArgs) -> Result<()> {
     config.min_clients = args.clients;
     config.reservoir_burst_capacity = args.reservoir_burst_capacity;
     config.allow_dynamic_preprocessing = args.allow_dynamic_preprocessing;
+    config.allow_open_admission = args.allow_open_admission;
     config.startup_timeout = Duration::from_secs(args.startup_timeout_secs);
 
     println!(
@@ -249,6 +254,9 @@ async fn start_detached(args: &StartMeshArgs, root: &Path) -> Result<()> {
     }
     if args.allow_dynamic_preprocessing {
         command.arg("--allow-dynamic-preprocessing");
+    }
+    if args.allow_open_admission {
+        command.arg("--allow-open-admission");
     }
     #[cfg(unix)]
     {

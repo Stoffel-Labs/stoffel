@@ -747,7 +747,25 @@ fails closed. The program manifest supplies the MPC backend, curve, and client
 input shape; the coordinator does not repeat those values. An execution identity
 is single use: `--admitted-store` is a durable LMDB index of every identity the
 node has admitted, and it must be retained exactly as long as
-`--preproc-store`. Each execution receives an isolated
+`--preproc-store`.
+
+A node started with `--allow-open-admission` also runs open executions, which
+name no clients (`stoffel coord-ctl submit --open-admission`). Native and
+browser clients then fill the program's client slots first come, first served,
+in any mix and without being in the `--client-cert-dir` catalog:
+
+- a native client runs `stoffel run-node --client --open`. It takes
+  `--client-slot` or else any free slot, and without `--cert`/`--key` uses a
+  freshly generated identity;
+- a browser binds a slot with the coordinator's `browser_bind_open_identity`,
+  using the key it generated for its session instead of a passkey.
+
+Nodes learn who the clients are from the coordinator. Use it only where reaching
+the coordinator is access-controlled, since anyone who can reach it can take every
+slot. `run_on_standing_mesh_with_admission` drives such an execution with
+freshly generated client identities.
+
+Each execution receives an isolated
 transport inbox and storage scope, with preprocessing material destructively
 allocated from its program reservoir. `--pool-id` must be globally unique for a
 live deployment, and the volume is what enforces that rather than trusting it: a

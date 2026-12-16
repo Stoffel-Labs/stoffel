@@ -30,7 +30,9 @@ use std::time::Duration;
 use stoffel_mpc_coordinator_off_chain::{
     CoordinatorIncarnation, CoordinatorLink, ExecutionNotice, PublishedExecution, Subscription,
 };
-use stoffel_mpc_coordinator_shared::admission::{AbortReason, AdmissionPolicy, ExecutionOutcome};
+use stoffel_mpc_coordinator_shared::admission::{
+    AbortReason, AdmissionPolicy, ClientAdmissionSet, ExecutionOutcome,
+};
 use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm::net::{
     program_id_from_bytes, ExecutionSpecV1, MpcBackendKind, MpcCurveConfig, NodeEvent,
@@ -90,8 +92,57 @@ pub struct AdmittedExecution {
     /// Certificate-exact identities used to authorize execution transport routes.
     /// Vector position is the same execution-local client ordinal.
     pub expected_client_certificate_identities: Vec<CertificateIdentity>,
+    /// Whether clients bind their slots at run time ([`AdmissionPolicy::Open`]).
+    /// `clients` then lists every slot of the program, in slot order, and both
+    /// identity vectors are empty until [`Self::with_bound_clients`] fills them.
+    pub open: bool,
     /// What every party compares before consuming correlated preprocessing.
     pub config_digest: [u8; 32],
+}
+
+impl AdmittedExecution {
+    /// This open execution with the clients that bound its slots: `bound` is the
+    /// set the coordinator froze, the same one for every party.
+    pub fn with_bound_clients(
+        &self,
+        bound: &ClientAdmissionSet,
+    ) -> Result<Self, ExecutionStreamError> {
+        if !self.open || bound.records.len() != self.clients.len() {
+            return Err(ExecutionStreamError::Admission(format!(
+                "the coordinator bound {} clients to the {} client slots of execution {}",
+                bound.records.len(),
+                self.clients.len(),
+                self.execution_id
+            )));
+        }
+        let mut public_keys = Vec::with_capacity(bound.records.len());
+        let mut certificate_identities = Vec::with_capacity(bound.records.len());
+        for (slot, record) in bound.records.iter().enumerate() {
+            if record.client_index.0 as usize != slot {
+                return Err(ExecutionStreamError::Admission(format!(
+                    "the coordinator's client admissions name slot {} at position {slot}",
+                    record.client_index.0
+                )));
+            }
+            let identity = client_certificate_identity(&record.client).ok_or_else(|| {
+                ExecutionStreamError::Admission(format!(
+                    "the client bound to slot {slot} is not an uncompressed P-256 public key"
+                ))
+            })?;
+            if certificate_identities.contains(&identity) {
+                return Err(ExecutionStreamError::Admission(format!(
+                    "the coordinator bound one client to several slots, again at slot {slot}"
+                )));
+            }
+            public_keys.push(record.client.clone());
+            certificate_identities.push(identity);
+        }
+        Ok(Self {
+            expected_client_public_keys: public_keys,
+            expected_client_certificate_identities: certificate_identities,
+            ..self.clone()
+        })
+    }
 }
 
 /// One immutable, content-addressed program loaded when the standing node starts.
@@ -223,6 +274,16 @@ const P256_SPKI_PREFIX: [u8; 26] = [
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
+/// The certificate identity of a client known only by the key the coordinator reports for it:
+/// a raw uncompressed P-256 point (`0x04 || x || y`). `None` for anything else.
+pub(crate) fn client_certificate_identity(public_key: &[u8]) -> Option<CertificateIdentity> {
+    if public_key.len() != 65 || public_key[0] != 0x04 {
+        return None;
+    }
+    let spki = [P256_SPKI_PREFIX.as_slice(), public_key].concat();
+    Some(NodePublicKey(spki).certificate_identity())
+}
+
 /// Reads one client identity file: the key the coordinator publishes for that client, and the
 /// certificate-exact identity a transport route is authorized against. The raw transport key
 /// itself is deliberately not returned, because nothing may turn a client certificate into
@@ -235,9 +296,8 @@ fn parse_client_identity(
     bytes: &[u8],
     path: &Path,
 ) -> Result<(Vec<u8>, CertificateIdentity), ExecutionStreamError> {
-    if bytes.len() == 65 && bytes[0] == 0x04 {
-        let spki = [P256_SPKI_PREFIX.as_slice(), bytes].concat();
-        return Ok((bytes.to_vec(), NodePublicKey(spki).certificate_identity()));
+    if let Some(identity) = client_certificate_identity(bytes) {
+        return Ok((bytes.to_vec(), identity));
     }
     let (remainder, parsed) = X509Certificate::from_der(bytes).map_err(|error| {
         ExecutionStreamError::Catalog(format!(
@@ -269,7 +329,10 @@ fn parse_client_identity(
 /// admits, and nothing more: the certificate-exact identity that authorizes a
 /// transport route always comes from the local file, never from the wire.
 #[derive(Debug)]
-pub struct StandingClientCatalog(BTreeMap<Vec<u8>, StandingClientIdentity>);
+pub struct StandingClientCatalog {
+    identities: BTreeMap<Vec<u8>, StandingClientIdentity>,
+    open_admission: bool,
+}
 
 impl StandingClientCatalog {
     pub fn load(directory: &Path) -> Result<Self, ExecutionStreamError> {
@@ -315,11 +378,22 @@ impl StandingClientCatalog {
                 },
             );
         }
-        Ok(Self(identities))
+        Ok(Self {
+            identities,
+            open_admission: false,
+        })
+    }
+
+    /// Also run open executions, whose clients are in no catalog: anyone who can
+    /// reach the coordinator may take a free slot. Off unless the node's operator
+    /// asks for it, so that a coordinator alone cannot open a node's programs.
+    pub fn with_open_admission(mut self, open_admission: bool) -> Self {
+        self.open_admission = open_admission;
+        self
     }
 
     fn get(&self, coordinator_public_key: &[u8]) -> Option<StandingClientIdentity> {
-        self.0.get(coordinator_public_key).cloned()
+        self.identities.get(coordinator_public_key).cloned()
     }
 }
 
@@ -1264,15 +1338,19 @@ pub fn resolve_published_execution(
             hex::encode(program_id)
         )));
     }
-    let AdmissionPolicy::PreRegistered {
-        clients: published_clients,
-    } = &request.admission
-    else {
-        return Err(ExecutionStreamError::Admission(
-            "a standing node runs only pre-registered admissions: an open policy would let any \
-             certificate holder bind a slot of a program this node holds"
-                .to_owned(),
-        ));
+    let published_clients = match &request.admission {
+        AdmissionPolicy::PreRegistered { clients } => clients,
+        AdmissionPolicy::Open if clients.open_admission => {
+            return resolve_open_execution(execution_id, program_id, &program, published);
+        }
+        AdmissionPolicy::Open => {
+            return Err(ExecutionStreamError::Admission(
+                "this node runs only pre-registered admissions: an open one lets anyone who can \
+                 reach the coordinator bind a client slot. Start the node with \
+                 --allow-open-admission to run it"
+                    .to_owned(),
+            ));
+        }
     };
 
     let mut admitted_clients = Vec::with_capacity(published_clients.len());
@@ -1331,7 +1409,65 @@ pub fn resolve_published_execution(
         clients: admitted_clients,
         expected_client_public_keys,
         expected_client_certificate_identities,
+        open: false,
         config_digest,
+    })
+}
+
+/// Resolve an execution whose clients bind their slots at run time: the admission names every
+/// slot of the program and no client.
+fn resolve_open_execution(
+    execution_id: ExecutionId,
+    program_id: [u8; 32],
+    program: &StandingProgram,
+    published: &PublishedExecution,
+) -> Result<AdmittedExecution, ExecutionStreamError> {
+    let request = &published.registration.request;
+    let slots = request.client_slots.slots();
+    let clients = (0..slots.len())
+        .map(|manifest_slot| AdmittedClient { manifest_slot })
+        .collect::<Vec<_>>();
+    validate_client_io_admission(&clients, &program.client_io_manifest)?;
+    // A client is told what its slot takes and receives by the coordinator alone, so the table
+    // has to be the program's. A program may leave an output count undeclared.
+    for schema in &program.client_io_manifest.clients {
+        let slot = slots[schema.client_slot as usize];
+        let outputs = schema.outputs.len() as u64;
+        if slot.input_count != schema.inputs.len() as u64
+            || (outputs > 0 && slot.output_count != outputs)
+        {
+            return Err(ExecutionStreamError::Admission(format!(
+                "client slot {} was published with {} input(s) and {} output(s), and the program \
+                 declares {} and {outputs}",
+                schema.client_slot,
+                slot.input_count,
+                slot.output_count,
+                schema.inputs.len()
+            )));
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoffel-coordinator-open-admission-v1");
+    hasher.update(execution_id.as_bytes());
+    hasher.update(&program_id);
+    hasher.update(published.registration_nonce.as_bytes());
+    hasher.update(&(request.entry.len() as u64).to_le_bytes());
+    hasher.update(request.entry.as_bytes());
+    hasher.update(&(slots.len() as u64).to_le_bytes());
+    for slot in slots {
+        hasher.update(&slot.input_count.to_le_bytes());
+        hasher.update(&slot.output_count.to_le_bytes());
+    }
+    Ok(AdmittedExecution {
+        execution_id,
+        program_id,
+        entry: request.entry.clone(),
+        clients,
+        expected_client_public_keys: Vec::new(),
+        expected_client_certificate_identities: Vec::new(),
+        open: true,
+        config_digest: *hasher.finalize().as_bytes(),
     })
 }
 
@@ -1518,8 +1654,8 @@ mod tests {
     use super::*;
     use stoffel_mpc_coordinator_off_chain::{ExecutionRegistration, ExecutionRequest};
     use stoffel_mpc_coordinator_shared::admission::{
-        AbortReason, ClientIndex, ClientSlotSpec, ClientSlotTable, ExecutionOutcome,
-        PreRegisteredClient, RegistrationNonce,
+        AbortReason, ClientAdmissionRecord, ClientIndex, ClientSlotSpec, ClientSlotTable,
+        ExecutionOutcome, OutputRights, PreRegisteredClient, RegistrationNonce,
     };
     use stoffel_mpc_coordinator_shared::ExecutionId as CoordinatorExecutionId;
     use stoffel_vm::core_vm::VmCooperativeExecutionMetrics;
@@ -1808,9 +1944,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_open_admission_policy_is_refused_by_a_standing_node() {
-        let fixture = fixture();
+    fn published_open(fixture: &Fixture) -> PublishedExecution {
         let mut notice = published(
             [10; 32],
             fixture.program_id,
@@ -1820,13 +1954,95 @@ mod tests {
                 (fixture.client_keys[1].clone(), 1),
             ],
         );
+        let program = fixture.programs.get(&fixture.program_id).unwrap();
+        notice.registration.request.client_slots = ClientSlotTable::new(
+            program
+                .client_io_manifest
+                .clients
+                .iter()
+                .map(|schema| ClientSlotSpec {
+                    input_count: schema.inputs.len() as u64,
+                    output_count: schema.outputs.len() as u64,
+                })
+                .collect(),
+        );
         notice.registration.request.admission = AdmissionPolicy::Open;
+        notice
+    }
+
+    #[test]
+    fn an_open_execution_runs_only_on_a_node_that_allows_it() {
+        let fixture = fixture();
+        let notice = published_open(&fixture);
         let error = resolve_published_execution(&fixture.programs, &fixture.clients, &notice)
-            .expect_err("an open policy is refused");
+            .expect_err("an open policy is refused by default");
         assert!(
-            error.to_string().contains("pre-registered"),
+            error.to_string().contains("--allow-open-admission"),
             "unexpected error: {error}"
         );
+
+        let clients = Arc::into_inner(fixture.clients)
+            .expect("the fixture is the catalog's only owner")
+            .with_open_admission(true);
+        let admitted = resolve_published_execution(&fixture.programs, &clients, &notice).unwrap();
+        assert!(admitted.open);
+        assert_eq!(admitted.clients, vec![client(0), client(1)]);
+        assert!(admitted.expected_client_public_keys.is_empty());
+
+        // The slot table is committed to, and has to be the program's.
+        let mut other_table = notice.clone();
+        let mut slots = other_table
+            .registration
+            .request
+            .client_slots
+            .slots()
+            .to_vec();
+        slots[0].input_count += 1;
+        other_table.registration.request.client_slots = ClientSlotTable::new(slots);
+        assert!(resolve_published_execution(&fixture.programs, &clients, &other_table).is_err());
+    }
+
+    #[test]
+    fn an_open_execution_takes_its_clients_from_the_frozen_admissions() {
+        let fixture = fixture();
+        let notice = published_open(&fixture);
+        let clients = Arc::into_inner(fixture.clients)
+            .expect("the fixture is the catalog's only owner")
+            .with_open_admission(true);
+        let admitted = resolve_published_execution(&fixture.programs, &clients, &notice).unwrap();
+        let key = |byte: u8| {
+            let mut key = vec![byte; 65];
+            key[0] = 0x04;
+            key
+        };
+        let bound = |keys: &[Vec<u8>]| ClientAdmissionSet {
+            execution_id: notice.registration.execution_id,
+            records: keys
+                .iter()
+                .enumerate()
+                .map(|(slot, key)| ClientAdmissionRecord {
+                    client: key.clone(),
+                    client_index: ClientIndex(slot as u32),
+                    input_range: None,
+                    output_rights: OutputRights::None,
+                })
+                .collect(),
+        };
+
+        let filled = admitted
+            .with_bound_clients(&bound(&[key(1), key(2)]))
+            .unwrap();
+        assert_eq!(filled.expected_client_public_keys, vec![key(1), key(2)]);
+        assert_eq!(filled.expected_client_certificate_identities.len(), 2);
+        assert_eq!(filled.config_digest, admitted.config_digest);
+
+        for refused in [
+            bound(&[key(1)]),
+            bound(&[key(1), key(1)]),
+            bound(&[key(1), vec![2; 33]]),
+        ] {
+            assert!(admitted.with_bound_clients(&refused).is_err());
+        }
     }
 
     #[test]

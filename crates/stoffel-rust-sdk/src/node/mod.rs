@@ -35,9 +35,11 @@ pub use standing_mesh::{
     StandingMeshResult,
 };
 pub use standing_run::{
-    run_on_standing_mesh, StandingRunError, StandingRunOutput, StandingRunRequest,
-    StandingRunResult, StandingRunTimeouts,
+    run_on_standing_mesh, run_on_standing_mesh_with_admission, StandingRunError, StandingRunOutput,
+    StandingRunRequest, StandingRunResult, StandingRunTimeouts,
 };
+/// Which clients an execution admits; see [`run_on_standing_mesh_with_admission`].
+pub use stoffel_mpc_coordinator_shared::AdmissionPolicyKind;
 
 /// The subcommand of the `stoffel` binary that runs one MPC party. Every party
 /// process this crate spawns is `<stoffel binary> run-node <party argv>`.
