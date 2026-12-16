@@ -10,6 +10,9 @@ x-node: &node
   environment: &node-env
     STOFFEL_COORDINATOR_ADDRESS: coordinator:19300
     STOFFEL_RUN_BIN: /usr/local/bin/stoffel
+    # The development identities are self-signed. A deployment whose certificates come from
+    # a CA uses `cohort_ca_root` in src/server.rs instead.
+    STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
     # Every party's mesh address, in party order. Only addresses: which keys the
     # nodes accept comes from the coordinator's roster.
     STOFFEL_PEER_ADDRESSES: node-0:19200,node-1:19202,node-2:19204,node-3:19206,node-4:19208

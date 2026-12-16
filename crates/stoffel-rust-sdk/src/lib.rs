@@ -47,6 +47,7 @@
 pub mod backend;
 pub mod client;
 mod client_value_codec;
+mod cohort_trust;
 pub mod compiler;
 pub mod config;
 pub mod consensus;
@@ -73,8 +74,9 @@ pub use backend::{
     Backend, MpcBackend,
 };
 pub use client::{
-    ClientBuilder, ClientState, ClientSummary, ComputationHandle, ComputationStatus,
-    ComputationSummary, OffChainClientConfig, OffChainClientConfigBuilder, StoffelClient,
+    ClientBuilder, ClientState, ClientSummary, CohortServerIdentity, ComputationHandle,
+    ComputationStatus, ComputationSummary, OffChainClientConfig, OffChainClientConfigBuilder,
+    StoffelClient,
 };
 pub use compiler::CompilationOptions;
 pub use config::{

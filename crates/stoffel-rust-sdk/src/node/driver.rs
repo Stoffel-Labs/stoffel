@@ -4,6 +4,7 @@ use super::{
     LinkFailure, ReturnedShare, StandingClientCatalog, StandingExecutionHandler, StandingProgram,
     StandingProgramCatalog,
 };
+use crate::cohort_trust::{cohort_trust_from_args, parse_endpoint, COHORT_CA_ROOT_FLAG};
 use ark_ec::{CurveGroup, PrimeGroup};
 use ark_ff::{FftField, PrimeField};
 use ark_std::rand::{rngs::OsRng, RngCore};
@@ -33,7 +34,8 @@ use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotSpec,
     ClientSlotTable, Coordinator, CoordinatorError, ExecutionId as CoordinatorExecutionId,
-    NodeRPCError, NodeRoster, OutputRights, PinError, RosterDigest, Round, ShareBound, SpkiDer,
+    NodeRPCError, NodeRoster, OutputRights, PinError, RosterDigest, Round, ServerPin, ShareBound,
+    SpkiDer,
 };
 use stoffel_vm::core_vm::{VirtualMachine, VmCooperativeExecutionMetrics};
 use stoffel_vm::net::curve::{
@@ -1396,6 +1398,11 @@ struct CoordinatorEndpoint {
     host: String,
     port: u16,
     pin: CoordinatorPin,
+    /// The same key as [`Self::pin`], as connections take it.
+    server_pin: ServerPin,
+    /// What else the certificates of the coordinator and the nodes must pass
+    /// (`--cohort-ca-root`), besides the key pins.
+    trust: CohortTrust,
     /// `--expect-roster-digest`: defence in depth, not a second roster
     /// authority. It carries no certificate, so it can only refuse what the
     /// coordinator served.
@@ -1406,18 +1413,25 @@ impl CoordinatorEndpoint {
     fn new(
         addr: (String, u16),
         pin: CoordinatorPin,
+        trust: CohortTrust,
         expected_roster_digest: Option<RosterDigest>,
     ) -> Self {
         Self {
             host: addr.0,
             port: addr.1,
+            server_pin: ServerPin::Exact(pin.spki.clone()),
             pin,
+            trust,
             expected_roster_digest,
         }
     }
 
-    fn pin(&self) -> &SpkiDer {
-        &self.pin.spki
+    fn pin(&self) -> &ServerPin {
+        &self.server_pin
+    }
+
+    fn trust(&self) -> CohortTrust {
+        self.trust.clone()
     }
 
     fn expected_roster_digest(&self) -> Option<RosterDigest> {
@@ -1508,6 +1522,11 @@ fn describe_coordinator_connect_failure(
              refusing to fetch a roster from it",
             endpoint.host, endpoint.port, endpoint.pin.path
         ),
+        CoordinatorError::ServerIdentityError(reason) => format!(
+            "the coordinator at {}:{} presented a certificate that {COHORT_CA_ROOT_FLAG} does \
+             not admit for that name: {reason}",
+            endpoint.host, endpoint.port
+        ),
         CoordinatorError::Roster(reason) => format!(
             "the coordinator at {}:{} served a node roster that fails verification: {reason}",
             endpoint.host, endpoint.port
@@ -1542,13 +1561,14 @@ async fn fetch_node_roster(
     let own_spki = SpkiDer::from_certificate_der(cert_der).map_err(|reason| {
         format!("--cert {cert_path} is not a usable DER X.509 certificate: {reason}")
     })?;
-    let link = CoordinatorLink::connect(
+    let link = CoordinatorLink::connect_with_server_identity(
         &endpoint.host,
         endpoint.port,
         endpoint.pin(),
         expectations.digest,
         cert_der.to_vec(),
         key_der.to_vec(),
+        endpoint.trust(),
     )
     .await
     .map_err(|error| describe_coordinator_connect_failure(endpoint, &error))?;
@@ -1599,7 +1619,8 @@ fn roster_from_served(served: &NodeRoster) -> Result<Roster, RosterError> {
 struct PinnedCoordinatorLinkSource {
     host: String,
     port: u16,
-    pin: SpkiDer,
+    pin: ServerPin,
+    trust: CohortTrust,
     roster_digest: RosterDigest,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -1607,16 +1628,17 @@ struct PinnedCoordinatorLinkSource {
 
 /// Whether a failed reopen may be retried, or ends this node's stream.
 ///
-/// Only the three refusals that say *this is a different coordinator* are
-/// fatal: a changed roster digest, a roster that fails verification, and a
-/// server key the pin does not admit. Everything else — a refused connection, a
+/// Only the refusals that say *this is a different coordinator* are fatal: a
+/// changed roster digest, a roster that fails verification, a server key the
+/// pin does not admit, and a certificate the cohort CA root does not admit. Everything else — a refused connection, a
 /// TLS error, a timeout — is the coordinator being away, which a standing node
 /// waits out.
 fn classify_link_failure(error: CoordinatorError) -> LinkFailure {
     match error {
         error @ (CoordinatorError::UnexpectedRosterDigest { .. }
         | CoordinatorError::Roster(_)
-        | CoordinatorError::ServerPinMismatch { .. }) => {
+        | CoordinatorError::ServerPinMismatch { .. }
+        | CoordinatorError::ServerIdentityError(_)) => {
             LinkFailure::NotTheSameCoordinator(error.to_string())
         }
         error => LinkFailure::Unreachable(error.to_string()),
@@ -1626,13 +1648,14 @@ fn classify_link_failure(error: CoordinatorError) -> LinkFailure {
 #[async_trait::async_trait]
 impl CoordinatorLinkSource for PinnedCoordinatorLinkSource {
     async fn open(&self) -> Result<CoordinatorLink, LinkFailure> {
-        CoordinatorLink::connect(
+        CoordinatorLink::connect_with_server_identity(
             &self.host,
             self.port,
             &self.pin,
             Some(self.roster_digest),
             self.cert_der.clone(),
             self.key_der.clone(),
+            self.trust.clone(),
         )
         .await
         .map_err(classify_link_failure)
@@ -3189,6 +3212,7 @@ fn cli_option_takes_value(argument: &str) -> bool {
             | "--client-bind"
             | "--client-slot"
             | "--client-transport-servers"
+            | "--cohort-ca-root"
             | "--coord-cert"
             | "--eth-node"
             | "--execution-id"
@@ -3903,7 +3927,7 @@ struct AvssOffchainCoordinatorClientArgs {
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_addrs: Vec<(String, u16)>,
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -3940,7 +3964,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     let association = client_association_request(coordinator_client_slot);
 
     let mut coord: AvssOffChainCoordinator<F, G> =
-        AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution(
+        AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
             &coord_addr.host,
             coord_addr.port,
             coord_addr.pin(),
@@ -3948,6 +3972,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
             coordinator_execution_id(execution_id),
             cert_der.clone(),
             key_der.clone(),
+            coord_addr.trust(),
         )
         .await
         .unwrap_or_else(|error| {
@@ -3967,20 +3992,22 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     // while holding the coordinator's execution lock. Give eager output
     // subscription its own authenticated connection.
     let eager_output_coord = if !input_values.is_empty() && output_len > 0 {
-        let mut eager = AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution(
-            &coord_addr.host,
-            coord_addr.port,
-            coord_addr.pin(),
-            coord_addr.expected_roster_digest(),
-            coordinator_execution_id(execution_id),
-            cert_der.clone(),
-            key_der.clone(),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("Failed to connect AVSS output subscription: {error}");
-            exit(13);
-        });
+        let mut eager =
+            AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
+                &coord_addr.host,
+                coord_addr.port,
+                coord_addr.pin(),
+                coord_addr.expected_roster_digest(),
+                coordinator_execution_id(execution_id),
+                cert_der.clone(),
+                key_der.clone(),
+                coord_addr.trust(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("Failed to connect AVSS output subscription: {error}");
+                exit(13);
+            });
         associate_coordinator_client(&mut eager, association, input_values.len(), output_len).await;
         Some(eager)
     } else {
@@ -4013,20 +4040,17 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         coord.reserve_mask_indices(&reserved_indices).await.unwrap();
         let input_start_index = reserved_indices.first().copied().unwrap_or(0);
 
-        let rpc_addrs: Vec<(String, u16)> = server_addrs
-            .iter()
-            .map(|addr| (addr.ip().to_string(), addr.port()))
-            .collect();
         let node_rpc_client = if input_values.is_empty() {
             None
         } else {
             Some(
-                AvssOffChainNodeRpcClient::<F, G>::start_rpc_client_for_execution(
+                AvssOffChainNodeRpcClient::<F, G>::start_rpc_client_for_execution_with_server_identity(
                     coord.node_roster(),
-                    rpc_addrs,
+                    server_addrs,
                     coordinator_execution_id(execution_id),
                     cert_der,
                     key_der,
+                    coord_addr.trust(),
                 )
                 .await
                 .unwrap_or_else(|error| {
@@ -4108,7 +4132,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_addrs: Vec<(String, u16)>,
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -4131,7 +4155,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     // pinned. `coord_addr` is that endpoint, not an option to fall back from.
     let ca = coord_addr;
     let mut coord: HbOffChainCoordinator<F> =
-        HbOffChainCoordinator::<F>::start_rpc_client_for_execution(
+        HbOffChainCoordinator::<F>::start_rpc_client_for_execution_with_server_identity(
             &ca.host,
             ca.port,
             ca.pin(),
@@ -4139,6 +4163,7 @@ async fn run_hb_coordinator_client_for_field<F>(
             coordinator_execution_id(execution_id),
             cert_der.clone(),
             key_der.clone(),
+            ca.trust(),
         )
         .await
         .unwrap_or_else(|error| {
@@ -4157,20 +4182,22 @@ async fn run_hb_coordinator_client_for_field<F>(
     // coordinator execution lock while its handshake waits behind the input
     // RPC response on the same connection.
     let eager_output_coord = if !input_values.is_empty() && output_len > 0 {
-        let mut eager = HbOffChainCoordinator::<F>::start_rpc_client_for_execution(
-            &ca.host,
-            ca.port,
-            ca.pin(),
-            ca.expected_roster_digest(),
-            coordinator_execution_id(execution_id),
-            cert_der.clone(),
-            key_der.clone(),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("Failed to connect output subscription: {error}");
-            exit(13);
-        });
+        let mut eager =
+            HbOffChainCoordinator::<F>::start_rpc_client_for_execution_with_server_identity(
+                &ca.host,
+                ca.port,
+                ca.pin(),
+                ca.expected_roster_digest(),
+                coordinator_execution_id(execution_id),
+                cert_der.clone(),
+                key_der.clone(),
+                ca.trust(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("Failed to connect output subscription: {error}");
+                exit(13);
+            });
         associate_coordinator_client(&mut eager, association, input_values.len(), output_len).await;
         Some(eager)
     } else {
@@ -4203,20 +4230,17 @@ async fn run_hb_coordinator_client_for_field<F>(
         coord.reserve_mask_indices(&reserved_indices).await.unwrap();
         let input_start_index = reserved_indices.first().copied().unwrap_or(0);
 
-        let rpc_addrs: Vec<(String, u16)> = server_addrs
-            .iter()
-            .map(|a| (a.ip().to_string(), a.port()))
-            .collect();
         let node_rpc_client = if input_values.is_empty() {
             None
         } else {
             Some(
-                HbOffChainNodeRpcClient::<F>::start_rpc_client_for_execution(
+                HbOffChainNodeRpcClient::<F>::start_rpc_client_for_execution_with_server_identity(
                     coord.node_roster(),
-                    rpc_addrs,
+                    server_addrs,
                     coordinator_execution_id(execution_id),
                     cert_der,
                     key_der,
+                    ca.trust(),
                 )
                 .await
                 .unwrap_or_else(|error| {
@@ -4292,7 +4316,7 @@ async fn run_hb_coordinator_client(
     client_inputs: Option<String>,
     client_outputs: Option<usize>,
     output_format: CoordinatorOutputFormat,
-    server_addrs: Vec<SocketAddr>,
+    server_addrs: Vec<(String, u16)>,
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -5489,7 +5513,7 @@ where
         start_party_execution_transport(&net, execution_id)
             .map_err(|error| format!("Failed to start AVSS execution transport: {error}"))?;
     let mut coord: AvssOffChainCoordinator<F, G> =
-        AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution(
+        AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
             &coord_addr.host,
             coord_addr.port,
             coord_addr.pin(),
@@ -5497,20 +5521,23 @@ where
             coordinator_execution_id,
             cert_der.clone(),
             key_der.clone(),
+            coord_addr.trust(),
         )
         .await
         .map_err(|error| format!("Failed to connect to AVSS off-chain coordinator: {error}"))?;
 
     local_bind_handoff("STOFFEL_LOCAL_RPC_HANDOFF").await;
-    let node_rpc: OffChainNodeRPCServer = OffChainNodeRPCServer::start_for_execution(
-        &rpc_addr.0,
-        rpc_addr.1,
-        coordinator_execution_id,
-        cert_der.clone(),
-        key_der.clone(),
-    )
-    .await
-    .map_err(|error| format!("Failed to start AVSS node RPC server: {error}"))?;
+    let node_rpc: OffChainNodeRPCServer =
+        OffChainNodeRPCServer::start_for_execution_with_client_identity(
+            &rpc_addr.0,
+            rpc_addr.1,
+            coordinator_execution_id,
+            cert_der.clone(),
+            key_der.clone(),
+            coord_addr.trust(),
+        )
+        .await
+        .map_err(|error| format!("Failed to start AVSS node RPC server: {error}"))?;
     write_local_runner_marker_or_exit(
         "STOFFEL_LOCAL_RPC_READY_FILE",
         "party RPC listener readiness",
@@ -6487,7 +6514,7 @@ impl StandingRunnerExecutionHandler {
             .instances
             .acknowledge_retirement(context.spec.execution_id, || async {
                 self.node_rpc.retire_execution(execution_id).await;
-                match HbOffChainCoordinator::<ark_bls12_381::Fr>::start_rpc_client_for_execution(
+                match HbOffChainCoordinator::<ark_bls12_381::Fr>::start_rpc_client_for_execution_with_server_identity(
                     &self.coordinator.host,
                     self.coordinator.port,
                     self.coordinator.pin(),
@@ -6495,6 +6522,7 @@ impl StandingRunnerExecutionHandler {
                     execution_id,
                     self.node_cert_der.clone(),
                     self.node_key_der.clone(),
+                    self.coordinator.trust(),
                 )
                 .await
                 {
@@ -6550,33 +6578,37 @@ impl StandingRunnerExecutionHandler {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
-        let mut coord = HbOffChainCoordinator::<F>::start_rpc_client_for_execution(
-            &self.coordinator.host,
-            self.coordinator.port,
-            self.coordinator.pin(),
-            self.coordinator.expected_roster_digest(),
-            execution_id,
-            self.node_cert_der.clone(),
-            self.node_key_der.clone(),
-        )
-        .await
-        .map_err(|error| format!("connect to standing coordinator: {error}"))?
-        .with_browser_sessions(self.node_rpc.browser_sessions());
+        let mut coord =
+            HbOffChainCoordinator::<F>::start_rpc_client_for_execution_with_server_identity(
+                &self.coordinator.host,
+                self.coordinator.port,
+                self.coordinator.pin(),
+                self.coordinator.expected_roster_digest(),
+                execution_id,
+                self.node_cert_der.clone(),
+                self.node_key_der.clone(),
+                self.coordinator.trust(),
+            )
+            .await
+            .map_err(|error| format!("connect to standing coordinator: {error}"))?
+            .with_browser_sessions(self.node_rpc.browser_sessions());
         // Input collection uses long-lived subscriptions. Keep the subsequent
         // phase-control RPCs and subscriptions on a clean WebSocket so dropping
         // the input stream cannot head-of-line block the MPC transition.
-        let mut lifecycle_coord = HbOffChainCoordinator::<F>::start_rpc_client_for_execution(
-            &self.coordinator.host,
-            self.coordinator.port,
-            self.coordinator.pin(),
-            self.coordinator.expected_roster_digest(),
-            execution_id,
-            self.node_cert_der.clone(),
-            self.node_key_der.clone(),
-        )
-        .await
-        .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
-        .with_browser_sessions(self.node_rpc.browser_sessions());
+        let mut lifecycle_coord =
+            HbOffChainCoordinator::<F>::start_rpc_client_for_execution_with_server_identity(
+                &self.coordinator.host,
+                self.coordinator.port,
+                self.coordinator.pin(),
+                self.coordinator.expected_roster_digest(),
+                execution_id,
+                self.node_cert_der.clone(),
+                self.node_key_der.clone(),
+                self.coordinator.trust(),
+            )
+            .await
+            .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
+            .with_browser_sessions(self.node_rpc.browser_sessions());
         eprintln!("[party {}] proposing Preprocessing", self.party_id);
         coord
             .start_preprocessing()
@@ -6726,33 +6758,37 @@ impl StandingRunnerExecutionHandler {
             vm.set_client_roster(admission.clients.iter().map(|client| client.manifest_slot));
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
-        let coord = AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution(
-            &self.coordinator.host,
-            self.coordinator.port,
-            self.coordinator.pin(),
-            self.coordinator.expected_roster_digest(),
-            execution_id,
-            self.node_cert_der.clone(),
-            self.node_key_der.clone(),
-        )
-        .await
-        .map_err(|error| format!("connect to standing coordinator: {error}"))?
-        .with_browser_sessions(self.node_rpc.browser_sessions());
+        let coord =
+            AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
+                &self.coordinator.host,
+                self.coordinator.port,
+                self.coordinator.pin(),
+                self.coordinator.expected_roster_digest(),
+                execution_id,
+                self.node_cert_der.clone(),
+                self.node_key_der.clone(),
+                self.coordinator.trust(),
+            )
+            .await
+            .map_err(|error| format!("connect to standing coordinator: {error}"))?
+            .with_browser_sessions(self.node_rpc.browser_sessions());
         // Input collection uses long-lived subscriptions. Keep the subsequent
         // phase-control RPCs and subscriptions on a clean WebSocket so dropping
         // the input stream cannot head-of-line block the MPC transition.
-        let mut lifecycle_coord = AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution(
-            &self.coordinator.host,
-            self.coordinator.port,
-            self.coordinator.pin(),
-            self.coordinator.expected_roster_digest(),
-            execution_id,
-            self.node_cert_der.clone(),
-            self.node_key_der.clone(),
-        )
-        .await
-        .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
-        .with_browser_sessions(self.node_rpc.browser_sessions());
+        let mut lifecycle_coord =
+            AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
+                &self.coordinator.host,
+                self.coordinator.port,
+                self.coordinator.pin(),
+                self.coordinator.expected_roster_digest(),
+                execution_id,
+                self.node_cert_der.clone(),
+                self.node_key_der.clone(),
+                self.coordinator.trust(),
+            )
+            .await
+            .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
+            .with_browser_sessions(self.node_rpc.browser_sessions());
         eprintln!("[party {}] proposing Preprocessing", self.party_id);
         coord
             .start_preprocessing()
@@ -7182,17 +7218,7 @@ fn standing_required_flag(args: &[String], name: &str) -> Result<String, String>
 }
 
 fn standing_host_port(args: &[String], name: &str) -> Result<(String, u16), String> {
-    let value = standing_required_flag(args, name)?;
-    let (host, port) = value
-        .rsplit_once(':')
-        .ok_or_else(|| format!("{name} must be formatted as <host>:<port>"))?;
-    if host.is_empty() {
-        return Err(format!("{name} host must not be empty"));
-    }
-    let port = port
-        .parse::<u16>()
-        .map_err(|error| format!("invalid {name} port: {error}"))?;
-    Ok((host.to_owned(), port))
+    parse_endpoint(&standing_required_flag(args, name)?).map_err(|error| format!("{name}: {error}"))
 }
 
 /// The browser listener a standing node's flags ask for, if any. `--browser-audience` is the
@@ -7338,11 +7364,19 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         ));
     }
     let coordinator_addr = standing_host_port(raw_args, "--off-chain-coord")?;
+    let node_rpc_bind = standing_required_flag(raw_args, "--rpc-bind")?
+        .parse::<SocketAddr>()
+        .map_err(|error| format!("invalid --rpc-bind: {error}"))?;
     let coordinator_pin = resolve_coordinator_pin(
         true,
         standing_flag_value(raw_args, "--coord-cert").as_deref(),
     )?
     .expect("a coordinator address resolves a pin");
+    let cohort_trust = cohort_trust_from_args(
+        raw_args,
+        [coordinator_addr.0.as_str()],
+        [node_rpc_bind.ip().to_string().as_str()],
+    )?;
     let roster_expectations = RosterExpectations {
         digest: standing_flag_value(raw_args, "--expect-roster-digest")
             .as_deref()
@@ -7354,6 +7388,7 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
     let coordinator_bootstrap = CoordinatorEndpoint::new(
         coordinator_addr.clone(),
         coordinator_pin.clone(),
+        cohort_trust.clone(),
         roster_expectations.digest,
     );
     // §9.D.1: the roster is fetched once, over the pinned link, before any
@@ -7381,6 +7416,7 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         host: coordinator_bootstrap.host.clone(),
         port: coordinator_bootstrap.port,
         pin: coordinator_bootstrap.pin().clone(),
+        trust: coordinator_bootstrap.trust(),
         roster_digest: coordinator_link.node_roster().digest(),
         cert_der: cert_der.clone(),
         key_der: key_der.clone(),
@@ -7391,6 +7427,7 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
     let coordinator = CoordinatorEndpoint::new(
         coordinator_addr.clone(),
         coordinator_pin,
+        cohort_trust.clone(),
         Some(coordinator_link.node_roster().digest()),
     );
     eprintln!(
@@ -7399,25 +7436,23 @@ async fn run_standing_node(raw_args: &[String]) -> Result<(), String> {
         node_roster.t(),
         hex::encode(node_roster.digest())
     );
-    let node_rpc_bind = standing_required_flag(raw_args, "--rpc-bind")?
-        .parse::<SocketAddr>()
-        .map_err(|error| format!("invalid --rpc-bind: {error}"))?;
     let node_rpc = Arc::new(match standing_browser_listener(raw_args)? {
         Some(browser) => OffChainNodeRPCServer::start_with_browser_tls(
             &node_rpc_bind.ip().to_string(),
             node_rpc_bind.port(),
             cert_der.clone(),
             key_der.clone(),
-            CohortTrust::DevSelfSigned,
+            cohort_trust,
             browser,
         )
         .await
         .map_err(|error| format!("start standing node RPC listeners: {error}"))?,
-        None => OffChainNodeRPCServer::start(
+        None => OffChainNodeRPCServer::start_with_client_identity(
             &node_rpc_bind.ip().to_string(),
             node_rpc_bind.port(),
             cert_der.clone(),
             key_der.clone(),
+            cohort_trust,
         )
         .await
         .map_err(|error| format!("start standing node RPC listener: {error}"))?,
@@ -7833,7 +7868,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     // client's count). 0 = unset, in which case we fall back to the uniform
     // `num_clients * client_input_count`. Lets clients provide different counts.
     let mut client_input_total: Option<usize> = None;
-    let mut server_addrs: Vec<SocketAddr> = Vec::new();
+    let mut server_addrs: Vec<(String, u16)> = Vec::new();
     let mut client_transport_addrs: Vec<SocketAddr> = Vec::new();
     let mut mpc_backend: Option<String> = None;
     let mut mpc_curve: Option<String> = None;
@@ -8115,14 +8150,12 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 if let Some(v) = args_iter.next() {
                     server_addrs = v
                         .split(',')
-                        .filter_map(|s| {
-                            let s = s.trim();
-                            s.parse::<SocketAddr>().ok().or_else(|| {
-                                eprintln!("Warning: Invalid server address '{}', skipping", s);
-                                None
-                            })
-                        })
-                        .collect();
+                        .map(parse_endpoint)
+                        .collect::<Result<_, _>>()
+                        .unwrap_or_else(|error| {
+                            eprintln!("Error: --servers: {error}");
+                            exit(2);
+                        });
                 }
             }
             "--client-transport-servers" => {
@@ -8162,10 +8195,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             }
             "--off-chain-coord" => {
                 if let Some(v) = args_iter.next() {
-                    let parts: Vec<&str> = v.rsplitn(2, ':').collect();
-                    let port: u16 = parts[0].parse().expect("Invalid --off-chain-coord port");
-                    let host = parts[1].to_string();
-                    coord_host_port = Some((host, port));
+                    coord_host_port = Some(parse_endpoint(&v).unwrap_or_else(|error| {
+                        eprintln!("Error: --off-chain-coord: {error}");
+                        exit(2);
+                    }));
                 }
             }
             "--coord-cert" => {
@@ -8263,6 +8296,20 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     // §9.A: the pin is resolved before any coordinator connection exists, and
     // the endpoint type cannot be built without it.
     let mut coord_addr: Option<CoordinatorEndpoint> = {
+        // A client dials the coordinator and the nodes; a party dials the
+        // coordinator and serves its clients.
+        let cohort_trust = cohort_trust_from_args(
+            &raw_args,
+            coord_host_port
+                .iter()
+                .chain(&server_addrs)
+                .map(|(host, _)| host.as_str()),
+            rpc_addr.iter().map(|(host, _)| host.as_str()),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Error: {error}");
+            exit(2);
+        });
         let pin = resolve_coordinator_pin(coord_host_port.is_some(), coord_cert_path.as_deref())
             .unwrap_or_else(|error| {
                 eprintln!("Error: {error}");
@@ -8272,6 +8319,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             (Some(addr), Some(pin)) => Some(CoordinatorEndpoint::new(
                 addr,
                 pin,
+                cohort_trust,
                 roster_expectations.digest,
             )),
             _ => None,
@@ -8666,6 +8714,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 .clone()
                 .expect("party CLI requirements validated --off-chain-coord"),
             coordinator_bootstrap.pin.clone(),
+            coordinator_bootstrap.trust(),
             Some(coordinator_link.node_roster().digest()),
         ));
         // The coordinator mints every execution identity and publishes it down
@@ -9122,7 +9171,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     if matches!(backend_kind, MpcBackendKind::HoneyBadger) {
         if let Some(ref ca) = coord_addr {
             let execution_id = require_network_execution_id(execution_id);
-            let coord = HbOffChainCoordinator::<ark_bls12_381::Fr>::start_rpc_client_for_execution(
+            let coord = HbOffChainCoordinator::<ark_bls12_381::Fr>::start_rpc_client_for_execution_with_server_identity(
                 &ca.host,
                 ca.port,
                 ca.pin(),
@@ -9130,6 +9179,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 coordinator_execution_id(execution_id),
                 cert_der.clone().expect("--cert required"),
                 key_der.clone().expect("--key required"),
+                ca.trust(),
             )
             .await
             .unwrap_or_else(|error| {
@@ -9163,12 +9213,13 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             if let Some(ref rpc) = rpc_addr {
                 let node_cert_der = cert_der.clone().unwrap();
                 local_bind_handoff("STOFFEL_LOCAL_RPC_HANDOFF").await;
-                let node_rpc = OffChainNodeRPCServer::start_for_execution(
+                let node_rpc = OffChainNodeRPCServer::start_for_execution_with_client_identity(
                     &rpc.0,
                     rpc.1,
                     coordinator_execution_id(execution_id),
                     node_cert_der,
                     key_der.clone().unwrap(),
+                    ca.trust(),
                 )
                 .await
                 .unwrap_or_else(|error| {
@@ -9809,7 +9860,8 @@ Flags:
   --output-fixed-point-fractional-bits <n>
                           Decode coordinator client outputs as fixed-point values
                           with n fractional bits instead of raw field integers
-  --servers <addrs>       Exactly one comma-separated server address per MPC party
+  --servers <addrs>       Exactly one comma-separated host:port per MPC party. With
+                          --cohort-ca-root, hosts are DNS names, not IP addresses
   --client-transport-servers <addrs>
                           Deprecated and ignored: output-only coordinator clients
                           receive outputs through the coordinator
@@ -9826,6 +9878,16 @@ Flags:
                           coordinator. Required wherever --off-chain-coord is
                           given: the coordinator is the roster authority, and an
                           unpinned connection accepts any server.
+  --cohort-ca-root <path> CA root (PEM or DER) that issued the cohort's certificates.
+                          The coordinator and the nodes must present certificates
+                          issued under it for the DNS name they are dialed by, and a
+                          node accepts only clients with certificates issued under it.
+                          Checked in addition to --coord-cert and the node roster.
+                          Required, unless every address is loopback or
+                          --allow-self-signed-cohort is given
+  --allow-self-signed-cohort
+                          Accept self-signed certificates from the coordinator, nodes
+                          and clients (local development only). Keys stay pinned
   --expect-roster-digest <64-hex>
                           Refuse a served node roster whose digest differs
   --on-chain-coord <address>
@@ -9919,6 +9981,18 @@ fn print_help_and_exit() -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cohort_flags_are_parsed_as_documented() {
+        assert!(super::cli_option_takes_value("--cohort-ca-root"));
+        assert!(!super::cli_option_takes_value("--allow-self-signed-cohort"));
+        let args = |value: &str| vec!["--off-chain-coord".to_owned(), value.to_owned()];
+        assert_eq!(
+            super::standing_host_port(&args("coordinator.example:31415"), "--off-chain-coord"),
+            Ok(("coordinator.example".to_owned(), 31415))
+        );
+        assert!(super::standing_host_port(&args("::1:31415"), "--off-chain-coord").is_err());
+    }
+
     #[test]
     fn only_clients_of_open_executions_may_run_without_an_identity() {
         super::validate_client_identity_flags(true, false, false).unwrap();

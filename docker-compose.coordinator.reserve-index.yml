@@ -26,6 +26,7 @@
 #   docker compose -f <this file> run --rm --no-deps --entrypoint /app/stoffel \
 #     party0 coord-ctl submit --coordinator coordinator:31415 \
 #     --coord-cert /app/ids/server_cert.crt \
+#     --allow-self-signed-cohort \
 #     --cert /app/ids/operator/cert.crt --key /app/ids/operator/key.der \
 #     --program-file "$STOFFEL_PROGRAM" --entry "$STOFFEL_ENTRY" --open-admission
 #
@@ -49,6 +50,7 @@ x-party-common: &party-common
     STOFFEL_MPC_BACKEND: honeybadger
     STOFFEL_MPC_CURVE: bls12-381
     STOFFEL_COORD_ADDR: 172.29.0.5:31415
+    STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
     STOFFEL_EXPECTED_CLIENTS: /app/ids/clients/cert0.crt,/app/ids/clients/cert1.crt
     RUST_LOG: info
     RUST_BACKTRACE: "1"
@@ -73,6 +75,7 @@ x-client-common: &client-common
     # not exist until it has been asked to mint one.
     STOFFEL_EXECUTION_ID: "${STOFFEL_EXECUTION_ID:-}"
     STOFFEL_COORD_ADDR: 172.29.0.5:31415
+    STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
     STOFFEL_CLIENT_DELAY: "20"
     RUST_LOG: info
     RUST_BACKTRACE: "1"
@@ -107,6 +110,9 @@ services:
       # to the roster; the nodes have no say in what is submitted.
       - --operator-certs
       - /app/ids/operator/cert.crt
+      # The ids/ certificates are self-signed. With a cohort CA, pass --cohort-ca-root
+      # <path> to every process instead.
+      - --allow-self-signed-cohort
     volumes:
       - ./ids/server_key.der:/app/ids/server_key.der:ro
     networks:

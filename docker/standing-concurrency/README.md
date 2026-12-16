@@ -213,6 +213,7 @@ own key is refused locally by TLS and would prove nothing about authorization.
 ```bash
 stoffel coord-ctl submit \
   --coordinator coordinator:31415 --coord-cert /app/ids/server_cert.crt \
+  --allow-self-signed-cohort \
   --cert /app/ids/operator/cert.crt --key /run/secrets/stoffel_operator.key \
   --program <content digest> --entry main \
   --client-slots 1:1 --client 0=/var/lib/stoffel/client-certs/cert0.crt

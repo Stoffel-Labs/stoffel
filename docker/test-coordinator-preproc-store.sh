@@ -234,6 +234,7 @@ mint_execution() {
         coord-ctl submit \
         --coordinator coordinator:31415 \
         --coord-cert /app/ids/server_cert.crt \
+        --allow-self-signed-cohort \
         --cert /app/ids/operator/cert.crt \
         --key /app/ids/operator/key.der \
         --program "${PROGRAM_ID}" \

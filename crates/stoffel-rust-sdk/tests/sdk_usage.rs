@@ -2736,6 +2736,160 @@ fn offchain_client_config_accepts_every_avss_curve() {
     }
 }
 
+fn remote_offchain_config_builder() -> OffChainClientConfigBuilder {
+    offchain_config_builder()
+        .coordinator("10.0.0.5", 19000)
+        .timestamp(1)
+        .node_rpc_address("10.0.0.6:19100")
+        .identity_der(vec![1], vec![2])
+}
+
+/// A remote deployment addressed by DNS name, as a pinned cohort root requires. The names need
+/// not resolve: building a config does no DNS lookups.
+fn dns_offchain_config_builder() -> OffChainClientConfigBuilder {
+    offchain_config_builder()
+        .coordinator("coordinator.cohort.invalid", 19000)
+        .timestamp(1)
+        .node_rpc_addresses([
+            "party-0.cohort.invalid:19100",
+            "party-1.cohort.invalid:19101",
+        ])
+        .identity_der(vec![1], vec![2])
+}
+
+#[test]
+fn offchain_client_config_requires_server_identity_for_remote_endpoints() {
+    let error = remote_offchain_config_builder().build().unwrap_err();
+    assert!(
+        matches!(&error, stoffel::Error::Configuration(message) if message.contains("10.0.0.5")),
+        "{error}"
+    );
+
+    // A remote node RPC endpoint alone is enough to require an explicit choice.
+    let error = offchain_config_builder()
+        .coordinator("127.0.0.1", 19000)
+        .timestamp(1)
+        .node_rpc_address("10.0.0.6:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("10.0.0.6"), "{error}");
+
+    // Loopback-only deployments keep working without configuration.
+    let local = offchain_config_builder()
+        .coordinator("localhost", 19000)
+        .timestamp(1)
+        .node_rpc_address("127.0.0.1:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap();
+    assert_eq!(local.server_identity, None);
+}
+
+#[test]
+fn offchain_client_config_accepts_explicit_server_identity() -> stoffel::Result<()> {
+    let dev = remote_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+    assert_eq!(
+        dev.server_identity,
+        Some(CohortServerIdentity::DevSelfSigned)
+    );
+
+    let dir = tempdir()?;
+    let pem_path = dir.path().join("cohort-root.pem");
+    std::fs::write(
+        &pem_path,
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+    )?;
+    let der_path = dir.path().join("cohort-root.der");
+    std::fs::write(&der_path, [1_u8, 2, 3])?;
+    for path in [&pem_path, &der_path] {
+        let pinned = dns_offchain_config_builder()
+            .cohort_ca_root_file(path)
+            .build()?;
+        assert_eq!(
+            pinned.server_identity,
+            Some(CohortServerIdentity::PinnedRoot {
+                ca_root_der: vec![1, 2, 3]
+            })
+        );
+        let reparsed: OffChainClientConfig = toml::from_str(&toml::to_string(&pinned)?)?;
+        reparsed.validate()?;
+        assert_eq!(reparsed, pinned);
+    }
+
+    let conflicting = dns_offchain_config_builder()
+        .cohort_ca_root_der(vec![1, 2, 3])
+        .allow_self_signed_cohort()
+        .build()
+        .unwrap_err();
+    assert!(conflicting.to_string().contains("mutually exclusive"));
+
+    let missing = dns_offchain_config_builder()
+        .cohort_ca_root_file(dir.path().join("missing.pem"))
+        .build()
+        .unwrap_err();
+    assert!(missing.to_string().contains("missing.pem"), "{missing}");
+
+    let empty = dns_offchain_config_builder()
+        .cohort_ca_root_der(Vec::new())
+        .build()
+        .unwrap_err();
+    assert!(empty.to_string().contains("must not be empty"), "{empty}");
+    Ok(())
+}
+
+#[test]
+fn offchain_client_pinned_root_requires_dns_names() -> stoffel::Result<()> {
+    // IP addresses for the coordinator or any node are refused with a pinned root...
+    for builder in [
+        remote_offchain_config_builder(),
+        dns_offchain_config_builder().coordinator("127.0.0.1", 19000),
+        dns_offchain_config_builder().node_rpc_address("10.0.0.7:19102"),
+        dns_offchain_config_builder().node_rpc_address("[::1]:19102"),
+    ] {
+        let error = builder
+            .cohort_ca_root_der(vec![1, 2, 3])
+            .build()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("allow_self_signed_cohort"),
+            "{error}"
+        );
+    }
+    // ...but allowed when self-signed servers are.
+    remote_offchain_config_builder()
+        .node_rpc_address("[::1]:19102")
+        .allow_self_signed_cohort()
+        .build()?;
+    // DNS names are accepted either way, without resolving them.
+    dns_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+
+    let invalid = dns_offchain_config_builder()
+        .node_rpc_address("bad host:19102")
+        .allow_self_signed_cohort()
+        .build()
+        .unwrap_err();
+    assert!(invalid.to_string().contains("bad host"), "{invalid}");
+    Ok(())
+}
+
+#[test]
+fn offchain_client_toml_without_server_identity_rejects_remote_endpoints() -> stoffel::Result<()> {
+    let mut config = remote_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+    config.server_identity = None;
+    let serialized = toml::to_string(&config)?;
+    assert!(!serialized.contains("server_identity"));
+    let reparsed: OffChainClientConfig = toml::from_str(&serialized)?;
+    assert!(reparsed.validate().is_err());
+    Ok(())
+}
+
 #[test]
 fn offchain_client_config_round_trips_toml_and_identity_files() -> stoffel::Result<()> {
     let dir = tempdir()?;

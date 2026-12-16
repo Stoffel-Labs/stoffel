@@ -69,6 +69,9 @@ services:
       # to the roster; the nodes have no say in what is submitted.
       - --operator-certs
       - /app/ids/operator/cert.crt
+      # The ids/ certificates are self-signed. With a cohort CA, pass --cohort-ca-root
+      # <path> to every process instead.
+      - --allow-self-signed-cohort
     networks:
       stoffel-net:
         ipv4_address: 172.28.0.5
@@ -101,6 +104,7 @@ services:
       - coordinator:31415
       - --coord-cert
       - /app/ids/server_cert.crt
+      - --allow-self-signed-cohort
       - --cert
       - /app/ids/operator/cert.crt
       - --key
@@ -131,6 +135,7 @@ services:
       STOFFEL_PEERS: 172.28.0.11:9001,172.28.0.12:9002,172.28.0.13:9003,172.28.0.14:9004
       STOFFEL_ADVERTISE_IP: 172.28.0.10
       STOFFEL_COORD_ADDR: 172.28.0.5:31415
+      STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
       STOFFEL_RPC_ADDR: 172.28.0.10:16180
       STOFFEL_LOCAL_STORE: /app/local-store/party-0.redb
       STOFFEL_CERT: /app/ids/nodes/cert0.crt
@@ -167,6 +172,7 @@ services:
       STOFFEL_PEERS: 172.28.0.10:9000,172.28.0.12:9002,172.28.0.13:9003,172.28.0.14:9004
       STOFFEL_ADVERTISE_IP: 172.28.0.11
       STOFFEL_COORD_ADDR: 172.28.0.5:31415
+      STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
       STOFFEL_RPC_ADDR: 172.28.0.11:16181
       STOFFEL_LOCAL_STORE: /app/local-store/party-1.redb
       STOFFEL_CERT: /app/ids/nodes/cert1.crt
@@ -197,6 +203,7 @@ services:
       STOFFEL_PEERS: 172.28.0.10:9000,172.28.0.11:9001,172.28.0.13:9003,172.28.0.14:9004
       STOFFEL_ADVERTISE_IP: 172.28.0.12
       STOFFEL_COORD_ADDR: 172.28.0.5:31415
+      STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
       STOFFEL_RPC_ADDR: 172.28.0.12:16182
       STOFFEL_LOCAL_STORE: /app/local-store/party-2.redb
       STOFFEL_CERT: /app/ids/nodes/cert2.crt
@@ -227,6 +234,7 @@ services:
       STOFFEL_PEERS: 172.28.0.10:9000,172.28.0.11:9001,172.28.0.12:9002,172.28.0.14:9004
       STOFFEL_ADVERTISE_IP: 172.28.0.13
       STOFFEL_COORD_ADDR: 172.28.0.5:31415
+      STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
       STOFFEL_RPC_ADDR: 172.28.0.13:16183
       STOFFEL_LOCAL_STORE: /app/local-store/party-3.redb
       STOFFEL_CERT: /app/ids/nodes/cert3.crt
@@ -257,6 +265,7 @@ services:
       STOFFEL_PEERS: 172.28.0.10:9000,172.28.0.11:9001,172.28.0.12:9002,172.28.0.13:9003
       STOFFEL_ADVERTISE_IP: 172.28.0.14
       STOFFEL_COORD_ADDR: 172.28.0.5:31415
+      STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
       STOFFEL_RPC_ADDR: 172.28.0.14:16184
       STOFFEL_LOCAL_STORE: /app/local-store/party-4.redb
       STOFFEL_CERT: /app/ids/nodes/cert4.crt

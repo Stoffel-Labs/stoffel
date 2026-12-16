@@ -34,9 +34,8 @@ from typing import Any, Callable, Iterable, Iterator
 
 
 PARTIES = [f"party{party}" for party in range(5)]
-NODE_RPC_SERVERS = ",".join(
-    f"172.33.0.{party + 10}:16180" for party in range(5)
-)
+# Dialed by service name, which is what a cohort CA's certificates would name.
+NODE_RPC_SERVERS = ",".join(f"party{party}:16180" for party in range(5))
 # The client-facing listener, which is a different socket from the mesh bind on
 # purpose: the mesh admits exactly the coordinator's node roster, while this one
 # authorizes no certificate at the transport, so that no client key acquires
@@ -837,6 +836,7 @@ test -z "$(find /app /run/secrets -type f \( -name '*.der' -o -name '*.key' \) !
             COORDINATOR,
             "--coord-cert",
             COORDINATOR_CERT,
+            "--allow-self-signed-cohort",
             "--cert",
             OPERATOR_CERT,
             "--key",
@@ -885,6 +885,7 @@ test -z "$(find /app /run/secrets -type f \( -name '*.der' -o -name '*.key' \) !
                 COORDINATOR,
                 "--coord-cert",
                 COORDINATOR_CERT,
+                "--allow-self-signed-cohort",
                 "--cert",
                 OPERATOR_CERT,
                 "--key",
@@ -1106,6 +1107,7 @@ test -z "$(find /app /run/secrets -type f \( -name '*.der' -o -name '*.key' \) !
                 # Every coordinator connection pins the coordinator's key.
                 "--coord-cert",
                 COORDINATOR_CERT,
+                "--allow-self-signed-cohort",
                 "--n-parties",
                 "5",
                 "--threshold",
@@ -1798,6 +1800,7 @@ tc qdisc del dev "$interface" root 2>/dev/null || true
             "/app/ids/clients",
             "--off-chain-coord",
             COORDINATOR,
+            "--allow-self-signed-cohort",
             "--bind",
             "127.0.0.1:19000",
             "--client-bind",
@@ -2377,6 +2380,7 @@ def run_adversarial(harness: Harness) -> None:
         COORDINATOR,
         "--coord-cert",
         COORDINATOR_CERT,
+        "--allow-self-signed-cohort",
         "--cert",
         OPERATOR_CERT,
         "--key",
@@ -2391,6 +2395,7 @@ def run_adversarial(harness: Harness) -> None:
             COORDINATOR,
             "--coord-cert",
             COORDINATOR_CERT,
+            "--allow-self-signed-cohort",
             "--cert",
             NON_OPERATOR_CERT,
             "--key",

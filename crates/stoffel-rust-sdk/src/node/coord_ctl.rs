@@ -17,10 +17,15 @@
 use std::fs;
 use std::process::exit;
 
+use crate::cohort_trust::{
+    load_cohort_ca_root, parse_endpoint, resolve_cohort_trust, ALLOW_SELF_SIGNED_COHORT_FLAG,
+    COHORT_CA_ROOT_FLAG,
+};
 use stoffel_mpc_coordinator_off_chain::{CoordinatorLink, ExecutionRequest};
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, ClientIdentity, ClientIndex, ClientSlotSpec, ClientSlotTable,
-    ExecutionDeadlines, ExecutionId, PinError, PreRegisteredClient, SpkiDer, UnixSeconds,
+    ExecutionDeadlines, ExecutionId, PinError, PreRegisteredClient, ServerPin, SpkiDer,
+    UnixSeconds,
 };
 use stoffel_vm::net::program_id_from_bytes;
 
@@ -33,9 +38,11 @@ Usage:
                            [--entry <name>] [--client-slots <in:out,...>]
                            [--client <slot>=<cert path> ...]
                            [--association-timeout-secs <n>] [--input-timeout-secs <n>]
+                           [--cohort-ca-root <path> | --allow-self-signed-cohort]
 
   stoffel coord-ctl abort  --coordinator <host:port> --coord-cert <path>
                            --cert <path> --key <path> --execution <64-hex>
+                           [--cohort-ca-root <path> | --allow-self-signed-cohort]
 
 The coordinator mints every execution identity itself and publishes it to the
 roster, so this tool never names one: `submit` prints
@@ -43,6 +50,12 @@ roster, so this tool never names one: `submit` prints
 
   --coord-cert    The coordinator's certificate (DER). Its key is pinned, so no
                   other server can answer for it.
+  --cohort-ca-root
+                  The cohort's CA root (PEM or DER). The coordinator must also
+                  present a certificate issued under it for the DNS name in
+                  --coordinator. Required, unless the coordinator is on a loopback
+                  address or --allow-self-signed-cohort accepts a self-signed
+                  certificate (local development only).
   --cert/--key    The operator identity (DER certificate, PKCS#8 DER key). The
                   coordinator admits it only if it was started with this
                   certificate in --operator-certs.
@@ -57,10 +70,9 @@ roster, so this tool never names one: `submit` prints
                   agree, so the order matters.
   --open-admission
                   Let any certificate holder bind a free slot, first come first
-                  served, instead of pre-registering the clients. A standing
-                  node refuses such an execution — it runs only pre-registered
-                  admissions — so this is for one-shot deployments whose clients
-                  are not known when the execution is submitted.
+                  served, instead of pre-registering the clients, for when they
+                  are not known at submission. A standing node runs such an
+                  execution only if it was started with --allow-open-admission.
 "#;
 
 fn fail(message: impl AsRef<str>) -> ! {
@@ -93,6 +105,8 @@ struct Flags {
     clients: Vec<String>,
     execution: Option<String>,
     open_admission: bool,
+    cohort_ca_root: Option<String>,
+    allow_self_signed_cohort: bool,
     association_timeout_secs: u64,
     input_timeout_secs: u64,
 }
@@ -130,6 +144,8 @@ fn parse_flags(arguments: &[String]) -> Flags {
                 flags.input_timeout_secs = parse_seconds("--input-timeout-secs", &value())
             }
             "--open-admission" => flags.open_admission = true,
+            COHORT_CA_ROOT_FLAG => flags.cohort_ca_root = Some(value()),
+            ALLOW_SELF_SIGNED_COHORT_FLAG => flags.allow_self_signed_cohort = true,
             "-h" | "--help" => help(),
             other => fail(format!("unknown argument {other}")),
         }
@@ -183,14 +199,21 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let flags = parse_flags(rest);
 
     let coordinator = required("--coordinator", flags.coordinator.clone());
-    let (host, port) = coordinator.rsplit_once(':').unwrap_or_else(|| {
-        fail(format!(
-            "--coordinator must be host:port, got {coordinator:?}"
-        ))
-    });
-    let port = port
-        .parse::<u16>()
-        .unwrap_or_else(|error| fail(format!("--coordinator port {port:?}: {error}")));
+    let (host, port) = parse_endpoint(&coordinator)
+        .unwrap_or_else(|error| fail(format!("--coordinator: {error}")));
+    let cohort_ca_root = flags
+        .cohort_ca_root
+        .as_ref()
+        .map(load_cohort_ca_root)
+        .transpose()
+        .unwrap_or_else(|error| fail(error));
+    let trust = resolve_cohort_trust(
+        cohort_ca_root,
+        flags.allow_self_signed_cohort,
+        [host.as_str()],
+        [],
+    )
+    .unwrap_or_else(|error| fail(error.to_string()));
 
     let coord_cert_path = required("--coord-cert", flags.coord_cert.clone());
     let coord_cert = read_file(&coord_cert_path);
@@ -200,13 +223,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let cert = read_file(&cert_path);
     let key = read_file(&required("--key", flags.key.clone()));
 
-    let link = CoordinatorLink::connect(host, port, &coordinator_key, None, cert, key)
-        .await
-        .unwrap_or_else(|error| {
-            fail(format!(
-                "connect to the coordinator at {host}:{port}: {error}"
-            ))
-        });
+    let pin = ServerPin::Exact(coordinator_key);
+    let link =
+        CoordinatorLink::connect_with_server_identity(&host, port, &pin, None, cert, key, trust)
+            .await
+            .unwrap_or_else(|error| {
+                fail(format!(
+                    "connect to the coordinator at {host}:{port}: {error}"
+                ))
+            });
 
     match command.as_str() {
         "submit" => submit(&link, &flags).await,
@@ -235,7 +260,7 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
                 .collect(),
         ),
         // Pre-registration is the default because it is the fail-closed one and
-        // the only one a standing node admits: under an open policy any
+        // the only one a standing node admits unless told otherwise: under an open policy any
         // certificate holder that can reach the coordinator may bind a slot of
         // a program the deployment holds. A program with no client slots is
         // pre-registered with no clients, which is not the same as open.

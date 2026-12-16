@@ -50,7 +50,8 @@ impl StandingAdmitter {
             .map_err(|error| StandingAdmitError::Coordinator(error.into()))
     }
 
-    /// Open a pinned connection as the operator. It also fetches and verifies the roster.
+    /// Open a pinned connection as the operator. It also fetches and verifies the roster. A mesh
+    /// runs on this machine with self-signed certificates, so the pin is what authenticates it.
     async fn connect(&self) -> StandingAdmitResult<CoordinatorLink> {
         Ok(CoordinatorLink::connect(
             &self.coordinator.ip().to_string(),

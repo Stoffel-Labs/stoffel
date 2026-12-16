@@ -11,7 +11,7 @@ use stoffel_mpc_coordinator_off_chain::{
     StoffelCoordinatorRPCServer,
 };
 use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RPCServerConnection, RpcServerLimits};
-use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
+use stoffel_mpc_coordinator_shared::self_signed_certs::{parse_ca_root, CohortTrust};
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionId,
     NodeCertificateDer, NodeRoster, Round, SpkiDer, UnixSeconds,
@@ -107,6 +107,39 @@ struct Args {
     /// server can reuse the request; it must differ from every node's.
     #[arg(long, requires = "browser_bind_addr")]
     browser_audience: Option<String>,
+
+    /// The cohort's CA root (PEM or DER). The native mTLS listener then accepts only nodes,
+    /// clients and operators whose certificates were issued under it. Required when --bind-addr
+    /// is not a loopback address, unless --allow-self-signed-cohort is given.
+    #[arg(long, conflicts_with = "allow_self_signed_cohort")]
+    cohort_ca_root: Option<String>,
+
+    /// Accept any self-signed certificate on the native mTLS listener: local development only.
+    /// Implied when --bind-addr is a loopback address and --cohort-ca-root is not given.
+    #[arg(long)]
+    allow_self_signed_cohort: bool,
+}
+
+/// Which client certificates the native listener accepts.
+fn cohort_trust(args: &Args) -> Result<CohortTrust, String> {
+    if let Some(path) = &args.cohort_ca_root {
+        let bytes = fs::read(path).map_err(|e| format!("read --cohort-ca-root {path}: {e}"))?;
+        let root = parse_ca_root(&bytes).map_err(|e| format!("--cohort-ca-root {path}: {e}"))?;
+        return Ok(CohortTrust::PinnedRoot(root));
+    }
+    let loopback = args.bind_addr.eq_ignore_ascii_case("localhost")
+        || args
+            .bind_addr
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if args.allow_self_signed_cohort || loopback {
+        return Ok(CohortTrust::DevSelfSigned);
+    }
+    Err(format!(
+        "listening on non-loopback address '{}' requires --cohort-ca-root <path> to authenticate \
+         client certificates (or --allow-self-signed-cohort for local development only)",
+        args.bind_addr
+    ))
 }
 
 /// The browser listener `--browser-bind-addr` asks for, if any.
@@ -228,6 +261,10 @@ async fn main() {
         .expect("install rustls crypto provider");
 
     let args = Args::parse();
+    let cohort_trust = cohort_trust(&args).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(2);
+    });
     let node_roster = NodeRoster::new(args.t, read_node_certificates(&args.node_roster))
         .expect("invalid coordinator node roster");
 
@@ -295,19 +332,20 @@ async fn main() {
                 cert,
                 key,
                 limits,
-                CohortTrust::DevSelfSigned,
+                cohort_trust,
                 browser,
             )
             .await
         }
         None => {
-            OffChainCoordinatorServer::<CoordinatorConnection>::start_coord(
+            OffChainCoordinatorServer::<CoordinatorConnection>::start_coord_with_client_identity(
                 state,
                 &args.bind_addr,
                 args.port,
                 cert,
                 key,
                 limits,
+                cohort_trust,
             )
             .await
         }

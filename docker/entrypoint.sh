@@ -148,6 +148,18 @@ resolve_socket_addr() {
     fi
 }
 
+# Which certificates to accept, besides the pinned keys: those issued under the CA root in
+# STOFFEL_COHORT_CA_ROOT (STOFFEL_COORD_ADDR and STOFFEL_SERVERS must then use DNS names), or any
+# self-signed one with STOFFEL_ALLOW_SELF_SIGNED_COHORT=true (development only).
+cohort_trust_args() {
+    if [ -n "${STOFFEL_COHORT_CA_ROOT:-}" ]; then
+        printf ' --cohort-ca-root %s' "${STOFFEL_COHORT_CA_ROOT}"
+    fi
+    if [ "${STOFFEL_ALLOW_SELF_SIGNED_COHORT:-}" = "true" ]; then
+        printf ' --allow-self-signed-cohort'
+    fi
+}
+
 # Build command based on role
 build_command() {
     local cmd="/app/stoffel run-node"
@@ -185,7 +197,7 @@ build_command() {
             cmd="${cmd} --output-fixed-point-fractional-bits ${STOFFEL_OUTPUT_FIXED_POINT_FRACTIONAL_BITS}"
         fi
         cmd="${cmd} --off-chain-coord ${STOFFEL_COORD_ADDR}"
-        cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}"
+        cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}$(cohort_trust_args)"
         cmd="${cmd} --execution-id ${STOFFEL_EXECUTION_ID}"
         cmd="${cmd} --cert ${STOFFEL_CERT}"
         cmd="${cmd} --key ${STOFFEL_KEY}"
@@ -223,7 +235,7 @@ build_command() {
     fi
 
     cmd="${cmd} --off-chain-coord ${STOFFEL_COORD_ADDR}"
-    cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}"
+    cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}$(cohort_trust_args)"
     cmd="${cmd} --cert ${STOFFEL_CERT}"
     cmd="${cmd} --key ${STOFFEL_KEY}"
 

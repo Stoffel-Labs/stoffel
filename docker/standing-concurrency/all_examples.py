@@ -587,6 +587,7 @@ class AllExamplesHarness(Harness):
                 # Every coordinator connection pins the coordinator's key.
                 "--coord-cert",
                 COORDINATOR_CERT,
+                "--allow-self-signed-cohort",
                 "--n-parties",
                 "5",
                 "--threshold",

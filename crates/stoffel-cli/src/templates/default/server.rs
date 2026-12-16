@@ -114,7 +114,7 @@ pub async fn start_party(party_id: usize) -> Result<StoffelServer, Box<dyn std::
         .parties(config.parties)
         .threshold(config.threshold)
         .build()?;
-    let offchain = OffChainServerConfig::builder()
+    let mut offchain = OffChainServerConfig::builder()
         .coordinator(env_or(
             "STOFFEL_COORDINATOR_ADDRESS",
             format!(
@@ -133,8 +133,11 @@ pub async fn start_party(party_id: usize) -> Result<StoffelServer, Box<dyn std::
             identity_path(party_id, "key"),
         )
         .timestamp(deployment.timestamp)
-        .expected_client_cert(client_certificate())
-        .build()?;
+        .expected_client_cert(client_certificate());
+    if std::env::var("STOFFEL_ALLOW_SELF_SIGNED_COHORT").as_deref() == Ok("true") {
+        offchain = offchain.allow_self_signed_cohort();
+    }
+    let offchain = offchain.build()?;
 
     // Other parties dial the address this node binds. Which nodes there are, and
     // the keys they must prove, come from the coordinator, not from addresses.

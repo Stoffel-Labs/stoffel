@@ -601,6 +601,31 @@ Notes:
 - `--mpc-curve` supports `bls12-381`, `bn254`, `curve25519`, `ed25519`, `secp256k1`, and `p-256` (`secp256r1`) for AVSS
 - Returning a secret share does not open or reconstruct it. Each party emits its exact local backend bytes as `Program returned: share:v1[<type>;<format>;<byte-length>] 0x<hex>`. Party outputs are expected to differ; `LocalPartyOutput::returned_shares()` decodes the record for hashing or sealing. Treat this stdout as secret material. Programs that intentionally need a clear return must call `open()` or `reveal()` explicitly.
 
+### Cohort CA root and endpoint addressing
+
+Coordinator, node RPC and client connections use mutual TLS, and are checked twice. The keys are
+always pinned: the coordinator must hold the key of `--coord-cert`, and a node one of the keys in
+the coordinator's roster. Independently of that, one of two flags decides which certificates are
+accepted, in both directions:
+
+- `--cohort-ca-root <path>` (PEM or DER) names the CA that issues the cohort's certificates. The
+  coordinator and the nodes must present certificates issued under it for the DNS name they were
+  dialed by, and the coordinator and node RPC listeners accept only peers with certificates issued
+  under it.
+- `--allow-self-signed-cohort` accepts self-signed certificates. Use it for local development only.
+
+One of them is required, except that a process whose dialed and bound addresses are all loopback
+defaults to accepting self-signed certificates. `stoffel run-node`, `stoffel coord-ctl`,
+`run-coord` and the coordinator image take the same flags; `docker/entrypoint.sh` reads
+`STOFFEL_COHORT_CA_ROOT` and `STOFFEL_ALLOW_SELF_SIGNED_COHORT`; the SDK's `OffChainClientConfig`
+and `OffChainServerConfig` have matching builder methods.
+
+With `--cohort-ca-root`, address the coordinator and nodes (`--off-chain-coord`, `--servers`) by
+DNS name, for example `--servers party-0.cohort.example:16180,...`. IP addresses are accepted only
+together with self-signed certificates, because cohort certificates name their servers by DNS
+name. Bind addresses (`--bind`, `--rpc-bind`) stay IP addresses. The party mesh and browser
+listeners are unaffected.
+
 ## Docker Flows
 
 The API/coordinator topology is runnable with the reserve-index compose stack.
@@ -613,7 +638,7 @@ docker compose -f docker-compose.coordinator.reserve-index.yml up -d --build coo
 docker compose -f docker-compose.coordinator.reserve-index.yml run --rm --no-deps \
   --entrypoint /app/stoffel party0 coord-ctl submit \
   --coordinator coordinator:31415 \
-  --coord-cert /app/ids/server_cert.crt \
+  --coord-cert /app/ids/server_cert.crt --allow-self-signed-cohort \
   --cert /app/ids/operator/cert.crt --key /app/ids/operator/key.der \
   --program-file /app/programs/client_sub_order.stflb --entry main \
   --client-slots 1:1,1:1 --open-admission

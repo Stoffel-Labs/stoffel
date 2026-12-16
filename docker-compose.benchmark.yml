@@ -39,6 +39,7 @@ x-common-env: &common-env
   STOFFEL_THRESHOLD: "1"
   STOFFEL_ENTRY: main
   STOFFEL_COORD_ADDR: "coordinator.stoffel-coord.local:31415"
+  STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
   STOFFEL_PROGRAM: "${STOFFEL_PROGRAM:-/app/programs/mpc_aes128_circuit.stflb}"
   STOFFEL_MPC_BACKEND: ${STOFFEL_MPC_BACKEND:-honeybadger}
   STOFFEL_MPC_CURVE: ${STOFFEL_MPC_CURVE:-bls12-381}
@@ -82,7 +83,8 @@ services:
           --server-key /app/ids/server_key.der \
           --t 1 \
           --node-roster /app/ids/nodes/cert0.crt,/app/ids/nodes/cert1.crt,/app/ids/nodes/cert2.crt,/app/ids/nodes/cert3.crt,/app/ids/nodes/cert4.crt \
-          --operator-certs /app/ids/operator/cert.crt &
+          --operator-certs /app/ids/operator/cert.crt \
+          --allow-self-signed-cohort &
         COORD_PID=$$!
 
         trap 'kill -TERM "$$COORD_PID" 2>/dev/null; wait "$$COORD_PID"; EXIT=$$?; print_mem; exit "$$EXIT"' TERM INT
@@ -123,6 +125,7 @@ services:
       - coordinator.stoffel-coord.local:31415
       - --coord-cert
       - /app/ids/server_cert.crt
+      - --allow-self-signed-cohort
       - --cert
       - /app/ids/operator/cert.crt
       - --key

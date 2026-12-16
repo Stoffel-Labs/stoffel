@@ -35,6 +35,7 @@ x-standing-node-command: &standing-node-command |
     --pool-id "$${STOFFEL_STANDING_POOL_ID}" \
     --off-chain-coord 172.29.0.5:31415 \
     --coord-cert /app/ids/server_cert.crt \
+    --allow-self-signed-cohort \
     --rpc-bind "$${RPC_BIND_ADDR}" \
     --peers "$${PEERS}" \
     --party-id "$${PARTY_ID}" \

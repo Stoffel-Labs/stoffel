@@ -50,6 +50,7 @@ x-node-command: &node-command |
     --pool-id "$${STOFFEL_STANDING_POOL_ID}" \
     --off-chain-coord coordinator:31415 \
     --coord-cert /app/ids/server_cert.crt \
+    --allow-self-signed-cohort \
     --rpc-bind 0.0.0.0:16180 \
     --peers "$${PEERS}" \
     --party-id "$${PARTY_ID}" \
@@ -144,6 +145,9 @@ services:
       # acceptance driver submits and aborts executions with it.
       - --operator-certs
       - /app/ids/operator/cert.crt
+      # The ids/ certificates are self-signed. With a cohort CA, pass --cohort-ca-root
+      # <path> to every process instead.
+      - --allow-self-signed-cohort
     environment:
       # The coordinator reports its sub-RPC refusals through `tracing` — a caller certificate
       # it will not admit, a full connection pool for one identity, a subscriber that fell

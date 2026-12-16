@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::avss::AvssEngine;
+use crate::cohort_trust::{load_cohort_ca_root, parse_endpoint, resolve_cohort_trust};
 use crate::config::{
     validate_socket_address, Curve, MpcBackend, MpcConfig, NetworkConfig, NetworkDeployment,
     PreprocessingConfig,
@@ -545,6 +546,14 @@ pub struct OffChainServerConfig {
     pub key_path: PathBuf,
     pub timestamp: u64,
     pub expected_client_certs: Vec<PathBuf>,
+    /// The cohort's CA root (PEM or DER). The coordinator and the clients must then present
+    /// certificates issued under it, and `coordinator_address` must use a DNS name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_ca_root_path: Option<PathBuf>,
+    /// Accept self-signed coordinator and client certificates: local development only. Implied
+    /// when the coordinator and RPC bind addresses are both loopback.
+    #[serde(default)]
+    pub allow_self_signed_cohort: bool,
 }
 
 impl OffChainServerConfig {
@@ -564,6 +573,24 @@ impl OffChainServerConfig {
             "off-chain coordinator certificate",
             &self.coordinator_cert_path,
         )?;
+        let root = self
+            .cohort_ca_root_path
+            .as_ref()
+            .map(load_cohort_ca_root)
+            .transpose()
+            .map_err(Error::Configuration)?;
+        let host = |address: &str| {
+            parse_endpoint(address)
+                .map(|(host, _)| host)
+                .map_err(Error::Configuration)
+        };
+        resolve_cohort_trust(
+            root,
+            self.allow_self_signed_cohort,
+            [host(&self.coordinator_address)?.as_str()],
+            [host(&self.rpc_bind_address)?.as_str()],
+        )
+        .map_err(|error| Error::Configuration(error.to_string()))?;
         validate_existing_file("off-chain server certificate", &self.cert_path)?;
         validate_existing_file("off-chain server private key", &self.key_path)?;
         for path in &self.expected_client_certs {
@@ -588,6 +615,8 @@ pub struct OffChainServerConfigBuilder {
     key_path: Option<PathBuf>,
     timestamp: Option<u64>,
     expected_client_certs: Vec<PathBuf>,
+    cohort_ca_root_path: Option<PathBuf>,
+    allow_self_signed_cohort: bool,
 }
 
 impl OffChainServerConfigBuilder {
@@ -600,6 +629,19 @@ impl OffChainServerConfigBuilder {
     /// [`OffChainServerConfig::coordinator_cert_path`].
     pub fn coordinator_cert(mut self, path: impl AsRef<Path>) -> Self {
         self.coordinator_cert_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Accept only certificates issued under this cohort CA root; see
+    /// [`OffChainServerConfig::cohort_ca_root_path`].
+    pub fn cohort_ca_root(mut self, path: impl AsRef<Path>) -> Self {
+        self.cohort_ca_root_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Accept self-signed certificates; see [`OffChainServerConfig::allow_self_signed_cohort`].
+    pub fn allow_self_signed_cohort(mut self) -> Self {
+        self.allow_self_signed_cohort = true;
         self
     }
 
@@ -665,6 +707,8 @@ impl OffChainServerConfigBuilder {
                 Error::Configuration("off-chain coordinator timestamp is required".to_owned())
             })?,
             expected_client_certs: self.expected_client_certs,
+            cohort_ca_root_path: self.cohort_ca_root_path,
+            allow_self_signed_cohort: self.allow_self_signed_cohort,
         };
         config.validate(config.expected_client_certs.len())?;
         Ok(config)
@@ -819,6 +863,13 @@ impl StoffelServer {
             args.push((&config.coordinator_address).into());
             args.push("--coord-cert".into());
             args.push((&config.coordinator_cert_path).into());
+            if let Some(root) = &config.cohort_ca_root_path {
+                args.push("--cohort-ca-root".into());
+                args.push(root.into());
+            }
+            if config.allow_self_signed_cohort {
+                args.push("--allow-self-signed-cohort".into());
+            }
             args.push("--rpc-bind".into());
             args.push((&config.rpc_bind_address).into());
             args.push("--key".into());

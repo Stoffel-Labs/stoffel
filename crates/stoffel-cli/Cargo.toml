@@ -28,6 +28,8 @@ statistics = ["stoffel-rust-sdk/statistics"]
 assert_cmd = "=2.2.2"
 blake3 = "=1.8.5"
 predicates = "=3.1.4"
+rcgen = "=0.14.8"
+rustls = { version = "=0.23.45", default-features = false, features = ["ring"] }
 stoffel-mpc-coordinator-off-chain.workspace = true
 stoffel-mpc-coordinator-shared.workspace = true
 stoffel-vm = { version = "=0.2.0", path = "../stoffel-vm" }
