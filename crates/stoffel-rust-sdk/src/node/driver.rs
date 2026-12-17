@@ -31,9 +31,9 @@ use stoffel_mpc_coordinator_off_chain::{
 use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
 use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
-    AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotSpec, ClientSlotTable,
-    Coordinator, CoordinatorError, ExecutionId as CoordinatorExecutionId, NodeRPCError, NodeRoster,
-    OutputRights, PinError, RosterDigest, Round, ShareBound, SpkiDer,
+    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotSpec,
+    ClientSlotTable, Coordinator, CoordinatorError, ExecutionId as CoordinatorExecutionId,
+    NodeRPCError, NodeRoster, OutputRights, PinError, RosterDigest, Round, ShareBound, SpkiDer,
 };
 use stoffel_vm::core_vm::{VirtualMachine, VmCooperativeExecutionMetrics};
 use stoffel_vm::net::curve::{
@@ -1660,7 +1660,7 @@ async fn take_published_execution(
     link: &CoordinatorLink,
     program_id: [u8; 32],
     entry: &str,
-) -> Result<ExecutionId, String> {
+) -> Result<PublishedExecution, String> {
     let deadline = session_registration_timeout();
     let mut subscription = tokio::time::timeout(deadline, link.subscribe_executions())
         .await
@@ -1723,7 +1723,11 @@ async fn take_published_execution(
                         "the coordinator published the reserved zero execution identity".to_owned(),
                     );
                 }
-                return Ok(execution_id);
+                return Ok(PublishedExecution {
+                    execution_id,
+                    open_slots: matches!(request.admission, AdmissionPolicy::Open)
+                        .then(|| request.client_slots.clone()),
+                });
             }
             // A one-shot party has nothing running yet, so a cancellation and
             // the end of the opening snapshot are both nothing to act on.
@@ -1731,6 +1735,71 @@ async fn take_published_execution(
             }
         }
     }
+}
+
+/// The execution a one-shot party takes from its coordinator.
+struct PublishedExecution {
+    execution_id: ExecutionId,
+    /// The client slots of an open execution, `None` if its clients are pre-registered.
+    open_slots: Option<ClientSlotTable>,
+}
+
+/// The client slots a one-shot party leaves to whoever joins, or `None` if it knows its clients:
+/// the execution is pre-registered or has no clients, or `--expected-clients` names them, as
+/// `LocalCoordinatorRunner` does for the open executions it registers.
+fn one_shot_open_slots(
+    open_slots: Option<ClientSlotTable>,
+    allow_open_admission: bool,
+    names_clients: bool,
+) -> Result<Option<ClientSlotTable>, String> {
+    let Some(slots) = open_slots.filter(|slots| !slots.slots().is_empty() && !names_clients) else {
+        return Ok(None);
+    };
+    if !allow_open_admission {
+        return Err(
+            "the coordinator published an open execution, which lets anyone who can reach it \
+             bind a client slot. Start the node with --allow-open-admission to run it"
+                .to_owned(),
+        );
+    }
+    Ok(Some(slots))
+}
+
+/// The most inputs any one client slot takes, and the inputs of all slots together.
+fn open_input_counts(slots: &ClientSlotTable) -> Result<(usize, usize), String> {
+    let most = slots.slots().iter().map(|slot| slot.input_count).max();
+    let count = |inputs: u64| {
+        usize::try_from(inputs).map_err(|_| "client input count exceeds usize".to_owned())
+    };
+    Ok((count(most.unwrap_or(0))?, count(slots.n_inputs())?))
+}
+
+/// The clients that bound the slots of an open execution, in slot order.
+fn open_client_ids(
+    bound: &ClientAdmissionSet,
+    slots: &ClientSlotTable,
+) -> Result<Vec<Vec<u8>>, String> {
+    let n_slots = slots.slots().len();
+    if bound.records.len() != n_slots {
+        return Err(format!(
+            "the coordinator bound {} clients to {n_slots} client slots",
+            bound.records.len()
+        ));
+    }
+    bound
+        .records
+        .iter()
+        .enumerate()
+        .map(|(slot, record)| {
+            if record.client_index.0 as usize != slot {
+                return Err(format!(
+                    "the coordinator's client admissions name slot {} at position {slot}",
+                    record.client_index.0
+                ));
+            }
+            Ok(record.client.clone())
+        })
+        .collect()
 }
 
 /// The coordinator's `ClientIdentity` form of a certificate's key: the bare
@@ -2807,30 +2876,32 @@ where
             let mut ids = open_slots_by_id.keys().cloned().collect::<Vec<_>>();
             ids.sort_unstable_by_key(|id| open_slots_by_id[id]);
             open_ids = ids;
-            // The engine grants masks only to the clients it was told about, by
+            // A standing engine grants masks only to the clients it was told about, by
             // the ordinal used below.
-            let identities = open_ids
-                .iter()
-                .enumerate()
-                .map(|(ordinal, id)| {
-                    client_certificate_identity(id)
-                        .map(|identity| {
-                            (
-                                ordinal,
-                                DurableIdentityDigest::from_certificate_identity(identity),
-                            )
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "client {} is not an uncompressed P-256 public key",
-                                hex::encode(id)
-                            )
-                        })
-                })
-                .collect::<Result<BTreeMap<_, _>, String>>()?;
-            engine
-                .install_standing_client_identities(identities)
-                .await?;
+            if engine.is_standing() {
+                let identities = open_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, id)| {
+                        client_certificate_identity(id)
+                            .map(|identity| {
+                                (
+                                    ordinal,
+                                    DurableIdentityDigest::from_certificate_identity(identity),
+                                )
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "client {} is not an uncompressed P-256 public key",
+                                    hex::encode(id)
+                                )
+                            })
+                    })
+                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                engine
+                    .install_standing_client_identities(identities)
+                    .await?;
+            }
             (open_ids.as_slice(), &open_slots_by_id)
         }
     };
@@ -5389,6 +5460,7 @@ async fn run_avss_coordinated_party_for_curve<F, G>(
     client_input_count: usize,
     client_roster: &[usize],
     client_input_slots: &[usize],
+    open_slots: Option<&ClientSlotTable>,
     client_input_types: &std::collections::BTreeMap<usize, Vec<ShareType>>,
     preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand,
     program_hash: [u8; 32],
@@ -5401,11 +5473,11 @@ where
     G: CurveGroup<ScalarField = F> + PrimeGroup + Send + Sync + 'static,
 {
     let coordinator_execution_id = coordinator_execution_id(execution_id);
-    let input_ids: Vec<Vec<u8>> = expected_clients
+    let mut input_ids: Vec<Vec<u8>> = expected_clients
         .iter()
         .map(|path| extract_pubkey_from_cert(&fs::read(path).expect("read client cert")))
         .collect();
-    let client_input_slots_by_id = input_client_slot_map_from_output_ids(
+    let mut client_input_slots_by_id = input_client_slot_map_from_output_ids(
         &input_ids,
         client_roster,
         client_input_slots,
@@ -5465,7 +5537,7 @@ where
             expected_client_count: None,
             expected_client_bindings: None,
             expected_client_reservation_identities: None,
-            client_count_hint: input_ids.len(),
+            client_count_hint: open_slots.map_or(input_ids.len(), |slots| slots.slots().len()),
             client_input_count,
             client_input_types,
             preprocessing_demand,
@@ -5489,7 +5561,7 @@ where
             my_id
         );
     } else {
-        if client_input_slots_by_id.is_empty() {
+        if client_input_slots_by_id.is_empty() && open_slots.is_none() {
             return Err(format!(
                 "AVSS coordinator declared {client_input_total} inputs without any input client identities"
             ));
@@ -5534,6 +5606,9 @@ where
                 .await
                 .map_err(|e| e.to_string())?,
         );
+        if let Some(slots) = open_slots {
+            client_input_slots_by_id = open_input_client_slots(&client_to_indices, slots)?;
+        }
 
         node_rpc
             .add_assigned_reserved_indices_for_execution(
@@ -5578,6 +5653,17 @@ where
         .wait_for_round(Round::MPCExecution)
         .await
         .map_err(|e| e.to_string())?;
+
+    // The coordinator has frozen its client admissions by now, so an open
+    // execution can name the clients that receive its outputs.
+    if let Some(slots) = open_slots {
+        let bound = coord
+            .get_client_admissions()
+            .await
+            .map_err(|error| format!("read the execution's client admissions: {error}"))?;
+        input_ids = open_client_ids(&bound, slots)?;
+        vm.set_client_roster(client_roster.iter().copied());
+    }
 
     eprintln!("Starting VM execution of '{}'...", agreed_entry);
     validate_boolean_client_inputs(vm, engine.as_ref(), client_input_types).await?;
@@ -5667,6 +5753,7 @@ async fn run_avss_coordinated_party(
     client_input_count: usize,
     client_roster: &[usize],
     client_input_slots: &[usize],
+    open_slots: Option<&ClientSlotTable>,
     client_input_types: &std::collections::BTreeMap<usize, Vec<ShareType>>,
     preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand,
     program_hash: [u8; 32],
@@ -5693,6 +5780,7 @@ async fn run_avss_coordinated_party(
                 client_input_count,
                 client_roster,
                 client_input_slots,
+                open_slots,
                 client_input_types,
                 preprocessing_demand,
                 program_hash,
@@ -8516,6 +8604,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut session_instance_id: Option<u64> = None;
     let mut session_n_parties: Option<usize> = None;
     let mut session_threshold: Option<usize> = None;
+    let mut open_slots: Option<ClientSlotTable> = None;
 
     // Party mode. One way in: form the roster-pinned mesh its coordinator
     // defines, out of the seed addresses `--peers` supplied. There is no
@@ -8582,15 +8671,48 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
         // The coordinator mints every execution identity and publishes it down
         // to the roster. This party takes the one it was published, so the
         // identity the mesh commits to below is one no node invented.
-        execution_id = Some(
-            match take_published_execution(&coordinator_link, program_id, &entry).await {
-                Ok(execution_id) => execution_id,
-                Err(error) => {
-                    eprintln!("Error: {error}");
-                    exit(12);
-                }
-            },
-        );
+        let published = match take_published_execution(&coordinator_link, program_id, &entry).await
+        {
+            Ok(published) => published,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                exit(12);
+            }
+        };
+        execution_id = Some(published.execution_id);
+        open_slots = one_shot_open_slots(
+            published.open_slots,
+            is_flag_present(&raw_args, "--allow-open-admission"),
+            !expected_clients.is_empty(),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Error: {error}");
+            exit(2);
+        });
+        if let Some(slots) = &open_slots {
+            if backend_kind == MpcBackendKind::HoneyBadger
+                && !matches!(curve_config, MpcCurveConfig::Bls12_381)
+            {
+                eprintln!(
+                    "Error: the honeybadger backend takes coordinator clients on bls12-381 only"
+                );
+                exit(2);
+            }
+            // The published slots say how many clients there are and what each
+            // one sends, so no client flag is needed.
+            let (most, total) = open_input_counts(slots).unwrap_or_else(|error| {
+                eprintln!("Error: {error}");
+                exit(2);
+            });
+            client_input_count = most;
+            client_input_total = Some(total);
+            client_roster = (0..slots.slots().len()).collect();
+            client_input_slots = Vec::new();
+            eprintln!(
+                "[party] open execution: {} client slot(s) go to whoever joins first",
+                client_roster.len()
+            );
+        }
         eprintln!(
             "[party] coordinator published execution {}",
             execution_id.expect("taken from the coordinator above")
@@ -9183,7 +9305,9 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                             expected_client_count: None, // coordinator handles clients
                             expected_client_bindings: None,
                             expected_client_reservation_identities: None,
-                            client_count_hint: output_ids.len(),
+                            client_count_hint: open_slots
+                                .as_ref()
+                                .map_or(output_ids.len(), |slots| slots.slots().len()),
                             client_input_count,
                             client_input_types: &client_input_types,
                             preprocessing_demand,
@@ -9220,9 +9344,12 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                             coord,
                             node_rpc,
                             coordinator_execution_id(execution_id),
-                            InputClients::Named {
-                                ids: &input_ids,
-                                slots_by_id: &client_input_slots_by_id,
+                            match &open_slots {
+                                Some(slots) => InputClients::Open { slots },
+                                None => InputClients::Named {
+                                    ids: &input_ids,
+                                    slots_by_id: &client_input_slots_by_id,
+                                },
                             },
                             client_input_total,
                             client_input_count,
@@ -9295,6 +9422,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                         client_input_count,
                         &client_roster,
                         &client_input_slots,
+                        open_slots.as_ref(),
                         &client_input_types,
                         preprocessing_demand,
                         program_id,
@@ -9466,6 +9594,22 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                             exit(13);
                         }
 
+                        let admissions = match coord.get_client_admissions().await {
+                            Ok(admissions) => admissions,
+                            Err(error) => {
+                                eprintln!(
+                                    "Failed to read the execution's client admissions: {error}"
+                                );
+                                exit(13);
+                            }
+                        };
+                        if let Some(slots) = &open_slots {
+                            output_ids =
+                                open_client_ids(&admissions, slots).unwrap_or_else(|error| {
+                                    eprintln!("Invalid open client admissions: {error}");
+                                    exit(13);
+                                });
+                        }
                         let submissions = coordinator_output_submissions(
                             &output_ids,
                             &client_roster,
@@ -9477,15 +9621,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                             eprintln!("Invalid coordinator output routing: {error}");
                             exit(4);
                         });
-                        let admissions = match coord.get_client_admissions().await {
-                            Ok(admissions) => admissions,
-                            Err(error) => {
-                                eprintln!(
-                                    "Failed to read the execution's client admissions: {error}"
-                                );
-                                exit(13);
-                            }
-                        };
                         let submissions =
                             match retain_output_entitled_submissions(&admissions, submissions) {
                                 Ok(submissions) => submissions,
@@ -9606,7 +9741,8 @@ Flags:
   --client-cert-dir <path>
                           Coordinator client certificates published admissions name
   --allow-open-admission  Also run open executions, whose client slots anyone who can
-                          reach the coordinator may take (standing mode)
+                          reach the coordinator may take. A one-off node needs no
+                          --expected-clients for one
   --admitted-store <path> Durable index of the execution identities this node has
                           admitted. An identity is single use, so retain it exactly as
                           long as --preproc-store. The size the index is reopened with
@@ -9817,6 +9953,26 @@ mod tests {
         assert!(slots(&[(7, &[0, 1])]).is_err(), "slot 2 is missing");
         assert!(slots(&[(7, &[0, 1, 2])]).is_err(), "one client, two slots");
         assert!(slots(&[(7, &[0]), (8, &[1]), (9, &[2])]).is_err());
+    }
+
+    #[test]
+    fn one_shot_parties_leave_slots_open_only_when_allowed_to() {
+        let spec = |input_count| super::ClientSlotSpec {
+            input_count,
+            output_count: 1,
+        };
+        let table = super::ClientSlotTable::new(vec![spec(2), spec(0), spec(1)]);
+        let open = |slots, allow, named| super::one_shot_open_slots(slots, allow, named);
+        assert_eq!(open(None, true, false), Ok(None), "pre-registered");
+        assert_eq!(open(Some(table.clone()), false, true), Ok(None), "named");
+        let no_clients = super::ClientSlotTable::new(Vec::new());
+        assert_eq!(open(Some(no_clients), false, false), Ok(None));
+        assert!(open(Some(table.clone()), false, false).is_err());
+        assert_eq!(
+            open(Some(table.clone()), true, false),
+            Ok(Some(table.clone()))
+        );
+        assert_eq!(super::open_input_counts(&table), Ok((2, 3)));
     }
 
     #[test]

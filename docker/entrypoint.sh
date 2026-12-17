@@ -231,6 +231,11 @@ build_command() {
         cmd="${cmd} --rpc-bind ${STOFFEL_RPC_ADDR}"
     fi
 
+    # Let anyone who can reach the coordinator take the client slots of an open execution.
+    if [ "${STOFFEL_ALLOW_OPEN_ADMISSION:-}" = "true" ]; then
+        cmd="${cmd} --allow-open-admission"
+    fi
+
     if [ -n "${STOFFEL_EXPECTED_CLIENTS:-}" ]; then
         cmd="${cmd} --expected-clients ${STOFFEL_EXPECTED_CLIENTS}"
     fi
