@@ -6283,12 +6283,11 @@ impl PreparedNodeExecution for StandingPreparedExecution {
             _ = self.context.cancellation.cancelled() => Err("execution cancelled".to_owned()),
             result = self.handler.execute_inner(
                 &self.admission,
-                &self.reservoir.program,
+                &self.reservoir,
                 &self.context,
                 execution_inbox,
                 &self.execution_tasks,
                 preprocessing_bundle,
-                self.reservoir.execution_plan,
             ) => result,
         }
     }
@@ -7316,13 +7315,13 @@ impl StandingRunnerExecutionHandler {
     async fn execute_inner(
         &self,
         admission: &ResolvedStandingExecutionAdmissionV1,
-        program: &StandingProgram,
+        reservoir: &StandingReservoirState,
         context: &NodeExecutionContext,
         mut execution_inbox: ExecutionInbox,
         execution_tasks: &ExecutionTaskGroup,
         preprocessing_bundle: OwnedPreprocBundle,
-        preprocessing_plan: PlannedPreprocessing,
     ) -> Result<VmCooperativeExecutionMetrics, String> {
+        let program = &reservoir.program;
         let mut vm = load_standing_vm(
             &program.bytes,
             self.local_store
@@ -7386,7 +7385,10 @@ impl StandingRunnerExecutionHandler {
             preprocessing_demand: program.client_io_manifest.preprocessing_demand,
             program_hash: preproc_program_id,
             preproc_store: Some(Arc::clone(&self.preproc_store)),
-            preprocessing: PartyPreprocessing::Execution(preprocessing_plan, preprocessing_bundle),
+            preprocessing: PartyPreprocessing::Execution(
+                reservoir.execution_plan,
+                preprocessing_bundle,
+            ),
             execution_tasks: Some(execution_tasks),
         });
         let metrics = match program.backend {
