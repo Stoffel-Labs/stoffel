@@ -2302,15 +2302,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("party.sh");
-        let pid_path = temp.path().join("pid");
-        let args_path = temp.path().join("args");
+        let snapshot = temp.path().join("party.ready");
+        // Each party starts the same script. Publish a single complete record
+        // by rename so a reader cannot observe a truncated PID or mixed argv.
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' $$ > '{}'\nexec sleep 30\n",
-                args_path.display(),
-                pid_path.display(),
-            ),
+            r#"#!/bin/sh
+set -e
+dir=${0%/*}
+printf '%s\n' "$$" "$@" > "$dir/party.$$"
+mv -f "$dir/party.$$" "$dir/party.ready"
+exec sleep 30
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2318,14 +2321,15 @@ mod tests {
         runner.runner_path = script;
         let run = tokio::spawn(runner.run());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !pid_path.exists() {
+            while !snapshot.exists() {
                 tokio::time::sleep(READINESS_POLL_INTERVAL).await;
             }
         })
         .await
         .unwrap();
-        let pid: i32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
-        let args = std::fs::read_to_string(&args_path).unwrap();
+        let record = std::fs::read_to_string(snapshot).unwrap();
+        let (pid, args) = record.split_once('\n').unwrap();
+        let pid: i32 = pid.parse().unwrap();
         let coordinator = args
             .lines()
             .collect::<Vec<_>>()
