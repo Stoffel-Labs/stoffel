@@ -168,6 +168,7 @@ services:
     volumes:
       - standing-storage-catalog:/var/lib/stoffel/catalog
       - ./ids/server_key.der:/app/ids/server_key.der:ro
+      - ./ids/operator/cert.crt:/app/ids/operator/cert.crt:ro
 
   operator:
     <<: *operator
