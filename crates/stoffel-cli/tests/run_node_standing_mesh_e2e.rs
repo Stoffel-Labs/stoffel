@@ -8,7 +8,8 @@ use stoffel::node::{
 };
 use stoffel_mpc_coordinator_off_chain::ExecutionRequest;
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, UnixSeconds,
+    self_signed_certs, AdmissionPolicy, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines,
+    UnixSeconds,
 };
 use stoffel_vm_types::compiled_binary::MpcBackend;
 
@@ -228,7 +229,7 @@ async fn open_admission_runs_clients_the_mesh_has_never_seen() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts a real standing mesh of stoffel run-node processes"]
-async fn open_admission_admits_run_node_clients_with_fresh_identities() {
+async fn open_admission_admits_run_node_clients_with_self_signed_certificates() {
     let temporary = tempfile::tempdir().unwrap();
     let layout = StandingMeshLayout::new(temporary.path());
     let compiled = compile(VOTING, MpcBackend::HoneyBadger);
@@ -267,7 +268,7 @@ async fn open_admission_admits_run_node_clients_with_fresh_identities() {
         .await
         .expect("admit an open voting execution");
 
-    // Three voters without any certificate. Two take whichever seat is free; one asks for
+    // Three voters with certificates the mesh has never seen. Two take whichever seat is free; one asks for
     // seat 2.
     let servers = info
         .node_rpc
@@ -275,10 +276,16 @@ async fn open_admission_admits_run_node_clients_with_fresh_identities() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let voters = [(1, None), (0, None), (1, Some(2))].map(|(vote, seat): (u8, Option<u8>)| {
+    let voters = [("a", 1, None), ("b", 0, None), ("c", 1, Some(2))];
+    let voters = voters.map(|(name, vote, seat): (&str, u8, Option<u8>)| {
+        let identity = self_signed_certs::client_cert();
+        let cert_path = temporary.path().join(format!("{name}.crt"));
+        let key_path = temporary.path().join(format!("{name}.der"));
+        std::fs::write(&cert_path, identity.cert.der()).unwrap();
+        std::fs::write(&key_path, identity.signing_key.serialize_der()).unwrap();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stoffel"));
         command
-            .args(["run-node", "--client", "--open", "--program"])
+            .args(["run-node", "--client", "--program"])
             .arg(&program_path)
             .args(["--servers", &servers])
             .args(["--n-parties", &PARTIES.to_string()])
@@ -287,10 +294,15 @@ async fn open_admission_admits_run_node_clients_with_fresh_identities() {
             .arg("--coord-cert")
             .arg(layout.coordinator_cert_path())
             .args(["--execution-id", &execution_id.to_string()])
+            .arg("--cert")
+            .arg(&cert_path)
+            .arg("--key")
+            .arg(&key_path)
             .args(["--inputs", &vote.to_string()]);
-        if let Some(seat) = seat {
-            command.args(["--client-slot", &seat.to_string()]);
-        }
+        match seat {
+            Some(seat) => command.args(["--client-slot", &seat.to_string()]),
+            None => command.args(["--client-slot", "0-1"]),
+        };
         tokio::task::spawn_blocking(move || command.output().expect("run stoffel run-node"))
     });
     for voter in voters {

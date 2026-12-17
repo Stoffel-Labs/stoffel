@@ -243,7 +243,7 @@ networking repos. A coordinator context must be at version 0.3.0, which the
 workspace requires:
 
 ```sh
-STOFFEL_COORDINATOR_CONTEXT='https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#28993c3f384668492f7c93ce1677422388c676b5'
+STOFFEL_COORDINATOR_CONTEXT='https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7'
 STOFFEL_NETWORK_CONTEXT='https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1'
 ```
 

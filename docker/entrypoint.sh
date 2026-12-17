@@ -52,7 +52,7 @@ echo "=========================================="
 echo "Role: ${STOFFEL_ROLE}"
     if [ "${STOFFEL_ROLE}" = "client" ]; then
         echo "Inputs: ${STOFFEL_INPUTS}"
-        echo "Manifest Slot: ${STOFFEL_CLIENT_SLOT:-auto}"
+        echo "Manifest Slot: ${STOFFEL_CLIENT_SLOT:-not set}"
         echo "Servers: ${STOFFEL_SERVERS}"
 else
     echo "Party ID: ${STOFFEL_PARTY_ID}"

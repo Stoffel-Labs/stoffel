@@ -32,10 +32,10 @@ use stoffel_mpc_coordinator_off_chain::{
 use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
 use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotSpec,
-    ClientSlotTable, Coordinator, CoordinatorError, ExecutionId as CoordinatorExecutionId,
-    NodeRPCError, NodeRoster, OutputRights, PinError, RosterDigest, Round, ServerPin, ShareBound,
-    SpkiDer,
+    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotRange,
+    ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
+    ExecutionId as CoordinatorExecutionId, NodeRPCError, NodeRoster, OutputRights, PinError,
+    RosterDigest, Round, ServerPin, ShareBound, SpkiDer, MAX_CLIENT_SLOTS,
 };
 use stoffel_vm::core_vm::{VirtualMachine, VmCooperativeExecutionMetrics};
 use stoffel_vm::net::curve::{
@@ -117,33 +117,34 @@ where
         .await
 }
 
-/// The association this client asks for.
-///
-/// `None` lets the coordinator bind the lowest free slot, which is what an
-/// open-admission execution does for a client that was unknown when the
-/// deployment was built.
-/// Checks the identity flags of a client. `--open` joins an open execution, which admits any
-/// identity, so there `--cert` and `--key` are optional.
-fn validate_client_identity_flags(open: bool, has_cert: bool, has_key: bool) -> Result<(), String> {
-    match (open, has_cert, has_key) {
-        (_, true, true) | (true, false, false) => Ok(()),
-        (true, _, _) => Err("--open takes --cert and --key together, or neither".to_owned()),
-        (false, _, _) => Err(
-            "client mode requires --cert and --key; only a client of an open execution (--open) may run without"
-                .to_owned(),
-        ),
+/// Parses `--client-slot`: one slot, which is a range of one, or `<first>-<last>`.
+fn parse_client_slots(value: &str) -> Result<ClientSlotRange, String> {
+    let invalid = || {
+        format!("invalid --client-slot '{value}'; expected a slot, e.g. 3, or a range, e.g. 1-5")
+    };
+    let (first, last) = value.split_once('-').unwrap_or((value, value));
+    let slot = |slot: &str| slot.trim().parse().map(ClientIndex).map_err(|_| invalid());
+    let slots = ClientSlotRange {
+        first: slot(first)?,
+        last: slot(last)?,
+    };
+    if slots.first > slots.last {
+        return Err(invalid());
     }
+    Ok(slots)
 }
 
-fn client_association_request(client_slot: Option<u64>) -> AssociationRequest {
-    let slot = client_slot.map(|slot| {
-        let index = u32::try_from(slot).unwrap_or_else(|_| {
-            eprintln!("Error: client slot {slot} exceeds the coordinator's slot index width");
-            exit(2);
-        });
-        ClientIndex(index)
-    });
-    AssociationRequest { slot }
+/// Which part of taking part in an execution one client run does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientRun {
+    /// Joins in one of `slots` and submits the inputs, if any.
+    Join {
+        slots: ClientSlotRange,
+        /// Whether to wait for the outputs, if any; not with `--submit-only`.
+        wait_for_outputs: bool,
+    },
+    /// `--outputs-only`: fetches the outputs for the slot this client already has.
+    FetchOutputs,
 }
 
 /// One client's sealed output shares, addressed by its certificate identity.
@@ -191,17 +192,16 @@ fn retain_output_entitled_submissions<T>(
 /// identical request with the same admission.
 async fn associate_coordinator_client<F, S>(
     coord: &mut OffChainCoordinatorClient<F, S>,
-    request: AssociationRequest,
+    slots: ClientSlotRange,
     input_count: usize,
-    output_count: usize,
+    output_count: impl Fn(u32) -> usize,
 ) -> (u32, Vec<u64>)
 where
     F: FftField,
     S: ShareBound<F>,
 {
-    let picks_slot = request.slot.is_none();
     let admission = coord
-        .associate_client(request)
+        .associate_client(AssociationRequest { slots })
         .await
         .unwrap_or_else(|error| {
             eprintln!("Failed to associate with the coordinator: {error}");
@@ -219,13 +219,14 @@ where
         );
         exit(2);
     }
-    // Without a requested slot the coordinator picks one, which need not be the
-    // one whose outputs this client was set up to read.
+    // The coordinator picks one slot of a range, and its program need not be the
+    // one this client read the slot's outputs from.
     let admitted_outputs = match admission.output_rights {
         OutputRights::Receive { output_count } => output_count.get(),
         OutputRights::None => 0,
     };
-    if picks_slot && admitted_outputs != output_count as u64 {
+    let output_count = output_count(admission.client_index.0);
+    if slots.first != slots.last && admitted_outputs != output_count as u64 {
         eprintln!(
             "Error: the coordinator admitted client slot {} for {admitted_outputs} output(s), and this client expects {output_count}",
             admission.client_index.0
@@ -233,6 +234,53 @@ where
         exit(2);
     }
     (admission.client_index.0, reserved_indices)
+}
+
+/// Fetches this client's outputs, `--outputs-only`. Returns its slot and the outputs.
+///
+/// The coordinator knows the slot from the client's certificate. The client
+/// must not associate here: that would take a free slot of an open execution if
+/// it has none. `expected_outputs` is how many the program gives a slot, where
+/// known.
+async fn fetch_client_outputs<F, S>(
+    coord: &mut OffChainCoordinatorClient<F, S>,
+    expected_outputs: impl Fn(u32) -> Option<usize>,
+) -> (u32, Vec<S::ValueType>)
+where
+    F: FftField,
+    S: ShareBound<F>,
+{
+    let fail = |error: CoordinatorError| -> ! {
+        eprintln!("Failed to fetch the outputs: {error}");
+        exit(13);
+    };
+    let admission = coord
+        .load_client_admission()
+        .await
+        .unwrap_or_else(|error| fail(error));
+    let client_slot = admission.client_index.0;
+    let OutputRights::Receive { output_count } = admission.output_rights else {
+        eprintln!("Error: client slot {client_slot} has no outputs");
+        exit(2);
+    };
+    if let Some(expected) =
+        expected_outputs(client_slot).filter(|expected| *expected as u64 != output_count.get())
+    {
+        eprintln!(
+            "Error: the coordinator admitted client slot {client_slot} for {output_count} output(s), and this client expects {expected}"
+        );
+        exit(2);
+    }
+    eprintln!("[client slot {client_slot}] waiting for the outputs");
+    coord
+        .wait_for_round(Round::OutputDistribution)
+        .await
+        .unwrap_or_else(|error| fail(error));
+    let outputs = coord
+        .obtain_outputs()
+        .await
+        .unwrap_or_else(|error| fail(error));
+    (client_slot, outputs)
 }
 
 async fn send_output_shares_bounded<F, S>(
@@ -2077,23 +2125,89 @@ fn spawn_client_connection_accept_loop(
 #[derive(Debug, Clone)]
 enum CoordinatorOutputFormat {
     FieldInteger,
-    FixedPoint { fractional_bits: usize },
-    Manifest(Vec<ShareType>),
+    FixedPoint {
+        fractional_bits: usize,
+    },
+    /// The output types of every slot the client may be given.
+    Manifest(BTreeMap<u32, Vec<ShareType>>),
 }
 
-#[derive(Debug, Clone)]
-struct ClientManifestSemantics {
-    client_slot: u64,
+impl CoordinatorOutputFormat {
+    /// How many outputs the program gives `client_slot`, if it was read from the program.
+    fn output_count(&self, client_slot: u32) -> Option<usize> {
+        match self {
+            Self::Manifest(slots) => Some(slots.get(&client_slot).map_or(0, Vec::len)),
+            Self::FieldInteger | Self::FixedPoint { .. } => None,
+        }
+    }
+}
+
+/// What the program says about the slots a client may be given.
+#[derive(Debug)]
+struct ClientSlotSemantics {
+    /// The same for every slot; none if they are output-only.
     inputs: Vec<ShareType>,
-    outputs: Vec<ShareType>,
+    /// Each slot's own.
+    outputs: BTreeMap<u32, Vec<ShareType>>,
 }
 
-fn load_client_manifest_semantics(
-    program_path: &Path,
-    requested_slot: Option<u64>,
-    input_count: usize,
-    requested_output_count: Option<usize>,
-) -> Result<ClientManifestSemantics, String> {
+fn client_slot_semantics(
+    manifest: &ClientIoManifest,
+    slots: ClientSlotRange,
+) -> Result<ClientSlotSemantics, String> {
+    if slots.last.0 >= MAX_CLIENT_SLOTS {
+        return Err(format!(
+            "client slot {slots} is out of range; a program has at most {MAX_CLIENT_SLOTS}"
+        ));
+    }
+    let mut inputs: Option<&[ShareType]> = None;
+    let mut outputs = BTreeMap::new();
+    for slot in slots.first.0..=slots.last.0 {
+        let (slot_inputs, slot_outputs) = client_manifest_semantics_for_slot(manifest, slot.into())
+            .ok_or_else(|| {
+                format!(
+                    "client slot {slot} is absent from the program; available slots: {}",
+                    manifest_client_slots(manifest)
+                )
+            })?;
+        // The inputs are given before the coordinator picks the slot.
+        let expected = *inputs.get_or_insert(slot_inputs);
+        if expected != slot_inputs {
+            return Err(format!(
+                "client slots {} and {slot} do not take the same inputs ({} and {}), so one client cannot ask for the range {slots}",
+                slots.first,
+                describe_input_types(expected),
+                describe_input_types(slot_inputs)
+            ));
+        }
+        outputs.insert(slot, slot_outputs.to_vec());
+    }
+    Ok(ClientSlotSemantics {
+        inputs: inputs.unwrap_or_default().to_vec(),
+        outputs,
+    })
+}
+
+/// The output types the program gives each slot that has any.
+fn manifest_client_outputs(manifest: &ClientIoManifest) -> BTreeMap<u32, Vec<ShareType>> {
+    manifest
+        .clients
+        .iter()
+        .filter_map(|client| {
+            let slot = u32::try_from(client.client_slot).ok()?;
+            Some((slot, client.outputs.clone()))
+        })
+        .collect()
+}
+
+fn describe_input_types(types: &[ShareType]) -> String {
+    if types.is_empty() {
+        return "none".to_owned();
+    }
+    format!("{} of {types:?}", types.len())
+}
+
+fn load_client_program(program_path: &Path) -> Result<CompiledBinary, String> {
     let file = File::open(program_path).map_err(|error| {
         format!(
             "failed to open client program '{}': {error}",
@@ -2107,116 +2221,19 @@ fn load_client_manifest_semantics(
         )
     })?;
     let manifest = &binary.client_io_manifest;
-    let clients = &manifest.clients;
-    if clients.is_empty() && manifest.dynamic_client_inputs.is_empty() {
+    if manifest.clients.is_empty() && manifest.dynamic_client_inputs.is_empty() {
         return Err(format!(
             "program '{}' has no client-I/O manifest",
             program_path.display()
         ));
     }
-
-    let (client_slot, inputs, outputs) = match requested_slot {
-        Some(slot) => client_manifest_semantics_for_slot(manifest, slot).ok_or_else(|| {
-            let available = manifest_client_slots(manifest);
-            format!(
-                "client slot {slot} is absent from program '{}'; available slots: {available}",
-                program_path.display()
-            )
-        })?,
-        None => {
-            let mut candidates = clients
-                .iter()
-                .filter(|schema| {
-                    schema.inputs.len() == input_count
-                        && requested_output_count.is_none_or(|count| schema.outputs.len() == count)
-                })
-                .map(|schema| {
-                    (
-                        schema.client_slot,
-                        schema.inputs.as_slice(),
-                        schema.outputs.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            candidates.extend(
-                manifest
-                    .dynamic_client_inputs
-                    .iter()
-                    .filter(|schema| {
-                        schema.inputs.len() == input_count
-                            && requested_output_count.is_none_or(|count| count == 0)
-                    })
-                    .map(|schema| {
-                        (
-                            schema.first_client_slot,
-                            schema.inputs.as_slice(),
-                            &[] as &[ShareType],
-                        )
-                    }),
-            );
-            candidates.dedup_by(|left, right| left.1 == right.1 && left.2 == right.2);
-            match candidates.as_slice() {
-                [schema] => *schema,
-                [] if clients.len() == 1 => {
-                    let schema = &clients[0];
-                    (
-                        schema.client_slot,
-                        schema.inputs.as_slice(),
-                        schema.outputs.as_slice(),
-                    )
-                }
-                [] => {
-                    return Err(format!(
-                        "no client schema in '{}' matches {input_count} input(s){}; pass --client-slot <slot>",
-                        program_path.display(),
-                        requested_output_count
-                            .map(|count| format!(" and {count} output(s)"))
-                            .unwrap_or_default()
-                    ));
-                }
-                _ => {
-                    let slots = candidates
-                        .iter()
-                        .map(|(slot, _, _)| slot.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "client schema is ambiguous in '{}'; matching slots are {slots}. Pass --client-slot <slot>",
-                        program_path.display()
-                    ));
-                }
-            }
-        }
-    };
-
-    if inputs.len() != input_count {
-        return Err(format!(
-            "client slot {} expects {} input value(s) from the program manifest, got {input_count}",
-            client_slot,
-            inputs.len()
-        ));
-    }
-    if let Some(output_count) = requested_output_count {
-        if outputs.len() != output_count {
-            return Err(format!(
-                "client slot {} expects {} output value(s) from the program manifest, but --outputs requested {output_count}",
-                client_slot,
-                outputs.len()
-            ));
-        }
-    }
-
-    Ok(ClientManifestSemantics {
-        client_slot,
-        inputs: inputs.to_vec(),
-        outputs: outputs.to_vec(),
-    })
+    Ok(binary)
 }
 
 fn client_manifest_semantics_for_slot(
     manifest: &ClientIoManifest,
     client_slot: u64,
-) -> Option<(u64, &[ShareType], &[ShareType])> {
+) -> Option<(&[ShareType], &[ShareType])> {
     let concrete = manifest
         .clients
         .iter()
@@ -2225,7 +2242,7 @@ fn client_manifest_semantics_for_slot(
     let outputs = concrete
         .map(|schema| schema.outputs.as_slice())
         .unwrap_or(&[]);
-    Some((client_slot, inputs, outputs))
+    Some((inputs, outputs))
 }
 
 fn manifest_client_slots(manifest: &ClientIoManifest) -> String {
@@ -2371,7 +2388,11 @@ fn render_fixed_point_i64(scaled: i64, fractional_bits: usize) -> Option<String>
         format!("{whole}.{fractional}")
     })
 }
-fn format_coordinator_outputs<F>(outputs: &[F], output_format: &CoordinatorOutputFormat) -> String
+fn format_coordinator_outputs<F>(
+    outputs: &[F],
+    output_format: &CoordinatorOutputFormat,
+    client_slot: u32,
+) -> String
 where
     F: PrimeField + Copy + PartialEq + std::fmt::Debug,
 {
@@ -2392,8 +2413,9 @@ where
                     render_fixed_point_i64(signed, *fractional_bits)
                         .unwrap_or_else(|| format!("{output:?}"))
                 }
-                (_, CoordinatorOutputFormat::Manifest(output_types)) => output_types
-                    .get(index)
+                (_, CoordinatorOutputFormat::Manifest(slots)) => slots
+                    .get(&client_slot)
+                    .and_then(|output_types| output_types.get(index))
                     .and_then(|share_type| format_manifest_client_output(output, *share_type))
                     .unwrap_or_else(|| format!("{output:?}")),
                 _ => format!("{output:?}"),
@@ -3354,6 +3376,33 @@ fn validate_cli_mode_flags(as_client: bool, has_peers: bool) -> Result<(), Strin
     Ok(())
 }
 
+fn validate_client_run(
+    submit_only: bool,
+    outputs_only: bool,
+    has_inputs: bool,
+    has_slot: bool,
+) -> Result<(), String> {
+    if submit_only && outputs_only {
+        return Err(
+            "--submit-only and --outputs-only exclude each other; leave both out to submit the inputs and wait for the outputs".to_owned(),
+        );
+    }
+    if submit_only && !has_inputs {
+        return Err("--submit-only needs --inputs".to_owned());
+    }
+    if outputs_only && has_inputs {
+        return Err(
+            "--outputs-only takes no --inputs: they were submitted by an earlier run".to_owned(),
+        );
+    }
+    if outputs_only && has_slot {
+        return Err(
+            "--outputs-only takes no --client-slot: it fetches the outputs for the slot this client already has".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_client_server_count(n_parties: usize, server_count: usize) -> Result<(), String> {
     if server_count == n_parties {
         Ok(())
@@ -3931,7 +3980,7 @@ struct AvssOffchainCoordinatorClientArgs {
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
-    coordinator_client_slot: Option<u64>,
+    client_run: ClientRun,
 }
 async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     args: AvssOffchainCoordinatorClientArgs,
@@ -3949,7 +3998,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         coord_addr,
         cert_der,
         key_der,
-        coordinator_client_slot,
+        client_run,
     } = args;
 
     rustls::crypto::ring::default_provider()
@@ -3960,8 +4009,12 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         .as_deref()
         .map(parse_inputs_as_field::<F>)
         .unwrap_or_default();
-    let output_len = client_outputs.unwrap_or(input_values.len());
-    let association = client_association_request(coordinator_client_slot);
+    let output_count = |client_slot| {
+        output_format
+            .output_count(client_slot)
+            .or(client_outputs)
+            .unwrap_or(input_values.len())
+    };
 
     let mut coord: AvssOffChainCoordinator<F, G> =
         AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
@@ -3979,13 +4032,34 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
             eprintln!("Failed to connect to AVSS off-chain coordinator: {error}");
             exit(13);
         });
+    let ClientRun::Join {
+        slots: coordinator_client_slots,
+        wait_for_outputs,
+    } = client_run
+    else {
+        let (client_slot, outputs) = fetch_client_outputs(&mut coord, |client_slot| {
+            output_format.output_count(client_slot).or(client_outputs)
+        })
+        .await;
+        println!(
+            "outputs: {}",
+            format_coordinator_outputs(&outputs, &output_format, client_slot)
+        );
+        return;
+    };
     let (client_slot, reserved_indices) = associate_coordinator_client(
         &mut coord,
-        association.clone(),
+        coordinator_client_slots,
         input_values.len(),
-        output_len,
+        output_count,
     )
     .await;
+    let has_outputs = output_count(client_slot) > 0;
+    let output_len = if wait_for_outputs {
+        output_count(client_slot)
+    } else {
+        0
+    };
     // jsonrpsee multiplexes requests on one WebSocket. Starting a long-lived
     // subscription concurrently with the input RPC on that same connection
     // can make subscription acceptance wait behind the submission response
@@ -4008,7 +4082,14 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
                 eprintln!("Failed to connect AVSS output subscription: {error}");
                 exit(13);
             });
-        associate_coordinator_client(&mut eager, association, input_values.len(), output_len).await;
+        // The coordinator answers the same request with the same slot.
+        associate_coordinator_client(
+            &mut eager,
+            coordinator_client_slots,
+            input_values.len(),
+            output_count,
+        )
+        .await;
         Some(eager)
     } else {
         None
@@ -4021,7 +4102,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         let outputs = coord.obtain_outputs().await.unwrap();
         println!(
             "outputs: {}",
-            format_coordinator_outputs(&outputs, &output_format)
+            format_coordinator_outputs(&outputs, &output_format, client_slot)
         );
         return;
     }
@@ -4098,7 +4179,15 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         }
     }
     if output_len == 0 {
-        eprintln!("[client slot {client_slot}] input submission complete; no outputs requested");
+        if has_outputs {
+            eprintln!(
+                "[client slot {client_slot}] input submission complete; fetch the outputs with --outputs-only"
+            );
+        } else {
+            eprintln!(
+                "[client slot {client_slot}] input submission complete; no outputs requested"
+            );
+        }
         return;
     }
 
@@ -4115,7 +4204,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     };
     println!(
         "outputs: {}",
-        format_coordinator_outputs(&outputs, &output_format)
+        format_coordinator_outputs(&outputs, &output_format, client_slot)
     );
 }
 async fn run_avss_offchain_coordinator_client(args: AvssOffchainCoordinatorClientArgs) {
@@ -4136,7 +4225,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
-    coordinator_client_slot: Option<u64>,
+    client_run: ClientRun,
 ) where
     F: SupportedMpcField,
 {
@@ -4148,8 +4237,12 @@ async fn run_hb_coordinator_client_for_field<F>(
         .as_deref()
         .map(parse_inputs_as_field::<F>)
         .unwrap_or_default();
-    let output_len = client_outputs.unwrap_or(input_values.len());
-    let association = client_association_request(coordinator_client_slot);
+    let output_count = |client_slot| {
+        output_format
+            .output_count(client_slot)
+            .or(client_outputs)
+            .unwrap_or(input_values.len())
+    };
 
     // A client has exactly one way to reach its nodes: the coordinator it
     // pinned. `coord_addr` is that endpoint, not an option to fall back from.
@@ -4170,13 +4263,34 @@ async fn run_hb_coordinator_client_for_field<F>(
             eprintln!("Failed to connect to off-chain coordinator: {error}");
             exit(13);
         });
+    let ClientRun::Join {
+        slots: coordinator_client_slots,
+        wait_for_outputs,
+    } = client_run
+    else {
+        let (client_slot, outputs) = fetch_client_outputs(&mut coord, |client_slot| {
+            output_format.output_count(client_slot).or(client_outputs)
+        })
+        .await;
+        println!(
+            "outputs: {}",
+            format_coordinator_outputs(&outputs, &output_format, client_slot)
+        );
+        return;
+    };
     let (client_slot, reserved_indices) = associate_coordinator_client(
         &mut coord,
-        association.clone(),
+        coordinator_client_slots,
         input_values.len(),
-        output_len,
+        output_count,
     )
     .await;
+    let has_outputs = output_count(client_slot) > 0;
+    let output_len = if wait_for_outputs {
+        output_count(client_slot)
+    } else {
+        0
+    };
     // Keep the long-lived output subscription off the WebSocket carrying the
     // input submission. Otherwise subscription acceptance can hold the
     // coordinator execution lock while its handshake waits behind the input
@@ -4198,7 +4312,14 @@ async fn run_hb_coordinator_client_for_field<F>(
                 eprintln!("Failed to connect output subscription: {error}");
                 exit(13);
             });
-        associate_coordinator_client(&mut eager, association, input_values.len(), output_len).await;
+        // The coordinator answers the same request with the same slot.
+        associate_coordinator_client(
+            &mut eager,
+            coordinator_client_slots,
+            input_values.len(),
+            output_count,
+        )
+        .await;
         Some(eager)
     } else {
         None
@@ -4211,7 +4332,7 @@ async fn run_hb_coordinator_client_for_field<F>(
         let outputs = coord.obtain_outputs().await.unwrap();
         println!(
             "outputs: {}",
-            format_coordinator_outputs(&outputs, &output_format)
+            format_coordinator_outputs(&outputs, &output_format, client_slot)
         );
         return;
     }
@@ -4288,7 +4409,15 @@ async fn run_hb_coordinator_client_for_field<F>(
         }
     }
     if output_len == 0 {
-        eprintln!("[client slot {client_slot}] input submission complete; no outputs requested");
+        if has_outputs {
+            eprintln!(
+                "[client slot {client_slot}] input submission complete; fetch the outputs with --outputs-only"
+            );
+        } else {
+            eprintln!(
+                "[client slot {client_slot}] input submission complete; no outputs requested"
+            );
+        }
         return;
     }
 
@@ -4306,7 +4435,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     };
     println!(
         "outputs: {}",
-        format_coordinator_outputs(&outputs, &output_format)
+        format_coordinator_outputs(&outputs, &output_format, client_slot)
     );
 }
 #[allow(clippy::too_many_arguments)]
@@ -4320,7 +4449,7 @@ async fn run_hb_coordinator_client(
     coord_addr: CoordinatorEndpoint,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
-    coordinator_client_slot: Option<u64>,
+    client_run: ClientRun,
 ) {
     macro_rules! run {
         ($F:ty, $G:ty) => {
@@ -4333,7 +4462,7 @@ async fn run_hb_coordinator_client(
                 coord_addr,
                 cert_der,
                 key_der,
-                coordinator_client_slot,
+                client_run,
             )
             .await
         };
@@ -7859,8 +7988,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut client_inputs: Option<String> = None;
     let mut client_outputs: Option<usize> = None;
     let mut client_program = positional_client_program;
-    let mut client_manifest_slot: Option<u64> = None;
+    let mut client_slots: Option<ClientSlotRange> = None;
     let mut raw_client_io = false;
+    let mut submit_only = false;
+    let mut outputs_only = false;
     let mut output_fixed_point_fractional_bits: Option<usize> = None;
     let mut expected_client_count: Option<usize> = None;
     let mut client_input_count: usize = 1;
@@ -7878,7 +8009,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut roster_expectations = RosterExpectations::default();
     let mut key_der: Option<Vec<u8>> = None;
     let mut cert_der: Option<Vec<u8>> = None;
-    let mut open_admission = false;
     // Kept beside the bytes so a roster refusal can name the file the operator
     // passed rather than the DER it parsed to.
     let mut cert_path_arg: Option<String> = None;
@@ -7906,8 +8036,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             as_client = true;
         } else if arg == "--raw-client-io" {
             raw_client_io = true;
-        } else if arg == "--open" {
-            open_admission = true;
+        } else if arg == "--submit-only" {
+            submit_only = true;
+        } else if arg == "--outputs-only" {
+            outputs_only = true;
         } else if arg == "--one-off" {
             one_off = true;
         } else if let Some(_rest) = arg.strip_prefix("--bind") {
@@ -7957,12 +8089,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mesh_join_requested = is_flag_present(&raw_args, "--peers");
 
     exit_on_cli_configuration_error(validate_cli_mode_flags(as_client, mesh_join_requested));
-    if open_admission && !as_client {
-        exit_on_cli_configuration_error(Err(
-            "--open is a client mode flag; pass it with --client".to_owned()
-        ));
-    }
-
     if as_client {
         // A client is given its node set, and the certificates it pins to
         // reach that node set, by the coordinator it pinned — so
@@ -7975,6 +8101,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     "a positional program or --program (or explicit --raw-client-io)",
                     client_program.is_some() || raw_client_io,
                 ),
+                (
+                    "--client-slot",
+                    outputs_only || is_flag_present(&raw_args, "--client-slot"),
+                ),
                 ("--n-parties", is_flag_present(&raw_args, "--n-parties")),
                 ("--servers", is_flag_present(&raw_args, "--servers")),
                 (
@@ -7985,12 +8115,9 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     "--off-chain-coord",
                     is_flag_present(&raw_args, "--off-chain-coord"),
                 ),
+                ("--cert", is_flag_present(&raw_args, "--cert")),
+                ("--key", is_flag_present(&raw_args, "--key")),
             ],
-        ));
-        exit_on_cli_configuration_error(validate_client_identity_flags(
-            open_admission,
-            is_flag_present(&raw_args, "--cert"),
-            is_flag_present(&raw_args, "--key"),
         ));
         exit_on_cli_configuration_error(validate_forbidden_cli_parameters(
             "client mode",
@@ -8060,6 +8187,8 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 ("--program", is_flag_present(&raw_args, "--program")),
                 ("--client-slot", is_flag_present(&raw_args, "--client-slot")),
                 ("--raw-client-io", raw_client_io),
+                ("--submit-only", submit_only),
+                ("--outputs-only", outputs_only),
                 (
                     "--client-transport-servers",
                     is_flag_present(&raw_args, "--client-transport-servers"),
@@ -8119,9 +8248,11 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 }
             }
             "--client-slot" => {
-                if let Some(v) = args_iter.next() {
-                    client_manifest_slot = Some(v.parse().expect("Invalid --client-slot"));
-                }
+                let value = args_iter.next().unwrap_or_default();
+                client_slots = Some(parse_client_slots(&value).unwrap_or_else(|error| {
+                    eprintln!("Error: {error}");
+                    exit(2);
+                }));
             }
             "--output-fixed-point-fractional-bits" => {
                 if let Some(v) = args_iter.next() {
@@ -8343,11 +8474,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             n_parties.expect("client requirements checked above"),
             server_addrs.len(),
         ));
-        if raw_client_io && client_manifest_slot.is_some() {
-            exit_on_cli_configuration_error(Err(
-                "--client-slot cannot be combined with --raw-client-io".to_owned(),
-            ));
-        }
     } else if mesh_join_requested {
         exit_on_cli_configuration_error(validate_required_cli_parameters(
             "party mode",
@@ -8399,62 +8525,77 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
 
     // Client mode: connect to MPC servers and provide inputs
     if as_client {
-        if open_admission && cert_der.is_none() {
-            // An open execution admits any identity, so a client without one
-            // gets a fresh self-signed certificate that lives only for this run.
-            let identity = stoffel_mpc_coordinator_shared::self_signed_certs::client_cert();
-            cert_der = Some(identity.cert.der().to_vec());
-            key_der = Some(identity.signing_key.serialize_der());
-            eprintln!("[client] --open: using a freshly generated client identity");
-        }
-        if client_manifest_slot.is_some() && client_program.is_none() {
-            eprintln!(
-                "Error: --client-slot requires a positional program or --program <compiled.stflb>"
-            );
-            exit(2);
-        }
+        exit_on_cli_configuration_error(validate_client_run(
+            submit_only,
+            outputs_only,
+            client_inputs.is_some(),
+            client_slots.is_some(),
+        ));
+        let client_run = if outputs_only {
+            ClientRun::FetchOutputs
+        } else {
+            ClientRun::Join {
+                slots: client_slots.expect("--client-slot checked above"),
+                wait_for_outputs: !submit_only,
+            }
+        };
+        // Raw I/O reads no program: the coordinator's answer has to match the
+        // given input count.
         if let Some(program_path) = client_program.as_deref().filter(|_| !raw_client_io) {
-            let semantics = load_client_manifest_semantics(
-                program_path,
-                client_manifest_slot,
-                semantic_client_input_count(client_inputs.as_deref()),
-                client_outputs,
-            )
-            .unwrap_or_else(|error| {
+            let binary = load_client_program(program_path).unwrap_or_else(|error| {
                 eprintln!("Error: {error}");
                 exit(2);
             });
-            client_inputs =
-                encode_manifest_client_inputs(client_inputs.as_deref(), &semantics.inputs)
-                    .unwrap_or_else(|error| {
-                        eprintln!("Error: {error}");
-                        exit(2);
-                    });
-            client_outputs = Some(semantics.outputs.len());
-            coordinator_output_format = CoordinatorOutputFormat::Manifest(semantics.outputs);
-            // The coordinator binds the slot and answers with the input range,
-            // so the manifest resolution only has to agree on which slot this
-            // client is asking for. A client of an open execution that asks for
-            // none takes whichever slot is free: the manifest's unambiguous
-            // schema then describes every slot it could get.
-            let takes_any_slot = open_admission && client_manifest_slot.is_none();
-            if !takes_any_slot {
-                client_manifest_slot = Some(semantics.client_slot);
-            }
-            eprintln!(
-                "[client] using semantic client I/O from {} for {}",
-                program_path.display(),
-                if takes_any_slot {
-                    "any free client slot".to_owned()
-                } else {
-                    format!("manifest slot {}", semantics.client_slot)
+            match client_run {
+                // The coordinator says which slot it is.
+                ClientRun::FetchOutputs => {
+                    coordinator_output_format = CoordinatorOutputFormat::Manifest(
+                        manifest_client_outputs(&binary.client_io_manifest),
+                    );
                 }
-            );
+                ClientRun::Join { slots, .. } => {
+                    let semantics = client_slot_semantics(&binary.client_io_manifest, slots)
+                        .unwrap_or_else(|error| {
+                            eprintln!("Error: {error}");
+                            exit(2);
+                        });
+                    if let Some(requested) = client_outputs {
+                        if let Some((slot, outputs)) = semantics
+                            .outputs
+                            .iter()
+                            .find(|(_, outputs)| outputs.len() != requested)
+                        {
+                            eprintln!(
+                                "Error: client slot {slot} expects {} output value(s) from the program manifest, but --outputs requested {requested}",
+                                outputs.len()
+                            );
+                            exit(2);
+                        }
+                    }
+                    if submit_only && semantics.inputs.is_empty() {
+                        eprintln!("Error: --submit-only: client slot {slots} takes no inputs");
+                        exit(2);
+                    }
+                    client_inputs =
+                        encode_manifest_client_inputs(client_inputs.as_deref(), &semantics.inputs)
+                            .unwrap_or_else(|error| {
+                                eprintln!("Error: client slot {slots}: {error}");
+                                exit(2);
+                            });
+                    client_outputs = semantics.outputs.values().map(Vec::len).max();
+                    coordinator_output_format =
+                        CoordinatorOutputFormat::Manifest(semantics.outputs);
+                    eprintln!(
+                        "[client] using semantic client I/O from {} for client slot {slots}",
+                        program_path.display()
+                    );
+                }
+            }
         }
 
         let input_count = semantic_client_input_count(client_inputs.as_deref());
         let output_count = client_outputs.unwrap_or(input_count);
-        if input_count == 0 && output_count == 0 {
+        if !outputs_only && input_count == 0 && output_count == 0 {
             exit_on_cli_configuration_error(Err(
                 "client mode requires at least one input or requested output".to_owned(),
             ));
@@ -8507,7 +8648,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 coord_addr: client_coord_addr,
                 cert_der: cert_der.clone().expect("--cert required in client mode"),
                 key_der: key_der.clone().expect("--key required in client mode"),
-                coordinator_client_slot: client_manifest_slot,
+                client_run,
             })
             .await;
             return std::process::ExitCode::SUCCESS;
@@ -8543,7 +8684,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             client_coord_addr,
             cert_der.expect("--cert required in client mode"),
             key_der.expect("--key required in client mode"),
-            client_manifest_slot,
+            client_run,
         )
         .await;
         return std::process::ExitCode::SUCCESS;
@@ -9849,11 +9990,17 @@ Flags:
                           according to its client-I/O manifest (client mode).
                           The first positional program path has the same semantics.
                           Required in client mode unless --raw-client-io is explicit.
-  --client-slot <u64>     Manifest client slot this client asks the coordinator to
-                          bind. Inferred from the manifest when it is unambiguous
-  --open                  Join an open execution: take any free client slot unless
-                          --client-slot names one. --cert and --key are optional;
-                          without them the client uses a freshly generated identity
+  --client-slot <slots>   Client slot of the program to take (client mode): one, e.g. 3,
+                          or the lowest free one of a range, e.g. 1-5. The program
+                          fixes what a slot sends and receives. All slots of a range
+                          have to take the same inputs; their outputs may differ
+  --submit-only           Leave once the inputs are submitted, without waiting for the
+                          outputs (client mode). Submitting waits until all clients of
+                          the execution have joined
+  --outputs-only          Fetch the outputs for the slot this certificate already has,
+                          without --inputs and --client-slot (client mode). Waits for
+                          the program to finish; the coordinator keeps outputs for a
+                          limited time afterwards
   --raw-client-io         Treat --inputs and reconstructed outputs as raw field values,
                           bypassing --program semantics
   --outputs <n>           Number of output field elements to reconstruct (client mode)
@@ -9909,9 +10056,10 @@ Flags:
   -h, --help              Show this help
 
 Mode contracts:
-  Client:    --client, program (or --raw-client-io), --servers, --n-parties,
-             --execution-id, --off-chain-coord, --coord-cert, and --cert and
-             --key unless --open.
+  Client:    --client, program (or --raw-client-io), --client-slot (not with
+             --outputs-only), --servers,
+             --n-parties, --execution-id, --off-chain-coord, --coord-cert, --cert and
+             --key.
              Every client is a coordinator client: the coordinator's admission
              supplies the input indices it reserves, and the roster that
              coordinator serves supplies the node certificates its dials are
@@ -9994,13 +10142,21 @@ mod tests {
     }
 
     #[test]
-    fn only_clients_of_open_executions_may_run_without_an_identity() {
-        super::validate_client_identity_flags(true, false, false).unwrap();
-        super::validate_client_identity_flags(true, true, true).unwrap();
-        super::validate_client_identity_flags(false, true, true).unwrap();
-        assert!(super::validate_client_identity_flags(true, true, false).is_err());
-        assert!(super::validate_client_identity_flags(false, false, false).is_err());
-        assert!(!super::cli_option_takes_value("--open"));
+    fn a_client_run_submits_fetches_or_does_both() {
+        let check = super::validate_client_run;
+        assert!(check(false, false, true, true).is_ok());
+        assert!(check(false, false, false, true).is_ok());
+        assert!(check(true, false, true, true).is_ok());
+        assert!(check(false, true, false, false).is_ok());
+        assert!(check(true, true, true, true).is_err());
+        assert!(check(true, false, false, true).is_err());
+        assert!(check(false, true, true, false).is_err());
+        assert!(check(false, true, false, true).is_err());
+    }
+
+    #[test]
+    fn admission_flags_take_the_documented_values() {
+        assert!(super::cli_option_takes_value("--client-slot"));
         assert!(!super::cli_option_takes_value("--allow-open-admission"));
     }
 
@@ -10067,19 +10223,18 @@ mod tests {
     use super::{
         band_pow2, bind_admitted_client_slots, canonical_mask_reservation_runs,
         checked_client_input_total, classify_link_failure, cli_positional_arguments,
-        client_association_request, client_input_setup_plan, client_output_slot_map,
-        client_program_from_arguments, client_protocol_id, collect_bounded,
-        coordinator_execution_already_retired, decode_preprocessing_exchange,
-        encode_manifest_client_inputs, encode_preprocessing_exchange, format_coordinator_outputs,
-        format_vm_result, group_output_shares_by_client, input_client_ids_from_output_ids,
-        input_client_slot_map_from_output_ids, load_client_manifest_semantics,
-        manifest_client_input_slots, manifest_client_input_types, mpc_input_protocol_ids,
-        parse_execution_id_flag, parse_peer_hints, plan_preprocessing,
-        preprocessing_transcript_ack_if_complete, preprocessing_transcript_digest,
-        record_preprocessing_exchange_value, render_fixed_point_i64,
-        resolve_client_protocol_bindings, retain_output_entitled_submissions,
-        standing_preproc_pool_program_id, standing_reservoir_plan,
-        standing_reservoir_refill_execution_id, validate_cli_mode_flags,
+        client_input_setup_plan, client_output_slot_map, client_program_from_arguments,
+        client_protocol_id, collect_bounded, coordinator_execution_already_retired,
+        decode_preprocessing_exchange, encode_manifest_client_inputs,
+        encode_preprocessing_exchange, format_coordinator_outputs, format_vm_result,
+        group_output_shares_by_client, input_client_ids_from_output_ids,
+        input_client_slot_map_from_output_ids, manifest_client_input_slots,
+        manifest_client_input_types, mpc_input_protocol_ids, parse_execution_id_flag,
+        parse_peer_hints, plan_preprocessing, preprocessing_transcript_ack_if_complete,
+        preprocessing_transcript_digest, record_preprocessing_exchange_value,
+        render_fixed_point_i64, resolve_client_protocol_bindings,
+        retain_output_entitled_submissions, standing_preproc_pool_program_id,
+        standing_reservoir_plan, standing_reservoir_refill_execution_id, validate_cli_mode_flags,
         validate_cli_option_values, validate_client_server_count, validate_preprocessing_proposals,
         validate_required_cli_parameters, validate_reservoir_allocation_admission,
         CoordinatorOutputFormat, ExecutionTaskGroup, PreprocessingExchangeFrame,
@@ -10207,15 +10362,6 @@ mod tests {
     /// A client asks for a slot, not for an input index: the coordinator's
     /// admission is what fixes the indices it may reserve and submit. With no
     /// slot requested, an open-admission execution binds the lowest free one.
-    #[test]
-    fn client_association_asks_for_the_requested_slot_or_the_next_free_one() {
-        assert_eq!(
-            client_association_request(Some(3)).slot,
-            Some(ClientIndex(3))
-        );
-        assert_eq!(client_association_request(None).slot, None);
-    }
-
     #[test]
     fn cli_positionals_exclude_option_values() {
         let arguments = [
@@ -11006,7 +11152,7 @@ mod tests {
     fn formats_negative_field_outputs_as_signed_i64s() {
         let outputs = vec![-ark_bls12_381::Fr::from(10u64)];
         assert_eq!(
-            format_coordinator_outputs(&outputs, &CoordinatorOutputFormat::FieldInteger),
+            format_coordinator_outputs(&outputs, &CoordinatorOutputFormat::FieldInteger, 0),
             "[-10]"
         );
     }
@@ -11214,7 +11360,7 @@ mod tests {
     fn formats_positive_field_outputs_as_signed_i64s() {
         let outputs = vec![ark_bls12_381::Fr::from(10u64)];
         assert_eq!(
-            format_coordinator_outputs(&outputs, &CoordinatorOutputFormat::FieldInteger),
+            format_coordinator_outputs(&outputs, &CoordinatorOutputFormat::FieldInteger, 0),
             "[10]"
         );
     }
@@ -11231,7 +11377,8 @@ mod tests {
                 &outputs,
                 &CoordinatorOutputFormat::FixedPoint {
                     fractional_bits: 16
-                }
+                },
+                0
             ),
             "[8, 2.5]"
         );
@@ -11274,12 +11421,87 @@ mod tests {
         let mut artifact = tempfile::NamedTempFile::new().unwrap();
         binary.serialize(artifact.as_file_mut()).unwrap();
 
-        let semantics =
-            load_client_manifest_semantics(artifact.path(), Some(1), 4_096, Some(2)).unwrap();
+        let semantics = semantics_of(artifact.path(), "1").unwrap();
 
-        assert_eq!(semantics.client_slot, 1);
         assert_eq!(semantics.inputs.len(), 4_096);
-        assert_eq!(semantics.outputs.len(), 2);
+        assert_eq!(semantics.outputs[&1].len(), 2);
+    }
+
+    fn semantics_of(
+        program: &std::path::Path,
+        slots: &str,
+    ) -> Result<super::ClientSlotSemantics, String> {
+        let binary = super::load_client_program(program)?;
+        super::client_slot_semantics(
+            &binary.client_io_manifest,
+            super::parse_client_slots(slots)?,
+        )
+    }
+
+    #[test]
+    fn the_slots_of_a_range_have_to_take_the_same_inputs() {
+        let int = ShareType::secret_int(64);
+        let slot = |client_slot, inputs: usize, outputs: usize| ClientIoSchema {
+            client_slot,
+            inputs: vec![int; inputs],
+            outputs: vec![int; outputs],
+        };
+        let mut manifest = CompiledBinary::new().client_io_manifest;
+        manifest.clients = vec![
+            slot(0, 2, 0),
+            slot(1, 1, 0),
+            slot(2, 1, 3),
+            slot(3, 0, 1),
+            slot(4, 0, 2),
+        ];
+        let semantics = |manifest: &_, slots: &str| {
+            super::client_slot_semantics(manifest, super::parse_client_slots(slots).unwrap())
+        };
+        let outputs = |semantics: &super::ClientSlotSemantics| {
+            semantics
+                .outputs
+                .iter()
+                .map(|(slot, outputs)| (*slot, outputs.len()))
+                .collect::<Vec<_>>()
+        };
+
+        let one = semantics(&manifest, "0").unwrap();
+        assert_eq!((one.inputs.len(), outputs(&one)), (2, vec![(0, 0)]));
+        let senders = semantics(&manifest, "1-2").unwrap();
+        assert_eq!(senders.inputs.len(), 1);
+        assert_eq!(outputs(&senders), vec![(1, 0), (2, 3)]);
+        let receivers = semantics(&manifest, "3-4").unwrap();
+        assert_eq!(receivers.inputs.len(), 0);
+        assert_eq!(outputs(&receivers), vec![(3, 1), (4, 2)]);
+        for (slots, reason) in [
+            ("0-1", "client slots 0 and 1 do not take the same inputs"),
+            ("2-3", "client slots 2 and 3 do not take the same inputs"),
+            ("4-5", "client slot 5 is absent"),
+            ("5", "client slot 5 is absent"),
+            ("4-4000000000", "out of range"),
+        ] {
+            let error = semantics(&manifest, slots).unwrap_err();
+            assert!(error.contains(reason), "{slots}: {error}");
+        }
+
+        manifest.clients = vec![slot(0, 2, 1)];
+        manifest.dynamic_client_inputs = vec![DynamicClientInputSchema {
+            first_client_slot: 1,
+            inputs: vec![int],
+        }];
+        assert_eq!(semantics(&manifest, "1-200").unwrap().outputs.len(), 200);
+        assert!(semantics(&manifest, "0-1").is_err());
+    }
+
+    #[test]
+    fn a_client_slot_is_one_slot_or_first_to_last() {
+        for (value, expected) in [("3", (3, 3)), ("1-5", (1, 5)), ("2-2", (2, 2))] {
+            let slots = super::parse_client_slots(value).unwrap();
+            assert_eq!((slots.first.0, slots.last.0), expected);
+        }
+        for invalid in ["", "5-1", "1-", "-1", "a-b", "1-2-3", "0-4294967296"] {
+            assert!(super::parse_client_slots(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -11297,10 +11519,8 @@ mod tests {
         let mut artifact = tempfile::NamedTempFile::new().unwrap();
         binary.serialize(artifact.as_file_mut()).unwrap();
 
-        let semantics =
-            load_client_manifest_semantics(artifact.path(), Some(99), 4_096, None).unwrap();
+        let semantics = semantics_of(artifact.path(), "99").unwrap();
 
-        assert_eq!(semantics.client_slot, 99);
         assert_eq!(semantics.inputs.len(), 4_096);
         assert!(semantics
             .inputs
@@ -11320,15 +11540,21 @@ mod tests {
             ark_bls12_381::Fr::from(1u64),
             ark_bls12_381::Fr::from(255u64),
         ];
-        let format = CoordinatorOutputFormat::Manifest(vec![
-            ShareType::default_secret_fixed_point(),
-            ShareType::default_secret_fixed_point(),
-            ShareType::boolean(),
-            ShareType::secret_uint(8),
-        ]);
+        let format = CoordinatorOutputFormat::Manifest(super::BTreeMap::from([
+            (0, vec![ShareType::boolean()]),
+            (
+                2,
+                vec![
+                    ShareType::default_secret_fixed_point(),
+                    ShareType::default_secret_fixed_point(),
+                    ShareType::boolean(),
+                    ShareType::secret_uint(8),
+                ],
+            ),
+        ]));
 
         assert_eq!(
-            format_coordinator_outputs(&outputs, &format),
+            format_coordinator_outputs(&outputs, &format, 2),
             "[1.5, -0.5, true, 255]"
         );
     }

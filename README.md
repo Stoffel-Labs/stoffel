@@ -569,6 +569,15 @@ addresses, never identities. There is no coordinator-less client, so
   --execution-id "$STOFFEL_EXECUTION_ID"
 ```
 
+The client submits its inputs and then waits for its outputs. To do this in two
+runs, pass `--submit-only` first. Later, run the same command with
+`--outputs-only` instead, with the same certificate but without `--inputs` and
+`--client-slot`: the coordinator knows which slot the certificate has.
+Submitting still waits until all clients have joined, because the nodes hand
+out the input masks only then. Fetching waits for the program to finish, and has to happen while the coordinator still keeps the outputs: 60
+seconds after all nodes are done, or on a one-off coordinator for as long as
+`run-coord --one-off-output-retention-secs` says.
+
 AVSS output-client mode can reconstruct private field outputs. An output-only
 client additionally passes `--client-transport-servers`, the parties'
 `--client-bind` addresses, because it has to hold an authenticated route on
@@ -779,9 +788,12 @@ name no clients (`stoffel coord-ctl submit --open-admission`). Native and
 browser clients then fill the program's client slots first come, first served,
 in any mix and without being in the `--client-cert-dir` catalog:
 
-- a native client runs `stoffel run-node --client --open`. It takes
-  `--client-slot` or else any free slot, and without `--cert`/`--key` uses a
-  freshly generated identity;
+- a native client runs `stoffel run-node --client` with its own `--cert` and
+  `--key`, and names the `--client-slot` it takes: one, or a range such as `1-5`,
+  of which it gets the lowest free one. The program fixes what a slot sends and
+  receives; the slots of a range all have to take the same inputs, but may have
+  different outputs. Nobody has to know the certificate beforehand: it may be
+  self-signed, unless the coordinator requires a cohort CA;
 - a browser binds a slot with the coordinator's `browser_bind_open_identity`,
   using the key it generated for its session instead of a passkey.
 

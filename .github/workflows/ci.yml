@@ -158,7 +158,7 @@ jobs:
         with:
           context: .
           build-contexts: |
-            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#28993c3f384668492f7c93ce1677422388c676b5
+            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7
             networking=https://github.com/Stoffel-Labs/stoffel-networking.git#49a237aa5df3211224aedf97ab0bf084ad1c8d31
           push: false
           tags: stoffelvm:test
@@ -179,7 +179,7 @@ jobs:
         with:
           context: .
           build-contexts: |
-            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#28993c3f384668492f7c93ce1677422388c676b5
+            coordinator=https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#60428c8c47a25110d632f49e217bc0f3f0be1ff7
             networking=https://github.com/Stoffel-Labs/stoffel-networking.git#49a237aa5df3211224aedf97ab0bf084ad1c8d31
           push: true
           tags: |

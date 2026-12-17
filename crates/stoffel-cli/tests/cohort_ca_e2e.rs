@@ -248,7 +248,8 @@ async fn a_cohort_ca_authenticates_every_process_in_both_directions() {
     command
         .args(["run-node", "--client", "--program"])
         .arg(&program)
-        .args(["--inputs", "20,22", "--servers", &servers])
+        .args(["--client-slot", "0", "--inputs", "20,22"])
+        .args(["--servers", &servers])
         .args(["--n-parties", "5", "--threshold", "1"])
         .args(["--off-chain-coord", &by_name])
         .arg("--coord-cert")

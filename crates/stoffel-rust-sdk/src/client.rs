@@ -1391,7 +1391,7 @@ where
         })?;
         let admission = coord
             .associate_client(AssociationRequest {
-                slot: Some(ClientIndex(client_index)),
+                slots: ClientIndex(client_index).into(),
             })
             .await?;
         let reserved_indices = match admission.input_range {

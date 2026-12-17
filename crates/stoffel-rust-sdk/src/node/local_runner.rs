@@ -1166,7 +1166,7 @@ pub(crate) async fn run_honeybadger_offchain_client(
         phase = "client association";
         let admission = coord
             .associate_client(AssociationRequest {
-                slot: Some(ClientIndex(client.client_slot as u32)),
+                slots: ClientIndex(client.client_slot as u32).into(),
             })
             .await?;
         let admitted_start = admission.input_range.map(|range| range.start).unwrap_or(0);
@@ -1356,7 +1356,7 @@ where
         phase = "client association";
         let admission = coord
             .associate_client(AssociationRequest {
-                slot: Some(ClientIndex(client.client_slot as u32)),
+                slots: ClientIndex(client.client_slot as u32).into(),
             })
             .await?;
         let admitted_start = admission.input_range.map(|range| range.start).unwrap_or(0);
