@@ -5,6 +5,7 @@ use stoffel_vm_types::core_types::ClearShareValue;
 
 use super::consensus::{
     MAX_ORPHAN_ECHO_KEYS_PER_SENDER, MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER,
+    MAX_RBC_VOTE_KEYS_PER_SENDER,
 };
 use super::instance::MAX_PENDING_BATCH_ENTRIES_PER_SENDER;
 use super::wire::{
@@ -373,11 +374,11 @@ fn rbc_equivocation_converges_on_the_only_value_with_an_honest_quorum() {
         })
         .collect::<Vec<_>>();
     registries[0]
-        .insert_rbc_broadcast(7, 0, b"payload-a".to_vec())
+        .insert_rbc_broadcast(0, 0, b"payload-a".to_vec())
         .unwrap();
     for registry in &registries[1..] {
         registry
-            .insert_rbc_broadcast(7, 0, b"payload-b".to_vec())
+            .insert_rbc_broadcast(0, 0, b"payload-b".to_vec())
             .unwrap();
     }
 
@@ -414,10 +415,10 @@ fn rbc_equivocation_converges_on_the_only_value_with_an_honest_quorum() {
         let digest = *blake3::hash(payload).as_bytes();
         for registry in &registries {
             registry
-                .insert_rbc_relay(false, 7, 0, 0, digest, Some(payload.to_vec()))
+                .insert_rbc_relay(false, 0, 0, 0, digest, Some(payload.to_vec()))
                 .unwrap();
             registry
-                .insert_rbc_relay(true, 7, 0, 0, digest, None)
+                .insert_rbc_relay(true, 0, 0, 0, digest, None)
                 .unwrap();
         }
     }
@@ -475,7 +476,7 @@ fn rbc_receive_any_skips_an_incomplete_lower_sorted_candidate() {
         registry
             .insert_rbc_relay(
                 false,
-                1,
+                0,
                 2,
                 sender,
                 deliverable_digest,
@@ -483,7 +484,7 @@ fn rbc_receive_any_skips_an_incomplete_lower_sorted_candidate() {
             )
             .unwrap();
         registry
-            .insert_rbc_relay(true, 1, 2, sender, deliverable_digest, None)
+            .insert_rbc_relay(true, 0, 2, sender, deliverable_digest, None)
             .unwrap();
     }
 
@@ -1588,10 +1589,126 @@ fn rbc_junk_echo_for_an_earlier_session_does_not_hold_back_delivery() {
         .insert_rbc_relay(false, 0, 1, 4, rbc_digest(&junk), Some(junk))
         .unwrap();
 
+    for (session_id, payload) in [(0, b"first".as_slice()), (1, b"second".as_slice())] {
+        registry
+            .insert_rbc_broadcast(session_id, 1, payload.to_vec())
+            .unwrap();
+        give_rbc_quorum(&registry, session_id, payload);
+    }
+    for expected in [b"first".as_slice(), b"second".as_slice()] {
+        let delivery = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+        assert_eq!(delivery, Some((1, expected.to_vec())));
+    }
+}
+
+/// STO-1162: a receiver that has a later session's quorum but has not yet delivered the
+/// broadcaster's earlier session, known here or not, delivers nothing; every honest receiver
+/// so returns the broadcaster's sessions in the same order.
+#[test]
+fn rbc_holds_a_later_session_back_until_the_earlier_one_is_delivered() {
+    let router = OpenMessageRouter::new();
+    let registry = router.register_instance(21056);
     registry
         .insert_rbc_broadcast(1, 1, b"second".to_vec())
         .unwrap();
     give_rbc_quorum(&registry, 1, b"second");
-    let delivery = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
-    assert_eq!(delivery, Some((1, b"second".to_vec())));
+    assert_eq!(
+        registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery,
+        None,
+        "session 0 has not been delivered, although its VAL never arrived here"
+    );
+
+    give_rbc_quorum(&registry, 0, b"first");
+    for expected in [b"first".as_slice(), b"second".as_slice()] {
+        let delivery = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+        assert_eq!(delivery, Some((1, expected.to_vec())));
+    }
+}
+
+/// STO-1167: each fresh ECHO from one relay evicts its previous unvouched candidate but used
+/// to leave the vote behind, so the vote maps grew without bound.
+#[test]
+fn rbc_votes_one_sender_keeps_are_bounded() {
+    let router = OpenMessageRouter::new();
+    let registry = router.register_instance(21057);
+    let mut refused = None;
+    for session_id in 0..(MAX_RBC_VOTE_KEYS_PER_SENDER as u64 + 8) {
+        let payload = format!("junk-{session_id}").into_bytes();
+        match registry.insert_rbc_relay(
+            false,
+            session_id,
+            0,
+            1,
+            rbc_digest(&payload),
+            Some(payload),
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                refused = Some((session_id, error));
+                break;
+            }
+        }
+    }
+    let (session_id, error) = refused.expect("one sender's ECHO votes must be bounded");
+    assert!(error.contains("ECHO vote limit"), "{error}");
+    assert!(session_id <= MAX_RBC_VOTE_KEYS_PER_SENDER as u64);
+    let state = registry.rbc.lock();
+    let kept = state
+        .echoes
+        .values()
+        .filter(|senders| senders.contains(&1))
+        .count();
+    assert!(kept <= MAX_RBC_VOTE_KEYS_PER_SENDER, "{kept}");
+    drop(state);
+
+    // Another sender is not affected, and a repeated vote is not a new one.
+    let honest = b"honest".to_vec();
+    registry
+        .insert_rbc_relay(false, 0, 2, 3, rbc_digest(&honest), Some(honest))
+        .unwrap();
+    let first = b"junk-0".to_vec();
+    registry
+        .insert_rbc_relay(false, 0, 0, 1, rbc_digest(&first), Some(first))
+        .expect("re-sending an existing vote is not a new vote key");
+}
+
+/// STO-1168: the recipient got no VAL for broadcaster 0's session; relay 1's ECHO supplied the
+/// payload, and a second party voted for it. Relay 1's next ECHO, for another broadcast, must
+/// not evict that payload: a READY quorum carries no payload to restore it.
+#[test]
+fn rbc_relayed_payload_an_honest_party_vouched_for_is_not_evicted() {
+    let router = OpenMessageRouter::new();
+    let registry = router.register_instance(21058);
+    // A local receiver names the topology, n = 5 and t = 1.
+    assert_eq!(
+        registry.rbc_progress(2, Some(0), 5, 1).unwrap().delivery,
+        None
+    );
+
+    let withheld = b"val-withheld-from-this-recipient".to_vec();
+    let withheld_key = (0, 0, rbc_digest(&withheld));
+    for sender in [1, 3] {
+        registry
+            .insert_rbc_relay(false, 0, 0, sender, withheld_key.2, Some(withheld.clone()))
+            .unwrap();
+    }
+
+    let next = b"another-broadcast".to_vec();
+    let next_key = (0, 4, rbc_digest(&next));
+    registry
+        .insert_rbc_relay(false, 0, 4, 1, next_key.2, Some(next))
+        .expect("a vouched payload no longer takes up the relay's slot");
+    {
+        let state = registry.rbc.lock();
+        assert!(state.candidates.contains_key(&withheld_key));
+        assert!(state.candidates.contains_key(&next_key));
+    }
+
+    for sender in [1, 3, 4] {
+        registry
+            .insert_rbc_relay(true, 0, 0, sender, withheld_key.2, None)
+            .unwrap();
+    }
+    let delivery = registry.rbc_progress(2, Some(0), 5, 1).unwrap().delivery;
+    assert_eq!(delivery, Some((0, withheld)));
 }

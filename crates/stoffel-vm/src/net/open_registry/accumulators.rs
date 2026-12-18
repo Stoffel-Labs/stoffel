@@ -111,6 +111,9 @@ pub struct RbcState {
     /// Per-local-party protocol messages already emitted.
     pub sent_echoes: HashSet<(usize, usize, u64)>,
     pub sent_readies: HashSet<(usize, usize, u64)>,
+    /// The topology's threshold `t`, once a local receiver named it. A relayed payload that
+    /// more than `t` parties voted for has an honest party behind it.
+    pub threshold: Option<usize>,
 }
 
 /// The quota a retained RBC candidate is charged to. Both identities are authenticated:

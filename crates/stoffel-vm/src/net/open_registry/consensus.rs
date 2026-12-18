@@ -16,6 +16,12 @@ const MAX_PENDING_RBC_CANDIDATES: usize = 256;
 const MAX_PENDING_RBC_PAYLOAD_BYTES: usize = 64 * MAX_WIRE_MESSAGE_LEN;
 const MAX_ORPHAN_READY_KEYS_PER_SENDER: usize = 16;
 pub(super) const MAX_ORPHAN_ECHO_KEYS_PER_SENDER: usize = 16;
+/// ECHO (or READY) votes one sender may have recorded at once, with or without a payload.
+/// An honest sender votes once per pending broadcast, and pending broadcasts are bounded by
+/// the retained candidates plus its orphan votes; evicted candidates leave their votes behind,
+/// so without this bound a sender could grow the vote maps through fresh sessions.
+pub(super) const MAX_RBC_VOTE_KEYS_PER_SENDER: usize =
+    MAX_PENDING_RBC_CANDIDATES + MAX_ORPHAN_ECHO_KEYS_PER_SENDER;
 
 /// Prefix of errors returned when a well-formed RBC frame was refused for lack of room.
 pub(crate) const RBC_CAPACITY_ERROR_PREFIX: &str = "RBC capacity:";
@@ -59,6 +65,24 @@ fn owner_label(owner: RbcCandidateOwner) -> String {
     }
 }
 
+/// Whether more than `t` distinct parties voted for `key`, so at least one honest party,
+/// which only votes for a payload its broadcaster sent or a quorum backed. Such a payload is
+/// a real broadcast: it is never evicted, since a READY quorum carries no payload to restore
+/// it, and it no longer takes up the slot of the relay that supplied it.
+fn vouched(registry: &RbcState, key: &CandidateKey) -> bool {
+    let Some(threshold) = registry.threshold else {
+        return false;
+    };
+    let echoes = registry.echoes.get(key);
+    let readies = registry.readies.get(key);
+    let voters = echoes
+        .into_iter()
+        .chain(readies)
+        .flatten()
+        .collect::<std::collections::HashSet<_>>();
+    voters.len() > threshold
+}
+
 /// Candidate count and retained bytes charged to `owner`, ignoring `except`.
 fn owner_usage(
     registry: &RbcState,
@@ -68,7 +92,11 @@ fn owner_usage(
     registry
         .candidate_owners
         .iter()
-        .filter(|(key, candidate_owner)| **candidate_owner == owner && Some(*key) != except)
+        .filter(|(key, candidate_owner)| {
+            **candidate_owner == owner
+                && Some(*key) != except
+                && !(matches!(owner, RbcCandidateOwner::Relay(_)) && vouched(registry, key))
+        })
         .try_fold((0usize, 0usize), |(count, bytes), (key, _)| {
             let len = registry.candidates.get(key).map_or(0, Vec::len);
             Some((count + 1, bytes.checked_add(len)?))
@@ -77,8 +105,9 @@ fn owner_usage(
 }
 
 /// A relay candidate that no VAL vouches for: either no VAL arrived for its session, or
-/// the VAL named a different digest. Evicting it never loses an honest broadcaster's
-/// payload, because that broadcaster's VAL re-supplies it.
+/// the VAL named a different digest, and that `t` parties or fewer voted for. Evicting it
+/// never loses an honest broadcaster's payload: that broadcaster's VAL re-supplies it, and
+/// a payload the recipient never got a VAL for is kept once an honest party voted for it.
 fn evictable_relay_candidate(registry: &RbcState, relay: usize) -> Option<CandidateKey> {
     registry
         .candidate_owners
@@ -86,6 +115,7 @@ fn evictable_relay_candidate(registry: &RbcState, relay: usize) -> Option<Candid
         .filter(|(key, owner)| {
             **owner == RbcCandidateOwner::Relay(relay)
                 && registry.messages.get(&(key.0, key.1)) != Some(&key.2)
+                && !vouched(registry, key)
         })
         .map(|(key, _)| *key)
         .min()
@@ -363,6 +393,26 @@ impl InstanceRegistry {
             return Ok(());
         }
         let relay_key = (session_id, broadcaster_party_id, digest);
+        let relays = if ready {
+            &registry.readies
+        } else {
+            &registry.echoes
+        };
+        let already_voted = relays
+            .get(&relay_key)
+            .is_some_and(|senders| senders.contains(&sender_party_id));
+        if !already_voted
+            && relays
+                .values()
+                .filter(|senders| senders.contains(&sender_party_id))
+                .count()
+                >= MAX_RBC_VOTE_KEYS_PER_SENDER
+        {
+            return Err(format!(
+                "RBC sender {sender_party_id} exceeded {} vote limit of {MAX_RBC_VOTE_KEYS_PER_SENDER}",
+                if ready { "READY" } else { "ECHO" }
+            ));
+        }
         let mut payload_refused = None;
         if let Some(message) = message {
             if *blake3::hash(&message).as_bytes() != digest {
@@ -443,6 +493,7 @@ impl InstanceRegistry {
         }
         let mut registry = self.rbc.lock();
         registry.receivers.insert(receiver_party_id);
+        registry.threshold = Some(threshold);
         let mut candidates = registry
             .candidates
             .iter()
@@ -528,16 +579,16 @@ impl InstanceRegistry {
                 let ready_count = registry.readies.get(&relay_key).map_or(0, |senders| {
                     senders.iter().filter(|sender| **sender < n_parties).count()
                 });
-                // Deliver one broadcaster's sessions in order. Only earlier sessions known
-                // from the broadcaster's own VAL hold a later one back, so relayed junk
-                // cannot stall delivery.
-                let earlier_pending = registry.messages.keys().any(|(earlier, sender)| {
-                    *sender == party
-                        && *earlier < session_id
-                        && !registry
-                            .delivered
-                            .contains(&(receiver_party_id, party, *earlier))
-                });
+                // Deliver each broadcaster's sessions consecutively, from session 0. Waiting
+                // only for earlier sessions known here let receivers that had different VALs
+                // deliver different sessions first, so corresponding receives returned
+                // different payloads. Sessions are numbered from 0 without gaps, so an honest
+                // broadcaster's earlier session always completes; a broadcaster that skips one
+                // stalls its own later sessions alike at every honest party.
+                let earlier_pending = session_id > 0
+                    && !registry
+                        .delivered
+                        .contains(&(receiver_party_id, party, session_id - 1));
                 if ready_count > 2 * threshold && !earlier_pending {
                     registry
                         .delivered
