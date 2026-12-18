@@ -20,8 +20,9 @@ pub(crate) use binary::resolve_stoffel_binary;
 pub use driver::run_node;
 pub use execution_stream::{
     AdmittedClient, AdmittedExecution, CoordinatorExecutionStream, CoordinatorLinkSource,
-    ExecutionStreamError, InstanceLedger, LinkFailure, NoticeOutcome, SnapshotCursor,
-    StandingClientCatalog, StandingExecutionHandler, StandingProgram, StandingProgramCatalog,
+    DirectInputPolicy, ExecutionStreamError, InstanceLedger, LinkFailure, NoticeOutcome,
+    SnapshotCursor, StandingClientCatalog, StandingExecutionHandler, StandingProgram,
+    StandingProgramCatalog,
 };
 pub use local_runner::{
     ClientOutputRecord, LocalClientInput, LocalCoordinatorRunOutput, LocalCoordinatorRunner,

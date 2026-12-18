@@ -24,7 +24,8 @@ use crate::cohort_trust::{
     COHORT_CA_ROOT_FLAG,
 };
 use stoffel_mpc_coordinator_off_chain::{
-    CoordinatorLink, DurableStorage, ExecutionRequest, OptionalClients, STORAGE_SCOPE_PAGE_SIZE,
+    CoordinatorLink, DirectInputs, DurableStorage, ExecutionRequest, OptionalClients,
+    STORAGE_SCOPE_PAGE_SIZE,
 };
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, ClientIdentity, ClientIndex, ClientPool, ClientSlotSpec, ClientSlotTable,
@@ -45,6 +46,7 @@ Usage:
                            [--tenant-id <64-hex> [--storage-instance-id <64-hex>]]
                            [--optional-clients <n> --optional-window <seconds>
                             [--optional-inputs <n>]]
+                           [--direct-inputs [--client-grace-period <seconds>]]
                            [--association-timeout-secs <n>] [--input-timeout-secs <n>]
                            [--cohort-ca-root <path> | --allow-self-signed-cohort]
 
@@ -90,6 +92,17 @@ roster, so this tool never names one: `submit` prints
                   reservation opening. Clients join one with --optional-slot.
                   Under pre-registration, name each one's certificate with
                   --optional-client.
+  --direct-inputs The clients send their inputs straight to the parties, which
+                  wait --client-grace-period seconds (default 30) for the
+                  clients to reach them all; a required client missing then
+                  aborts the execution, an optional one is left out. The
+                  grace period is independent of --optional-window, which
+                  bounds only how long open optional clients may bind their
+                  slots at the coordinator. Clients
+                  run with --client-transport-servers; a pre-registered one
+                  never contacts the coordinator. Any one party can leave a
+                  client out or, for a required one, abort the execution, but
+                  learns no input by doing so.
   --optional-inputs
                   The inputs each optional client sends. Read from
                   --program-file when not given.
@@ -145,6 +158,8 @@ struct Flags {
     optional_client_certs: Vec<String>,
     optional_window: Option<NonZeroU32>,
     optional_inputs: Option<u64>,
+    direct_inputs: bool,
+    client_grace_period: Option<NonZeroU32>,
     query_program: Option<[u8; 32]>,
     json: bool,
     open_admission: bool,
@@ -196,6 +211,10 @@ fn parse_flags(arguments: &[String]) -> Flags {
             "--open-admission" => flags.open_admission = true,
             "--optional-clients" => {
                 flags.optional_clients = Some(parse_positive("--optional-clients", &value()))
+            }
+            "--direct-inputs" => flags.direct_inputs = true,
+            "--client-grace-period" => {
+                flags.client_grace_period = Some(parse_positive("--client-grace-period", &value()))
             }
             "--optional-window" => {
                 flags.optional_window = Some(parse_positive("--optional-window", &value()))
@@ -318,6 +337,23 @@ fn optional_input_count(program: &[u8]) -> u64 {
     optional.inputs.len() as u64
 }
 
+/// How long the parties of a party-direct execution wait for its clients, unless
+/// `--client-grace-period` says otherwise.
+const DEFAULT_CLIENT_GRACE_PERIOD: NonZeroU32 = NonZeroU32::new(30).unwrap();
+
+fn direct_inputs(
+    direct: bool,
+    grace_period: Option<NonZeroU32>,
+) -> Result<Option<DirectInputs>, &'static str> {
+    match (direct, grace_period) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err("--client-grace-period requires --direct-inputs"),
+        (true, grace_period) => Ok(Some(DirectInputs {
+            grace_period_seconds: grace_period.unwrap_or(DEFAULT_CLIENT_GRACE_PERIOD),
+        })),
+    }
+}
+
 fn parse_positive(flag: &str, value: &str) -> NonZeroU32 {
     value
         .parse()
@@ -369,6 +405,8 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
         .collect::<Vec<_>>();
     let now = UnixSeconds::now();
     let request = ExecutionRequest {
+        direct_inputs: direct_inputs(flags.direct_inputs, flags.client_grace_period)
+            .unwrap_or_else(|error| fail(error)),
         optional_clients,
         storage: flags.tenant_id.map(|tenant_id| DurableStorage {
             tenant_id,
@@ -560,6 +598,33 @@ fn client_identity(bytes: &[u8]) -> Result<ClientIdentity, PinError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_inputs_take_a_grace_period_that_defaults_to_thirty_seconds() {
+        let seconds = |value| NonZeroU32::new(value).unwrap();
+        assert_eq!(direct_inputs(false, None), Ok(None));
+        assert_eq!(
+            direct_inputs(true, None),
+            Ok(Some(DirectInputs {
+                grace_period_seconds: seconds(30)
+            }))
+        );
+        assert_eq!(
+            direct_inputs(true, Some(seconds(5))),
+            Ok(Some(DirectInputs {
+                grace_period_seconds: seconds(5)
+            }))
+        );
+        assert!(direct_inputs(false, Some(seconds(5))).is_err());
+        let flags = parse_flags(&["--direct-inputs".to_owned()]);
+        assert!(flags.direct_inputs && flags.client_grace_period.is_none());
+        let flags = parse_flags(&[
+            "--direct-inputs".to_owned(),
+            "--client-grace-period".to_owned(),
+            "7".to_owned(),
+        ]);
+        assert_eq!(flags.client_grace_period, Some(seconds(7)));
+    }
 
     #[test]
     fn a_client_file_is_a_certificate_or_its_raw_public_key() {

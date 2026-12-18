@@ -552,13 +552,15 @@ operator that registered the execution tells its clients which one to join.
 Every client is a coordinator client. It pins the coordinator's certificate,
 reserves its input indices through that coordinator, and pins each node dial to
 a certificate from the roster that coordinator serves — `--servers` supplies
-addresses, never identities. There is no coordinator-less client, so
-`--off-chain-coord`, `--coord-cert`, `--cert` and `--key` are all required:
+addresses, never identities. So `--off-chain-coord`, `--coord-cert`, `--cert`
+and `--key` are all required; the one exception is a pre-registered client of a
+party-direct execution (see [Party-direct inputs](#party-direct-inputs)). A
+pre-registered client names no slot: its certificate does, and the coordinator
+tells it which:
 
 ```bash
 ./target/release/stoffel run-node --client \
   --program path/to/program.stflb \
-  --client-slot 0 \
   --inputs 10,20 \
   --servers 127.0.0.1:16180,127.0.0.1:16181,127.0.0.1:16182,127.0.0.1:16183,127.0.0.1:16184 \
   --n-parties 5 \
@@ -571,27 +573,22 @@ addresses, never identities. There is no coordinator-less client, so
 
 The client submits its inputs and then waits for its outputs. To do this in two
 runs, pass `--submit-only` first. Later, run the same command with
-`--outputs-only` instead, with the same certificate but without `--inputs` and
-`--client-slot`: the coordinator knows which slot the certificate has.
+`--outputs-only` instead, with the same certificate but without `--inputs`:
+the coordinator knows which slot the certificate has.
 Submitting still waits until all clients have joined, because the nodes hand
 out the input masks only then. Fetching waits for the program to finish, and has to happen while the coordinator still keeps the outputs: 60
 seconds after all nodes are done, or on a one-off coordinator for as long as
 `run-coord --one-off-output-retention-secs` says.
 
-AVSS output-client mode can reconstruct private field outputs. An output-only
-client additionally passes `--client-transport-servers`, the parties'
-`--client-bind` addresses, because it has to hold an authenticated route on
-each party for the output distribution to reach it:
+AVSS output-client mode can reconstruct private field outputs:
 
 ```bash
 ./target/release/stoffel run-node --client \
   --mpc-backend avss \
   --mpc-curve secp256k1 \
   --program path/to/program.stflb \
-  --client-slot 1 \
   --outputs 2 \
   --servers 127.0.0.1:16180,127.0.0.1:16181,127.0.0.1:16182,127.0.0.1:16183,127.0.0.1:16184 \
-  --client-transport-servers 127.0.0.1:9100,127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103,127.0.0.1:9104 \
   --n-parties 5 \
   --off-chain-coord 127.0.0.1:31415 \
   --coord-cert ids/server_cert.crt \
@@ -789,7 +786,8 @@ browser clients then fill the program's client slots first come, first served,
 in any mix and without being in the `--client-cert-dir` catalog:
 
 - a native client runs `stoffel run-node --client` with its own `--cert` and
-  `--key`, and names the `--client-slot` it takes: one, or a range such as `1-5`,
+  `--key`, and names the `--client-slot` it takes (only an open execution's
+  clients do): one, or a range such as `1-5`,
   of which it gets the lowest free one. The program fixes what a slot sends and
   receives; the slots of a range all have to take the same inputs, but may have
   different outputs. Nobody has to know the certificate beforehand: it may be
@@ -824,16 +822,83 @@ The operator sets the pool's size and how long its clients have to connect when
 submitting: `stoffel coord-ctl submit --optional-clients 5 --optional-window 10`
 (the inputs each sends are read from `--program-file`, or given with
 `--optional-inputs`). The two pools are numbered separately, each from 0: a
-client joins a required slot with `--client-slot` and an optional slot with
-`--optional-slot`, e.g. `--optional-slot 0-4`, never both. Under
-pre-registration, `--optional-client <slot>=<cert>` names an optional slot's
-client. The window opens when the execution reaches input-mask reservation. An
+client of an open execution joins a required slot with `--client-slot` and an
+optional slot with `--optional-slot`, e.g. `--optional-slot 0-4`, never both.
+Under pre-registration, `--optional-client <slot>=<cert>` names an optional
+slot's client, which then gives neither flag: its certificate names its slot. The window opens when the execution reaches input-mask reservation. An
 optional client takes part if it has joined and reserved its masks before the
 window closes; the execution then goes on with those, at once if all optional
 slots have connected, and refuses later ones. Required clients are always
 waited for. A standing node prepares the preprocessing for an execution with
 optional clients when it runs, sized to its pool, rather than taking it from the
 program's reservoir.
+
+#### Party-direct inputs
+
+With `stoffel coord-ctl submit --direct-inputs`, the clients send their
+inputs straight to the parties instead of through the coordinator, under either
+admission policy and with or without optional clients. A client runs as a
+protocol participant of the backend's client input protocol (HoneyBadger or
+AVSS) on the parties' client-facing listeners, which it is given with
+`--client-transport-servers` (the parties' `--client-bind` addresses, in the
+same party order as `--servers`):
+
+```bash
+./target/release/stoffel run-node --client \
+  --program path/to/program.stflb \
+  --inputs 20 \
+  --servers node0.example:16180,node1.example:16180,node2.example:16180,node3.example:16180,node4.example:16180 \
+  --client-transport-servers 10.0.0.10:9100,10.0.0.11:9100,10.0.0.12:9100,10.0.0.13:9100,10.0.0.14:9100 \
+  --n-parties 5 --threshold 1 \
+  --cohort-ca-root ids/cohort-ca.pem \
+  --cert ids/clients/cert0.crt --key ids/clients/key0.der \
+  --execution-id "$STOFFEL_EXECUTION_ID"
+```
+
+- **Pre-registered** clients never contact the coordinator: they leave out
+  `--off-chain-coord`, `--client-slot` and `--optional-slot`, and the parties
+  tell each client which slot its certificate holds.
+- **Open** clients first bind a slot at the coordinator as usual
+  (`--off-chain-coord`, and `--client-slot` or `--optional-slot`), then send
+  their inputs to the parties once the coordinator has frozen the clients.
+
+A client checks each party before trusting it with a share. The parties'
+client-facing QUIC listeners can only be pinned by key, so the client first opens
+TLS to each party's RPC listener (`--servers`): with `--cohort-ca-root` the
+party's certificate must chain to the cohort root and name the dialed DNS name,
+with `--allow-self-signed-cohort` any certificate is accepted, and with a
+coordinator the key must also be in its roster. The client then accepts exactly
+those keys on the QUIC listeners. The parties, in turn, admit a client by the key
+the coordinator's admissions name: the key an open client bound with, whose
+certificate the coordinator checked against the cohort CA when it has one, or the
+key the operator pre-registered, which no CA vouches for.
+
+The coordinator still drives the rounds: the parties skip its input rounds once
+every required slot is bound and the optional clients' window, which opens with
+`Preprocessing`, has closed or every optional slot is bound. The parties then
+wait for the clients' hellos for a grace period, `--client-grace-period` seconds
+(30 by default), required and optional clients alike, and agree on which clients
+reached all of them. The grace period is independent of `--optional-window`,
+which bounds only how long open optional clients may bind their slots at the
+coordinator; pre-registered optional clients have only the grace period. A
+required client that did not reach all parties aborts the execution; an
+optional one is left out, and `OptionalClientStore` lists only those that took
+part. The parties prepare the preprocessing when the execution runs, sized to the
+clients present. Outputs are still fetched from the coordinator
+(`--outputs-only`).
+
+Limitation: the parties take the union of what each says it missed, so any one
+party can leave a client out by claiming it never heard from it, or abort the
+execution the same way for a required client. It learns no input by doing so,
+and every party computes on the same clients' inputs, but a malicious party can
+censor clients.
+
+This differs from the design in STO-1144: a missing required client
+aborts rather than being dropped, so clients that may be absent are declared as
+optional clients (`OptionalClientStore`, one input layout) rather than as dynamic
+client templates; the material is prepared per execution rather than drawn from a
+reservoir sized for a node-wide direct-client capacity; open admission works too;
+and no per-execution input-progress file is written.
 
 Each execution receives an isolated
 transport inbox and storage scope, with preprocessing material destructively

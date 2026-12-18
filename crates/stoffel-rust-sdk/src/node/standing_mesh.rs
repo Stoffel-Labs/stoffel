@@ -220,6 +220,9 @@ pub struct StandingMeshInfo {
     pub node_rpc: Vec<SocketAddr>,
     /// Mesh address of each party.
     pub node_mesh: Vec<SocketAddr>,
+    /// Client-facing listener of each party, where party-direct clients send their inputs.
+    #[serde(default)]
+    pub node_clients: Vec<SocketAddr>,
     /// Client slots with an identity in the mesh.
     pub client_slots: Vec<u64>,
     /// Programs the nodes loaded, by hex program ID.
@@ -350,6 +353,7 @@ impl StandingMesh {
             coordinator: localhost(coordinator_port),
             node_rpc: rpc_ports.iter().copied().map(localhost).collect(),
             node_mesh: mesh_ports.iter().copied().map(localhost).collect(),
+            node_clients: client_ports.iter().copied().map(localhost).collect(),
             client_slots,
             programs: programs
                 .iter()

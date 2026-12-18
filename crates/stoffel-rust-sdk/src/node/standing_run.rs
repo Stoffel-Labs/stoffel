@@ -135,6 +135,7 @@ pub async fn run_on_standing_mesh_with_admission(
         fresh_identities.as_ref().map(|directory| directory.path()),
     )?;
     let execution = ExecutionRequest {
+        direct_inputs: None,
         storage: None,
         optional_clients: None,
         program_hash: request.program_id,

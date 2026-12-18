@@ -1,8 +1,8 @@
 use super::execution_stream::client_certificate_identity;
 use super::{
-    AdmittedExecution, CoordinatorExecutionStream, CoordinatorLinkSource, InstanceLedger,
-    LinkFailure, ReturnedShare, StandingClientCatalog, StandingExecutionHandler, StandingProgram,
-    StandingProgramCatalog,
+    AdmittedExecution, CoordinatorExecutionStream, CoordinatorLinkSource, DirectInputPolicy,
+    InstanceLedger, LinkFailure, ReturnedShare, StandingClientCatalog, StandingExecutionHandler,
+    StandingProgram, StandingProgramCatalog,
 };
 use crate::cohort_trust::{cohort_trust_from_args, parse_endpoint, COHORT_CA_ROOT_FLAG};
 use ark_ec::{CurveGroup, PrimeGroup};
@@ -10,7 +10,7 @@ use ark_ff::{FftField, PrimeField};
 use ark_std::rand::{rngs::OsRng, RngCore};
 use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::fs::File;
@@ -32,8 +32,8 @@ use stoffel_mpc_coordinator_off_chain::{
 use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
 use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientPool,
-    ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
+    AdmissionPolicy, AdmissionPolicyKind, AssociationRequest, ClientAdmissionSet, ClientIndex,
+    ClientPool, ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
     ExecutionId as CoordinatorExecutionId, NodeRPCError, NodeRoster, OutputRights, PinError,
     RosterDigest, Round, ServerPin, ShareBound, SpkiDer, MAX_CLIENT_SLOTS,
 };
@@ -139,7 +139,9 @@ fn parse_client_slots(value: &str) -> Result<ClientSlotRange, String> {
 enum ClientRun {
     /// Joins in one of `slots` of `pool` and submits the inputs, if any.
     Join {
-        slots: ClientSlotRange,
+        /// None for a pre-registered client: its certificate names its slot, and the
+        /// coordinator or, with party-direct inputs, the parties tell it which.
+        slots: Option<ClientSlotRange>,
         pool: ClientPool,
         /// Whether to wait for the outputs, if any; not with `--submit-only`.
         wait_for_outputs: bool,
@@ -239,6 +241,82 @@ where
         exit(2);
     }
     (admission.client_index.0, reserved_indices)
+}
+
+/// The slots a joining client asks for, `(slots, pool)`.
+///
+/// An open client names them; a pre-registered one must not, since its certificate names its
+/// slot, which the coordinator tells it, or with party-direct inputs (`slots` then stays none)
+/// the parties do. Whether the execution is party-direct has to match `direct_inputs`, the
+/// client having been given the parties' client listeners.
+async fn resolve_client_slots(
+    endpoint: &CoordinatorEndpoint,
+    execution_id: ExecutionId,
+    cert_der: &[u8],
+    key_der: &[u8],
+    slots: Option<ClientSlotRange>,
+    pool: ClientPool,
+    direct_inputs: bool,
+) -> Result<(Option<ClientSlotRange>, ClientPool), String> {
+    // The first TLS connection this process opens.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut coord: HbOffChainCoordinator<ark_bls12_381::Fr> =
+        HbOffChainCoordinator::start_rpc_client_for_execution_with_server_identity(
+            &endpoint.host,
+            endpoint.port,
+            endpoint.pin(),
+            endpoint.expected_roster_digest(),
+            coordinator_execution_id(execution_id),
+            cert_der.to_vec(),
+            key_der.to_vec(),
+            endpoint.trust(),
+        )
+        .await
+        .map_err(|error| format!("connect to the coordinator: {error}"))?;
+    let summary = coord
+        .get_execution_summary()
+        .await
+        .map_err(|error| format!("read execution {execution_id}: {error}"))?;
+    match (summary.direct_inputs.is_some(), direct_inputs) {
+        (true, false) => {
+            return Err(format!(
+                "execution {execution_id} takes its inputs at the parties: give their client \
+                 listeners with --client-transport-servers"
+            ))
+        }
+        (false, true) => {
+            return Err(format!(
+                "execution {execution_id} takes its inputs through the coordinator: leave out \
+                 --client-transport-servers"
+            ))
+        }
+        _ => {}
+    }
+    match (summary.admission, slots) {
+        (AdmissionPolicyKind::Open, Some(slots)) => Ok((Some(slots), pool)),
+        (AdmissionPolicyKind::Open, None) => Err(format!(
+            "execution {execution_id} is open: name the slots this client takes with \
+             --client-slot <range> or --optional-slot <range>"
+        )),
+        (AdmissionPolicyKind::PreRegistered, Some(_)) => Err(format!(
+            "execution {execution_id} is pre-registered: this client's certificate names its \
+             slot, so leave out --client-slot and --optional-slot"
+        )),
+        (AdmissionPolicyKind::PreRegistered, None) if direct_inputs => Ok((None, pool)),
+        (AdmissionPolicyKind::PreRegistered, None) => {
+            let admission = coord
+                .load_client_admission()
+                .await
+                .map_err(|error| format!("read this client's slot: {error}"))?;
+            Ok((
+                Some(ClientSlotRange {
+                    first: admission.client_index,
+                    last: admission.client_index,
+                }),
+                admission.pool,
+            ))
+        }
+    }
 }
 
 /// Fetches this client's outputs, `--outputs-only`. Returns its slot and the outputs.
@@ -897,6 +975,7 @@ enum PreprocessingExchangePhase {
     ReservoirAllocationCommit,
     HoneyBadgerTransportReady,
     AvssTransportReady,
+    DirectClientPresence,
 }
 
 impl PreprocessingExchangePhase {
@@ -911,6 +990,7 @@ impl PreprocessingExchangePhase {
             Self::AvssReady => b"stoffel-avss-preprocessing-ready-v2",
             Self::ReservoirAllocationSnapshot => b"stoffel-reservoir-allocation-snapshot-v3",
             Self::ReservoirAllocationCommit => b"stoffel-reservoir-allocation-commit-v2",
+            Self::DirectClientPresence => b"stoffel-direct-client-presence-v1",
         }
     }
 }
@@ -3901,12 +3981,18 @@ async fn prepare_party_clients(
     client_inbox: &mut mpsc::Receiver<ExecutionInboundMessage>,
     expected_count: Option<usize>,
     expected_bindings: Option<&[ClientProtocolBinding]>,
+    hellos_received: bool,
     input_types: &BTreeMap<usize, Vec<ShareType>>,
     fallback_input_count: usize,
     n_parties: usize,
 ) -> Result<PartyClients, String> {
-    let bindings =
-        admit_execution_clients(client_inbox, expected_count, expected_bindings, n_parties).await?;
+    let bindings = match expected_bindings {
+        Some(bindings) if hellos_received => bindings.to_vec(),
+        _ => {
+            admit_execution_clients(client_inbox, expected_count, expected_bindings, n_parties)
+                .await?
+        }
+    };
     let manifest_driven = expected_bindings.is_some();
     Ok(PartyClients {
         input_setup: client_input_setup_plan(
@@ -4035,6 +4121,101 @@ where
             .checked_add(usize::try_from(count).map_err(|_| "input count exceeds usize")?)
             .ok_or_else(|| "input count overflows usize".to_owned())
     })
+}
+
+/// What a party tells a party-direct client once the parties agreed on who takes part:
+/// `DIRECT_CLIENT_SLOT_V1 || pool || slot (u32 LE)`, the pool byte being
+/// [`DIRECT_CLIENT_REQUIRED`], [`DIRECT_CLIENT_OPTIONAL`] or [`DIRECT_CLIENT_LEFT_OUT`], the slot
+/// numbered within its pool. A pre-registered client learns its slot this way.
+pub(crate) const DIRECT_CLIENT_SLOT_V1: &[u8] = b"STOFFEL_DIRECT_CLIENT_SLOT_V1";
+pub(crate) const DIRECT_CLIENT_REQUIRED: u8 = 0;
+pub(crate) const DIRECT_CLIENT_OPTIONAL: u8 = 1;
+/// The client reached too few parties in time and takes no part.
+pub(crate) const DIRECT_CLIENT_LEFT_OUT: u8 = 2;
+
+/// What a party tells a party-direct client once it has stored the client's inputs. The client
+/// leaves once `t + 1` parties said so: one of them is honest, and the broadcast that carried
+/// the masked inputs to it then reaches every honest party. Leaving earlier could drop messages
+/// the client's transport had queued but not yet sent.
+pub(crate) const DIRECT_CLIENT_INPUTS_STORED_V1: &[u8] = b"STOFFEL_DIRECT_CLIENT_INPUTS_STORED_V1";
+
+/// Tell a party-direct client that this party stored its inputs.
+async fn acknowledge_direct_client_inputs(
+    network: &ExecutionScopedNetwork,
+    party_id: usize,
+    client: &ClientProtocolBinding,
+) {
+    if let Err(error) = network
+        .send_to_client(client.route_id, DIRECT_CLIENT_INPUTS_STORED_V1)
+        .await
+    {
+        eprintln!(
+            "[party {party_id}] could not tell client {} its inputs were stored: {error:?}",
+            client.route_id
+        );
+    }
+}
+
+pub(crate) fn encode_direct_client_slot(pool: u8, slot: u32) -> Vec<u8> {
+    let mut message = Vec::with_capacity(DIRECT_CLIENT_SLOT_V1.len() + 5);
+    message.extend_from_slice(DIRECT_CLIENT_SLOT_V1);
+    message.push(pool);
+    message.extend_from_slice(&slot.to_le_bytes());
+    message
+}
+
+pub(crate) fn decode_direct_client_slot(message: &[u8]) -> Option<(u8, u32)> {
+    let rest = message.strip_prefix(DIRECT_CLIENT_SLOT_V1)?;
+    let (&pool, slot) = rest.split_first()?;
+    let slot = u32::from_le_bytes(slot.try_into().ok()?);
+    (pool <= DIRECT_CLIENT_LEFT_OUT).then_some((pool, slot))
+}
+
+/// The clients of a party-direct execution that reached every party, and the execution with
+/// its clients bound.
+struct DirectStart {
+    admission: AdmittedExecution,
+    bindings: Vec<ClientProtocolBinding>,
+}
+
+impl DirectStart {
+    fn optional_slots_taking_part(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bindings.iter().map(|binding| binding.manifest_slot)
+    }
+}
+
+/// Wait for the hellos of the clients in `wanted`, keyed by route ID: until every one of them
+/// said hello, or until `deadline`.
+async fn collect_direct_client_hellos(
+    client_inbox: &mut mpsc::Receiver<ExecutionInboundMessage>,
+    wanted: &BTreeMap<ClientId, bool>,
+    deadline: tokio::time::Instant,
+    cancellation: &CancellationToken,
+) -> Result<BTreeSet<ClientId>, String> {
+    let mut seen = BTreeSet::new();
+    loop {
+        if seen.len() == wanted.len() {
+            return Ok(seen);
+        }
+        let stop_at = deadline;
+        let inbound = tokio::select! {
+            _ = cancellation.cancelled() => {
+                return Err("cancelled while waiting for client hellos".to_owned());
+            }
+            _ = tokio::time::sleep_until(stop_at) => return Ok(seen),
+            inbound = client_inbox.recv() => inbound.ok_or_else(|| {
+                "execution client inbox closed while waiting for client hellos".to_owned()
+            })?,
+        };
+        if let ExecutionTransportSource::Client(route) = inbound.source {
+            if inbound.kind == ExecutionMessageKind::Control
+                && inbound.payload == EXECUTION_CLIENT_HELLO_V1
+                && wanted.contains_key(&route)
+            {
+                seen.insert(route);
+            }
+        }
+    }
 }
 
 /// Give `OptionalClientStore` the optional slots among `slots` that took part, in slot order.
@@ -4195,9 +4376,8 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         client_run,
     } = args;
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("install rustls crypto");
+    // Resolving the client's slot may already have installed it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let input_values = client_inputs
         .as_deref()
@@ -4227,7 +4407,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
             exit(13);
         });
     let ClientRun::Join {
-        slots: coordinator_client_slots,
+        slots: Some(coordinator_client_slots),
         pool: client_pool,
         wait_for_outputs,
     } = client_run
@@ -4426,9 +4606,8 @@ async fn run_hb_coordinator_client_for_field<F>(
 ) where
     F: SupportedMpcField,
 {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("install rustls crypto");
+    // Resolving the client's slot may already have installed it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let input_values = client_inputs
         .as_deref()
@@ -4461,7 +4640,7 @@ async fn run_hb_coordinator_client_for_field<F>(
             exit(13);
         });
     let ClientRun::Join {
-        slots: coordinator_client_slots,
+        slots: Some(coordinator_client_slots),
         pool: client_pool,
         wait_for_outputs,
     } = client_run
@@ -4827,6 +5006,9 @@ struct PartySetup<'a> {
     instance_id: u64,
     expected_client_count: Option<usize>,
     expected_client_bindings: Option<Arc<Vec<ClientProtocolBinding>>>,
+    /// The bindings' clients already said hello and the parties agreed on them (party-direct
+    /// inputs), so setup waits for no hello.
+    client_hellos_received: bool,
     expected_client_reservation_identities: Option<Arc<BTreeMap<ClientId, DurableIdentityDigest>>>,
     client_count_hint: usize,
     client_input_count: usize,
@@ -4858,6 +5040,7 @@ where
         instance_id,
         expected_client_count,
         expected_client_bindings,
+        client_hellos_received,
         expected_client_reservation_identities,
         client_count_hint,
         client_input_count,
@@ -4886,6 +5069,7 @@ where
         &mut execution_inbox.client,
         expected_client_count,
         expected_client_bindings.as_deref().map(Vec::as_slice),
+        client_hellos_received,
         client_input_types,
         client_input_count,
         n,
@@ -5380,6 +5564,9 @@ where
                     "[party {}] Stored inputs for protocol index {} in manifest slot {} (client {})",
                     my_id, protocol_index, binding.manifest_slot, binding.route_id
                 );
+                if client_hellos_received {
+                    acknowledge_direct_client_inputs(&control_network, my_id, binding).await;
+                }
             }
         }
     }
@@ -5406,6 +5593,7 @@ where
         instance_id,
         expected_client_count,
         expected_client_bindings,
+        client_hellos_received,
         expected_client_reservation_identities: _,
         client_count_hint,
         client_input_count,
@@ -5434,6 +5622,7 @@ where
         &mut execution_inbox.client,
         expected_client_count,
         expected_client_bindings.as_deref().map(Vec::as_slice),
+        client_hellos_received,
         client_input_types,
         client_input_count,
         n,
@@ -5871,6 +6060,9 @@ where
                     "[party {}] Stored AVSS inputs for protocol index {} in manifest slot {} (client {})",
                     my_id, protocol_index, binding.manifest_slot, binding.route_id
                 );
+                if client_hellos_received {
+                    acknowledge_direct_client_inputs(&control_network, my_id, binding).await;
+                }
             }
         }
     }
@@ -5963,6 +6155,7 @@ where
     let engine = setup_avss_party_for_curve::<F, G>(
         vm,
         PartySetup {
+            client_hellos_received: false,
             net,
             reply_mux: mux,
             execution_id,
@@ -6417,8 +6610,12 @@ impl PreparedNodeExecution for StandingPreparedExecution {
                 self.context.spec.execution_id
             )
         })?;
-        // An execution with optional clients has no bundle: see `prepare`.
-        let preprocessing_bundle = match self.admission.first_optional_slot {
+        // An execution with optional clients or party-direct inputs has no bundle: see `prepare`.
+        let preprocessing_bundle = match self
+            .admission
+            .first_optional_slot
+            .or(self.admission.direct.map(|_| 0))
+        {
             Some(_) => None,
             None => Some(self.preprocessing_bundle.take().ok_or_else(|| {
                 format!(
@@ -6862,6 +7059,7 @@ impl StandingRunnerExecutionHandler {
         let client_input_types = manifest_client_input_types(&program.client_io_manifest, None);
         let execution_tasks = ExecutionTaskGroup::child_of(&self.reservoir_cancellation);
         let mut setup = Some(PartySetup {
+            client_hellos_received: false,
             net: Arc::clone(&self.network),
             reply_mux: self.mux.clone(),
             execution_id,
@@ -7004,6 +7202,7 @@ impl StandingRunnerExecutionHandler {
         program: &StandingProgram,
         client_input_types: &BTreeMap<usize, Vec<ShareType>>,
         client_input_count: usize,
+        direct: Option<&DirectStart>,
     ) -> Result<VmCooperativeExecutionMetrics, String>
     where
         F: SupportedMpcField,
@@ -7048,85 +7247,96 @@ impl StandingRunnerExecutionHandler {
             .await
             .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
             .with_browser_sessions(self.node_rpc.browser_sessions());
-        eprintln!("[party {}] proposing Preprocessing", self.party_id);
-        coord
-            .start_preprocessing()
-            .await
-            .map_err(|error| error.to_string())?;
-        coord
-            .wait_for_round(Round::Preprocessing)
-            .await
-            .map_err(|error| error.to_string())?;
-
-        engine.enable_client_output_capture().await;
-        let client_slots = self.coordinator_client_slots(admission, program)?;
-        let input_total = client_slots.n_inputs() as usize;
-        let client_roster = admission
-            .clients
-            .iter()
-            .map(|client| client.manifest_slot)
-            .collect::<Vec<_>>();
-        let client_input_slots = manifest_client_input_slots(client_input_types);
-        let input_client_ids = input_client_ids_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        );
-        let client_input_slots_by_id = input_client_slot_map_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        )?;
-        collect_hb_coordinator_inputs(
-            vm,
-            &engine,
-            &mut coord,
-            self.node_rpc.as_ref(),
-            execution_id,
-            if admission.open {
-                InputClients::Open {
-                    slots: &client_slots,
-                }
-            } else {
-                InputClients::Named {
-                    ids: &input_client_ids,
-                    slots_by_id: &client_input_slots_by_id,
-                }
-            },
-            Some(input_total),
-            client_input_count,
-            client_input_types,
-            standing_preproc_pool_program_id(self.pool_id, admission.program_id),
-            0,
-            self.party_id,
-            admission.first_optional_slot,
-        )
-        .await?;
-
-        eprintln!("[party {}] proposing MPCExecution", self.party_id);
-        lifecycle_coord
-            .start_mpc()
-            .await
-            .map_err(|error| error.to_string())?;
-        lifecycle_coord
-            .wait_for_round(Round::MPCExecution)
-            .await
-            .map_err(|error| error.to_string())?;
-        // The coordinator has frozen its client admissions by now, so an open
-        // execution can name the clients that receive its outputs.
         let bound_admission;
-        let admission = if admission.open {
-            let bound = lifecycle_coord
-                .get_client_admissions()
-                .await
-                .map_err(|error| format!("read the execution's client admissions: {error}"))?;
-            bound_admission = admission
-                .with_bound_clients(&bound)
-                .map_err(|error| error.to_string())?;
-            &bound_admission
+        let admission = if let Some(direct) = direct {
+            // The parties already ran the rounds to MPCExecution and stored the inputs of the
+            // clients that reached them all.
+            engine.enable_client_output_capture().await;
+            if let Some(first) = admission.first_optional_slot {
+                install_vm_optional_clients(vm, first, direct.optional_slots_taking_part())?;
+            }
+            &direct.admission
         } else {
+            eprintln!("[party {}] proposing Preprocessing", self.party_id);
+            coord
+                .start_preprocessing()
+                .await
+                .map_err(|error| error.to_string())?;
+            coord
+                .wait_for_round(Round::Preprocessing)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            engine.enable_client_output_capture().await;
+            let client_slots = self.coordinator_client_slots(admission, program)?;
+            let input_total = client_slots.n_inputs() as usize;
+            let client_roster = admission
+                .clients
+                .iter()
+                .map(|client| client.manifest_slot)
+                .collect::<Vec<_>>();
+            let client_input_slots = manifest_client_input_slots(client_input_types);
+            let input_client_ids = input_client_ids_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
+                client_input_count,
+            );
+            let client_input_slots_by_id = input_client_slot_map_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
+                client_input_count,
+            )?;
+            collect_hb_coordinator_inputs(
+                vm,
+                &engine,
+                &mut coord,
+                self.node_rpc.as_ref(),
+                execution_id,
+                if admission.open {
+                    InputClients::Open {
+                        slots: &client_slots,
+                    }
+                } else {
+                    InputClients::Named {
+                        ids: &input_client_ids,
+                        slots_by_id: &client_input_slots_by_id,
+                    }
+                },
+                Some(input_total),
+                client_input_count,
+                client_input_types,
+                standing_preproc_pool_program_id(self.pool_id, admission.program_id),
+                0,
+                self.party_id,
+                admission.first_optional_slot,
+            )
+            .await?;
+
+            eprintln!("[party {}] proposing MPCExecution", self.party_id);
+            lifecycle_coord
+                .start_mpc()
+                .await
+                .map_err(|error| error.to_string())?;
+            lifecycle_coord
+                .wait_for_round(Round::MPCExecution)
+                .await
+                .map_err(|error| error.to_string())?;
+            // The coordinator has frozen its client admissions by now, so an open
+            // execution can name the clients that receive its outputs.
+            let admission = if admission.open {
+                let bound = lifecycle_coord
+                    .get_client_admissions()
+                    .await
+                    .map_err(|error| format!("read the execution's client admissions: {error}"))?;
+                bound_admission = admission
+                    .with_bound_clients(&bound)
+                    .map_err(|error| error.to_string())?;
+                &bound_admission
+            } else {
+                admission
+            };
             admission
         };
         validate_boolean_client_inputs(
@@ -7191,6 +7401,7 @@ impl StandingRunnerExecutionHandler {
         program: &StandingProgram,
         client_input_types: &BTreeMap<usize, Vec<ShareType>>,
         client_input_count: usize,
+        direct: Option<&DirectStart>,
     ) -> Result<VmCooperativeExecutionMetrics, String>
     where
         F: SupportedMpcField,
@@ -7235,159 +7446,170 @@ impl StandingRunnerExecutionHandler {
             .await
             .map_err(|error| format!("connect to standing lifecycle coordinator: {error}"))?
             .with_browser_sessions(self.node_rpc.browser_sessions());
-        eprintln!("[party {}] proposing Preprocessing", self.party_id);
-        coord
-            .start_preprocessing()
-            .await
-            .map_err(|error| error.to_string())?;
-        coord
-            .wait_for_round(Round::Preprocessing)
-            .await
-            .map_err(|error| error.to_string())?;
-
-        engine.enable_client_output_capture().await;
-        let client_slots = self.coordinator_client_slots(admission, program)?;
-        let input_total = client_slots.n_inputs() as usize;
-        let client_input_slots = manifest_client_input_slots(client_input_types);
-        let client_roster = admission
-            .clients
-            .iter()
-            .map(|client| client.manifest_slot)
-            .collect::<Vec<_>>();
-        let client_input_slots_by_id = input_client_slot_map_from_output_ids(
-            &admission.expected_client_public_keys,
-            &client_roster,
-            &client_input_slots,
-            client_input_count,
-        )?;
-        if input_total > 0 {
-            let mask_shares = {
-                let node = engine.node_handle().lock().await;
-                let shares = node
-                    .preprocessing_material
-                    .lock()
-                    .await
-                    .take_v_random_shares(input_total)
-                    .map_err(|error| {
-                        format!(
-                            "not enough AVSS random shares for {input_total} client inputs: {error:?}"
-                        )
-                    })?;
-                shares
-            };
-            eprintln!("[party {}] proposing InputMaskReservation", self.party_id);
-            coord
-                .reserve_input_masks()
-                .await
-                .map_err(|error| error.to_string())?;
-            coord
-                .wait_for_round(Round::InputMaskReservation)
-                .await
-                .map_err(|error| error.to_string())?;
-            // With optional slots the coordinator decides at InputCollection which optional
-            // clients take part. Masks stay indexed by the coordinator's input index.
-            let optional = admission.first_optional_slot.is_some();
-            let reserved_input_count = if optional {
-                eprintln!("[party {}] proposing InputCollection", self.party_id);
-                coord
-                    .collect_inputs()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                coord
-                    .wait_for_round(Round::InputCollection)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                coordinator_input_count_taking_part(&mut coord).await?
-            } else {
-                input_total
-            };
-            let client_to_indices = normalize_client_to_indices(
-                coord
-                    .wait_for_indices(reserved_input_count as u64)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
-            let client_input_slots_by_id = if admission.open {
-                open_input_client_slots(
-                    &client_to_indices,
-                    &client_slots,
-                    admission.first_optional_slot,
-                )?
-            } else {
-                client_input_slots_by_id
-            };
-            self.node_rpc
-                .add_assigned_reserved_indices_for_execution(
-                    execution_id,
-                    sorted_assigned_mask_reservations(&client_to_indices),
-                )
-                .await
-                .map_err(|error| format!("add AVSS reserved-index batch: {error:?}"))?;
-            let mask_share_pairs: Vec<(u64, &_)> = mask_shares
-                .iter()
-                .enumerate()
-                .map(|(index, share)| (index as u64, share))
-                .collect();
-            self.node_rpc
-                .add_mask_shares_for_execution(execution_id, &mask_share_pairs)
-                .await
-                .map_err(|error| format!("add AVSS mask shares: {error:?}"))?;
-            if !optional {
-                eprintln!("[party {}] proposing InputCollection", self.party_id);
-                coord
-                    .collect_inputs()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                coord
-                    .wait_for_round(Round::InputCollection)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            let client_inputs = coord
-                .wait_for_inputs(reserved_input_count as u64, mask_shares)
-                .await
-                .map_err(|error| error.to_string())?;
-            store_reserved_client_inputs_feldman::<F, G, _>(
-                vm,
-                &client_to_indices,
-                client_inputs,
-                client_input_count,
-                &client_input_slots_by_id,
-                client_input_types,
-            )?;
-            if let Some(first) = admission.first_optional_slot {
-                install_vm_optional_clients(
-                    vm,
-                    first,
-                    client_to_indices
-                        .keys()
-                        .filter_map(|client| client_input_slots_by_id.get(client).copied()),
-                )?;
-            }
-        }
-
-        eprintln!("[party {}] proposing MPCExecution", self.party_id);
-        lifecycle_coord
-            .start_mpc()
-            .await
-            .map_err(|error| error.to_string())?;
-        lifecycle_coord
-            .wait_for_round(Round::MPCExecution)
-            .await
-            .map_err(|error| error.to_string())?;
-        // The coordinator has frozen its client admissions by now, so an open
-        // execution can name the clients that receive its outputs.
         let bound_admission;
-        let admission = if admission.open {
-            let bound = lifecycle_coord
-                .get_client_admissions()
-                .await
-                .map_err(|error| format!("read the execution's client admissions: {error}"))?;
-            bound_admission = admission
-                .with_bound_clients(&bound)
-                .map_err(|error| error.to_string())?;
-            &bound_admission
+        let admission = if let Some(direct) = direct {
+            // The parties already ran the rounds to MPCExecution and stored the inputs of the
+            // clients that reached them all.
+            engine.enable_client_output_capture().await;
+            if let Some(first) = admission.first_optional_slot {
+                install_vm_optional_clients(vm, first, direct.optional_slots_taking_part())?;
+            }
+            &direct.admission
         } else {
+            eprintln!("[party {}] proposing Preprocessing", self.party_id);
+            coord
+                .start_preprocessing()
+                .await
+                .map_err(|error| error.to_string())?;
+            coord
+                .wait_for_round(Round::Preprocessing)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            engine.enable_client_output_capture().await;
+            let client_slots = self.coordinator_client_slots(admission, program)?;
+            let input_total = client_slots.n_inputs() as usize;
+            let client_input_slots = manifest_client_input_slots(client_input_types);
+            let client_roster = admission
+                .clients
+                .iter()
+                .map(|client| client.manifest_slot)
+                .collect::<Vec<_>>();
+            let client_input_slots_by_id = input_client_slot_map_from_output_ids(
+                &admission.expected_client_public_keys,
+                &client_roster,
+                &client_input_slots,
+                client_input_count,
+            )?;
+            if input_total > 0 {
+                let mask_shares = {
+                    let node = engine.node_handle().lock().await;
+                    let shares = node
+                        .preprocessing_material
+                        .lock()
+                        .await
+                        .take_v_random_shares(input_total)
+                        .map_err(|error| {
+                            format!(
+                                "not enough AVSS random shares for {input_total} client inputs: {error:?}"
+                            )
+                        })?;
+                    shares
+                };
+                eprintln!("[party {}] proposing InputMaskReservation", self.party_id);
+                coord
+                    .reserve_input_masks()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coord
+                    .wait_for_round(Round::InputMaskReservation)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // With optional slots the coordinator decides at InputCollection which optional
+                // clients take part. Masks stay indexed by the coordinator's input index.
+                let optional = admission.first_optional_slot.is_some();
+                let reserved_input_count = if optional {
+                    eprintln!("[party {}] proposing InputCollection", self.party_id);
+                    coord
+                        .collect_inputs()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    coord
+                        .wait_for_round(Round::InputCollection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    coordinator_input_count_taking_part(&mut coord).await?
+                } else {
+                    input_total
+                };
+                let client_to_indices = normalize_client_to_indices(
+                    coord
+                        .wait_for_indices(reserved_input_count as u64)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                );
+                let client_input_slots_by_id = if admission.open {
+                    open_input_client_slots(
+                        &client_to_indices,
+                        &client_slots,
+                        admission.first_optional_slot,
+                    )?
+                } else {
+                    client_input_slots_by_id
+                };
+                self.node_rpc
+                    .add_assigned_reserved_indices_for_execution(
+                        execution_id,
+                        sorted_assigned_mask_reservations(&client_to_indices),
+                    )
+                    .await
+                    .map_err(|error| format!("add AVSS reserved-index batch: {error:?}"))?;
+                let mask_share_pairs: Vec<(u64, &_)> = mask_shares
+                    .iter()
+                    .enumerate()
+                    .map(|(index, share)| (index as u64, share))
+                    .collect();
+                self.node_rpc
+                    .add_mask_shares_for_execution(execution_id, &mask_share_pairs)
+                    .await
+                    .map_err(|error| format!("add AVSS mask shares: {error:?}"))?;
+                if !optional {
+                    eprintln!("[party {}] proposing InputCollection", self.party_id);
+                    coord
+                        .collect_inputs()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    coord
+                        .wait_for_round(Round::InputCollection)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let client_inputs = coord
+                    .wait_for_inputs(reserved_input_count as u64, mask_shares)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                store_reserved_client_inputs_feldman::<F, G, _>(
+                    vm,
+                    &client_to_indices,
+                    client_inputs,
+                    client_input_count,
+                    &client_input_slots_by_id,
+                    client_input_types,
+                )?;
+                if let Some(first) = admission.first_optional_slot {
+                    install_vm_optional_clients(
+                        vm,
+                        first,
+                        client_to_indices
+                            .keys()
+                            .filter_map(|client| client_input_slots_by_id.get(client).copied()),
+                    )?;
+                }
+            }
+
+            eprintln!("[party {}] proposing MPCExecution", self.party_id);
+            lifecycle_coord
+                .start_mpc()
+                .await
+                .map_err(|error| error.to_string())?;
+            lifecycle_coord
+                .wait_for_round(Round::MPCExecution)
+                .await
+                .map_err(|error| error.to_string())?;
+            // The coordinator has frozen its client admissions by now, so an open
+            // execution can name the clients that receive its outputs.
+            let admission = if admission.open {
+                let bound = lifecycle_coord
+                    .get_client_admissions()
+                    .await
+                    .map_err(|error| format!("read the execution's client admissions: {error}"))?;
+                bound_admission = admission
+                    .with_bound_clients(&bound)
+                    .map_err(|error| error.to_string())?;
+                &bound_admission
+            } else {
+                admission
+            };
             admission
         };
         validate_boolean_client_inputs(
@@ -7442,6 +7664,191 @@ impl StandingRunnerExecutionHandler {
         Ok(metrics)
     }
 
+    /// A coordinator connection for this execution's round control.
+    async fn lifecycle_coordinator<F, S>(
+        &self,
+        admission: &AdmittedExecution,
+    ) -> Result<OffChainCoordinatorClient<F, S>, String>
+    where
+        F: FftField,
+        S: ShareBound<F>,
+    {
+        Ok(
+            OffChainCoordinatorClient::<F, S>::start_rpc_client_for_execution_with_server_identity(
+                &self.coordinator.host,
+                self.coordinator.port,
+                self.coordinator.pin(),
+                self.coordinator.expected_roster_digest(),
+                coordinator_execution_id(admission.execution_id),
+                self.node_cert_der.clone(),
+                self.node_key_der.clone(),
+                self.coordinator.trust(),
+            )
+            .await
+            .map_err(|error| format!("connect to standing coordinator: {error}"))?
+            .with_browser_sessions(self.node_rpc.browser_sessions()),
+        )
+    }
+
+    /// Start a party-direct execution: skip the coordinator's input rounds, which freezes the
+    /// clients bound to an open execution, then wait for the clients' hellos and agree with the
+    /// other parties on which clients reached them all. A required client that did not aborts
+    /// the execution; an optional one is left out. Each client that said hello here is told its
+    /// slot, or that it was left out.
+    ///
+    /// Any one party can leave a client out, by claiming it never heard from it, or abort the
+    /// execution the same way for a required one. It learns no input by doing so, and every
+    /// party runs on the same clients' inputs.
+    async fn start_direct_execution<F, S>(
+        &self,
+        coord: &mut OffChainCoordinatorClient<F, S>,
+        admission: &AdmittedExecution,
+        policy: DirectInputPolicy,
+        client_input_types: &BTreeMap<usize, Vec<ShareType>>,
+        inbox: &mut ExecutionInbox,
+        cancellation: &CancellationToken,
+    ) -> Result<DirectStart, String>
+    where
+        F: FftField,
+        S: ShareBound<F>,
+    {
+        eprintln!("[party {}] proposing Preprocessing", self.party_id);
+        coord
+            .start_preprocessing()
+            .await
+            .map_err(|error| error.to_string())?;
+        coord
+            .wait_for_round(Round::Preprocessing)
+            .await
+            .map_err(|error| error.to_string())?;
+        eprintln!("[party {}] proposing MPCExecution", self.party_id);
+        coord.start_mpc().await.map_err(|error| error.to_string())?;
+        coord
+            .wait_for_round(Round::MPCExecution)
+            .await
+            .map_err(|error| error.to_string())?;
+        let admission = if admission.open {
+            let bound = coord
+                .get_client_admissions()
+                .await
+                .map_err(|error| format!("read the execution's client admissions: {error}"))?;
+            let bound = admission
+                .with_bound_clients(&bound)
+                .map_err(|error| error.to_string())?;
+            self.mux
+                .install_client_identities(
+                    admission.execution_id,
+                    bound.expected_client_certificate_identities.clone(),
+                )
+                .map_err(|error| format!("admit the execution's clients: {error}"))?;
+            bound
+        } else {
+            admission.clone()
+        };
+
+        // Route ID = position in the admitted roster. Clients without inputs need not connect.
+        let first_optional = admission.first_optional_slot;
+        let is_required = |slot: usize| first_optional.is_none_or(|first| slot < first);
+        let wanted = admission
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| {
+                client_input_types
+                    .get(&client.manifest_slot)
+                    .is_some_and(|types| !types.is_empty())
+            })
+            .map(|(route, client)| (route, is_required(client.manifest_slot)))
+            .collect::<BTreeMap<_, _>>();
+        let seen = collect_direct_client_hellos(
+            &mut inbox.client,
+            &wanted,
+            tokio::time::Instant::now() + policy.grace_period,
+            cancellation,
+        )
+        .await?;
+        let presence = (0..admission.clients.len())
+            .map(|route| seen.contains(&route))
+            .collect::<Vec<_>>();
+        let control_network =
+            ExecutionScopedNetwork::for_party((*self.network).clone(), admission.execution_id)
+                .map_err(|error| format!("create direct-client presence transport: {error}"))?
+                .with_reply_mux(self.mux.clone())
+                .with_message_kind(ExecutionMessageKind::Control);
+        let (reports, _) = preprocessing_transcript_exchange(
+            &control_network,
+            &mut inbox.control,
+            admission.execution_id,
+            self.party_id,
+            self.parties,
+            cancellation,
+            execution_coordination_timeout(),
+            PreprocessingExchangePhase::DirectClientPresence,
+            &presence,
+        )
+        .await?;
+        if reports.iter().any(|report| report.len() != presence.len()) {
+            return Err("a party's direct-client presence report has the wrong size".to_owned());
+        }
+        let present = |route: usize| reports.iter().all(|report| report[route]);
+
+        let required_slots = first_optional.unwrap_or(admission.clients.len());
+        let pool_slot = |slot: usize| match first_optional {
+            Some(first) if slot >= first => (DIRECT_CLIENT_OPTIONAL, slot - first),
+            _ => (DIRECT_CLIENT_REQUIRED, slot),
+        };
+        // Tell every client that reached this party what became of it.
+        for &route in &seen {
+            let slot = admission.clients[route].manifest_slot;
+            let (pool, pool_slot) = if present(route) {
+                pool_slot(slot)
+            } else {
+                (DIRECT_CLIENT_LEFT_OUT, 0)
+            };
+            let message = encode_direct_client_slot(pool, pool_slot as u32);
+            if let Err(error) = control_network.send_to_client(route, &message).await {
+                eprintln!(
+                    "[party {}] could not tell client {route} its slot: {error:?}",
+                    self.party_id
+                );
+            }
+        }
+        if let Some((&route, _)) = wanted
+            .iter()
+            .find(|(route, required)| **required && !present(**route))
+        {
+            return Err(format!(
+                "the required client in slot {} did not reach every party within {}s",
+                admission.clients[route].manifest_slot,
+                policy.grace_period.as_secs()
+            ));
+        }
+        debug_assert!(required_slots <= admission.clients.len());
+        let bindings = wanted
+            .keys()
+            .copied()
+            .filter(|route| present(*route))
+            .enumerate()
+            .map(|(ordinal, route)| {
+                Ok(ClientProtocolBinding {
+                    protocol_index: client_protocol_id(self.parties, ordinal)?,
+                    route_id: route,
+                    manifest_slot: admission.clients[route].manifest_slot,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        eprintln!(
+            "[party {}] {} of {} direct clients reached every party",
+            self.party_id,
+            bindings.len(),
+            wanted.len()
+        );
+        Ok(DirectStart {
+            admission,
+            bindings,
+        })
+    }
+
     async fn execute_inner(
         &self,
         admission: &AdmittedExecution,
@@ -7487,6 +7894,7 @@ impl StandingRunnerExecutionHandler {
         let preproc_program_id =
             standing_preproc_pool_program_id(self.pool_id, admission.program_id);
         let mut setup = Some(PartySetup {
+            client_hellos_received: false,
             net: Arc::clone(&self.network),
             reply_mux: self.mux.clone(),
             execution_id,
@@ -7527,11 +7935,34 @@ impl StandingRunnerExecutionHandler {
             MpcBackendKind::HoneyBadger => {
                 macro_rules! setup_hb_standing {
                     ($F:ty, $G:ty) => {{
-                        let engine = setup_hb_party_for_curve::<$F, $G>(
-                            &mut vm,
-                            setup.take().expect("execution setup is consumed once"),
-                        )
-                        .await?;
+                        let mut party_setup =
+                            setup.take().expect("execution setup is consumed once");
+                        let direct = match admission.direct {
+                            Some(policy) => {
+                                let mut coord = self
+                                    .lifecycle_coordinator::<$F, HbCoordinatorShare<$F>>(admission)
+                                    .await?;
+                                let start = self
+                                    .start_direct_execution(
+                                        &mut coord,
+                                        admission,
+                                        policy,
+                                        &client_input_types,
+                                        &mut party_setup.execution_inbox,
+                                        &context.cancellation,
+                                    )
+                                    .await?;
+                                party_setup.expected_client_bindings =
+                                    Some(Arc::new(start.bindings.clone()));
+                                party_setup.client_hellos_received = true;
+                                // No masks are reserved at the coordinator.
+                                party_setup.expected_client_reservation_identities = None;
+                                Some(start)
+                            }
+                            None => None,
+                        };
+                        let engine =
+                            setup_hb_party_for_curve::<$F, $G>(&mut vm, party_setup).await?;
                         self.execute_hb_standing(
                             &mut vm,
                             engine,
@@ -7539,6 +7970,7 @@ impl StandingRunnerExecutionHandler {
                             program,
                             &client_input_types,
                             manifest_client_input_count,
+                            direct.as_ref(),
                         )
                         .await?
                     }};
@@ -7553,11 +7985,36 @@ impl StandingRunnerExecutionHandler {
             MpcBackendKind::Avss => {
                 macro_rules! setup_avss_standing {
                     ($F:ty, $G:ty) => {{
-                        let engine = setup_avss_party_for_curve::<$F, $G>(
-                            &mut vm,
-                            setup.take().expect("execution setup is consumed once"),
-                        )
-                        .await?;
+                        let mut party_setup =
+                            setup.take().expect("execution setup is consumed once");
+                        let direct = match admission.direct {
+                            Some(policy) => {
+                                let mut coord = self
+                                    .lifecycle_coordinator::<$F, AvssCoordinatorShare<$F, $G>>(
+                                        admission,
+                                    )
+                                    .await?;
+                                let start = self
+                                    .start_direct_execution(
+                                        &mut coord,
+                                        admission,
+                                        policy,
+                                        &client_input_types,
+                                        &mut party_setup.execution_inbox,
+                                        &context.cancellation,
+                                    )
+                                    .await?;
+                                party_setup.expected_client_bindings =
+                                    Some(Arc::new(start.bindings.clone()));
+                                party_setup.client_hellos_received = true;
+                                // No masks are reserved at the coordinator.
+                                party_setup.expected_client_reservation_identities = None;
+                                Some(start)
+                            }
+                            None => None,
+                        };
+                        let engine =
+                            setup_avss_party_for_curve::<$F, $G>(&mut vm, party_setup).await?;
                         self.execute_avss_standing(
                             &mut vm,
                             engine,
@@ -7565,6 +8022,7 @@ impl StandingRunnerExecutionHandler {
                             program,
                             &client_input_types,
                             manifest_client_input_count,
+                            direct.as_ref(),
                         )
                         .await?
                     }};
@@ -7621,7 +8079,11 @@ impl StandingExecutionHandler for StandingRunnerExecutionHandler {
         // The reservoir holds what the program's fixed clients need. How many optional clients
         // an execution has is set at submit, so an execution with optional clients makes its
         // preprocessing when it runs, sized to its pool.
-        let preprocessing_bundle = match admission.first_optional_slot {
+        // So does a party-direct execution, whose clients are known only once they said hello.
+        let preprocessing_bundle = match admission
+            .first_optional_slot
+            .or(admission.direct.map(|_| 0))
+        {
             Some(_) => None,
             None => Some(
                 self.reserve_reservoir_bundle(
@@ -8480,7 +8942,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
 
     let has_offchain_coordinator = is_flag_present(&raw_args, "--off-chain-coord");
     let has_onchain_coordinator = is_flag_present(&raw_args, "--on-chain-coord");
-    let has_coordinator = has_offchain_coordinator || has_onchain_coordinator;
     let peer_hints = parse_peer_hints(&raw_args).unwrap_or_else(|error| {
         eprintln!("Error: {error}");
         exit(2);
@@ -8494,18 +8955,15 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
         // reach that node set, by the coordinator it pinned — so
         // `--off-chain-coord` and its `--coord-cert` are not optional, and the
         // client's own identity is what the coordinator admitted it under.
+        // The one exception is a pre-registered client of a party-direct
+        // execution (`--client-transport-servers`): it authenticates the
+        // parties itself and never contacts the coordinator.
         exit_on_cli_configuration_error(validate_required_cli_parameters(
             "client mode",
             &[
                 (
                     "a positional program or --program (or explicit --raw-client-io)",
                     client_program.is_some() || raw_client_io,
-                ),
-                (
-                    "--client-slot or --optional-slot",
-                    outputs_only
-                        || is_flag_present(&raw_args, "--client-slot")
-                        || is_flag_present(&raw_args, "--optional-slot"),
                 ),
                 ("--n-parties", is_flag_present(&raw_args, "--n-parties")),
                 ("--servers", is_flag_present(&raw_args, "--servers")),
@@ -8515,7 +8973,9 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 ),
                 (
                     "--off-chain-coord",
-                    is_flag_present(&raw_args, "--off-chain-coord"),
+                    is_flag_present(&raw_args, "--off-chain-coord")
+                        || (!outputs_only
+                            && is_flag_present(&raw_args, "--client-transport-servers")),
                 ),
                 ("--cert", is_flag_present(&raw_args, "--cert")),
                 ("--key", is_flag_present(&raw_args, "--key")),
@@ -8839,21 +9299,21 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
 
     // §9.A: the pin is resolved before any coordinator connection exists, and
     // the endpoint type cannot be built without it.
+    // A client dials the coordinator and the nodes; a party dials the
+    // coordinator and serves its clients.
+    let cohort_trust = cohort_trust_from_args(
+        &raw_args,
+        coord_host_port
+            .iter()
+            .chain(&server_addrs)
+            .map(|(host, _)| host.as_str()),
+        rpc_addr.iter().map(|(host, _)| host.as_str()),
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        exit(2);
+    });
     let mut coord_addr: Option<CoordinatorEndpoint> = {
-        // A client dials the coordinator and the nodes; a party dials the
-        // coordinator and serves its clients.
-        let cohort_trust = cohort_trust_from_args(
-            &raw_args,
-            coord_host_port
-                .iter()
-                .chain(&server_addrs)
-                .map(|(host, _)| host.as_str()),
-            rpc_addr.iter().map(|(host, _)| host.as_str()),
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("Error: {error}");
-            exit(2);
-        });
         let pin = resolve_coordinator_pin(coord_host_port.is_some(), coord_cert_path.as_deref())
             .unwrap_or_else(|error| {
                 eprintln!("Error: {error}");
@@ -8863,7 +9323,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             (Some(addr), Some(pin)) => Some(CoordinatorEndpoint::new(
                 addr,
                 pin,
-                cohort_trust,
+                cohort_trust.clone(),
                 roster_expectations.digest,
             )),
             _ => None,
@@ -8944,15 +9404,102 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             client_inputs.is_some(),
             client_slots.is_some(),
         ));
-        let client_run = if outputs_only {
+        let mut client_run = if outputs_only {
             ClientRun::FetchOutputs
         } else {
             ClientRun::Join {
-                slots: client_slots.expect("--client-slot checked above"),
+                slots: client_slots,
                 pool: client_pool,
                 wait_for_outputs: !submit_only,
             }
         };
+        let direct_inputs = !client_transport_addrs.is_empty();
+        if let ClientRun::Join { slots, pool, .. } = &mut client_run {
+            match &coord_addr {
+                Some(endpoint) => {
+                    let resolved = resolve_client_slots(
+                        endpoint,
+                        require_network_execution_id(execution_id),
+                        cert_der.as_deref().expect("--cert required in client mode"),
+                        key_der.as_deref().expect("--key required in client mode"),
+                        *slots,
+                        *pool,
+                        direct_inputs,
+                    )
+                    .await
+                    .unwrap_or_else(|error| {
+                        eprintln!("Error: {error}");
+                        exit(2);
+                    });
+                    (*slots, *pool) = resolved;
+                }
+                None if slots.is_some() => {
+                    eprintln!(
+                        "Error: --client-slot and --optional-slot bind a slot of an open execution \
+                         at the coordinator; a pre-registered client's certificate names its slot"
+                    );
+                    exit(2);
+                }
+                None => {}
+            }
+        }
+        if direct_inputs {
+            let ClientRun::Join { slots, pool, .. } = client_run else {
+                eprintln!(
+                    "Error: --outputs-only fetches the outputs from the coordinator; leave out \
+                     --client-transport-servers"
+                );
+                exit(2);
+            };
+            let backend = mpc_backend
+                .as_deref()
+                .map(MpcBackendKind::from_str)
+                .transpose()
+                .unwrap_or_else(|error| {
+                    eprintln!("Error: {error}");
+                    exit(2);
+                })
+                .unwrap_or_default();
+            let curve = mpc_curve
+                .as_deref()
+                .map(MpcCurveConfig::from_str)
+                .transpose()
+                .unwrap_or_else(|error| {
+                    eprintln!("Error: {error}");
+                    exit(2);
+                })
+                .unwrap_or_default();
+            let n = n_parties.unwrap_or(server_addrs.len());
+            let manifest = client_program
+                .as_deref()
+                .filter(|_| !raw_client_io)
+                .map(|path| {
+                    load_client_program(path)
+                        .map(|binary| binary.client_io_manifest)
+                        .unwrap_or_else(|error| {
+                            eprintln!("Error: {error}");
+                            exit(2);
+                        })
+                });
+            direct_client::run_direct_client(direct_client::DirectClientArgs {
+                execution_id: require_network_execution_id(execution_id),
+                backend,
+                curve,
+                n,
+                t: threshold.unwrap_or((n.saturating_sub(1)) / 3),
+                node_rpc: server_addrs,
+                transport: client_transport_addrs,
+                trust: cohort_trust,
+                cert_der: cert_der.expect("--cert required in client mode"),
+                key_der: key_der.expect("--key required in client mode"),
+                coordinator: coord_addr,
+                open_slots: slots.map(|slots| (slots, pool)),
+                manifest,
+                inputs: client_inputs,
+            })
+            .await;
+            return std::process::ExitCode::SUCCESS;
+        }
         // Raw I/O reads no program: the coordinator's answer has to match the
         // given input count.
         if let Some(program_path) = client_program.as_deref().filter(|_| !raw_client_io) {
@@ -8968,6 +9515,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     );
                 }
                 ClientRun::Join { slots, pool, .. } => {
+                    let slots = slots.expect("the slots were resolved above");
                     let semantics = client_slot_semantics(&binary.client_io_manifest, slots, pool)
                         .unwrap_or_else(|error| {
                             eprintln!("Error: {error}");
@@ -9013,11 +9561,6 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             exit_on_cli_configuration_error(Err(
                 "client mode requires at least one input or requested output".to_owned(),
             ));
-        }
-        if has_coordinator && !client_transport_addrs.is_empty() {
-            eprintln!(
-                "Warning: --client-transport-servers is deprecated and ignored; output-only clients receive outputs through the coordinator"
-            );
         }
 
         // Every client reaches its nodes through the coordinator: the
@@ -9840,6 +10383,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                         match setup_hb_party_for_curve::<$F, $G>(
                             &mut vm,
                             PartySetup {
+                                client_hellos_received: false,
                                 net: net.clone(),
                                 reply_mux: mux.clone(),
                                 execution_id,
@@ -9895,6 +10439,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     >(
                         &mut vm,
                         PartySetup {
+                            client_hellos_received: false,
                             net: net.clone(),
                             reply_mux: mux.clone(),
                             execution_id,
@@ -10061,6 +10606,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                         match setup_avss_party_for_curve::<$F, $G>(
                             &mut vm,
                             PartySetup {
+                                client_hellos_received: false,
                                 net: net.clone(),
                                 reply_mux: mux.clone(),
                                 execution_id,
@@ -12256,3 +12802,6 @@ mod tests {
         assert_eq!(parsed.to_string(), hex);
     }
 }
+
+// After the backend dispatch macros, which it uses.
+mod direct_client;

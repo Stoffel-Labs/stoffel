@@ -538,7 +538,9 @@ struct ExecutionInboxSenders {
     control: mpsc::Sender<ExecutionInboundMessage>,
     client: mpsc::Sender<ExecutionInboundMessage>,
     disabled_routes: AtomicU8,
-    expected_client_identities: Option<Vec<CertificateIdentity>>,
+    /// Fixed at registration, except that an empty roster may be filled once
+    /// ([`ExecutionTransportMux::install_client_identities`]).
+    expected_client_identities: RwLock<Option<Vec<CertificateIdentity>>>,
     client_routes: Mutex<HashMap<ClientId, Weak<dyn PeerConnection>>>,
     execution_bytes: Arc<Semaphore>,
     execution_items: Arc<Semaphore>,
@@ -607,10 +609,31 @@ pub enum ExecutionTransportError {
     ClientCertificateIdentityUnavailable { execution_id: ExecutionId },
     #[error("certificate is not authorized for execution {execution_id}")]
     UnauthorizedClientCertificate { execution_id: ExecutionId },
+    #[error("execution {0} is not registered")]
+    UnknownExecution(ExecutionId),
+    #[error("execution {0} already has a client roster")]
+    ClientRosterAlreadyInstalled(ExecutionId),
     #[error("execution inbox is full for {execution_id}")]
     InboxFull { execution_id: ExecutionId },
     #[error("queued payload byte capacity exceeded for execution {execution_id}")]
     InboxByteCapacityExceeded { execution_id: ExecutionId },
+}
+
+fn check_unique_client_identities(
+    identities: &[CertificateIdentity],
+) -> Result<(), ExecutionTransportError> {
+    for duplicate_client_id in 0..identities.len() {
+        if let Some(first_client_id) = identities[..duplicate_client_id]
+            .iter()
+            .position(|identity| identity == &identities[duplicate_client_id])
+        {
+            return Err(ExecutionTransportError::DuplicateExpectedClientIdentity {
+                first_client_id,
+                duplicate_client_id,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Retained-ingress limits for a shared execution mux.
@@ -683,6 +706,36 @@ impl ExecutionTransportMux {
         self.register_inner(execution_id, Some(expected_client_identities))
     }
 
+    /// Fill the empty certificate roster an execution was registered with.
+    ///
+    /// An open execution learns its clients only once the coordinator has
+    /// frozen its admissions, after the execution was registered; until then
+    /// its empty roster denies every client. A roster that names a client is
+    /// never replaced, so no route already authorized changes its client ID.
+    pub fn install_client_identities(
+        &self,
+        execution_id: ExecutionId,
+        identities: Vec<CertificateIdentity>,
+    ) -> Result<(), ExecutionTransportError> {
+        check_unique_client_identities(&identities)?;
+        let entry = self
+            .entries
+            .read()
+            .get(&execution_id)
+            .cloned()
+            .ok_or(ExecutionTransportError::UnknownExecution(execution_id))?;
+        let mut roster = entry.expected_client_identities.write();
+        match roster.as_ref() {
+            Some(existing) if existing.is_empty() => {
+                *roster = Some(identities);
+                Ok(())
+            }
+            _ => Err(ExecutionTransportError::ClientRosterAlreadyInstalled(
+                execution_id,
+            )),
+        }
+    }
+
     fn register_inner(
         &self,
         execution_id: ExecutionId,
@@ -692,17 +745,7 @@ impl ExecutionTransportMux {
             return Err(ExecutionTransportError::ZeroExecutionId);
         }
         if let Some(identities) = &expected_client_identities {
-            for duplicate_client_id in 0..identities.len() {
-                if let Some(first_client_id) = identities[..duplicate_client_id]
-                    .iter()
-                    .position(|identity| identity == &identities[duplicate_client_id])
-                {
-                    return Err(ExecutionTransportError::DuplicateExpectedClientIdentity {
-                        first_client_id,
-                        duplicate_client_id,
-                    });
-                }
-            }
+            check_unique_client_identities(identities)?;
         }
         let (party_tx, party) = mpsc::channel(self.inbox_capacity);
         let (control_tx, control) = mpsc::channel(self.inbox_capacity);
@@ -719,7 +762,7 @@ impl ExecutionTransportMux {
                 control: control_tx,
                 client: client_tx,
                 disabled_routes: AtomicU8::new(0),
-                expected_client_identities,
+                expected_client_identities: RwLock::new(expected_client_identities),
                 client_routes: Mutex::new(HashMap::new()),
                 execution_bytes,
                 execution_items: Arc::new(Semaphore::new(self.inbox_capacity.saturating_mul(3))),
@@ -768,6 +811,7 @@ impl ExecutionTransportMux {
         self.entries.read().values().any(|entry| {
             entry
                 .expected_client_identities
+                .read()
                 .as_ref()
                 .is_some_and(|identities| identities.contains(&identity))
         })
@@ -786,7 +830,8 @@ impl ExecutionTransportMux {
         let Some(entry) = entries.get(&execution_id) else {
             return Ok(None);
         };
-        let client_id = if let Some(expected) = &entry.expected_client_identities {
+        let roster = entry.expected_client_identities.read();
+        let client_id = if let Some(expected) = roster.as_ref() {
             let public_key = connection.authenticated_peer_public_key().ok_or(
                 ExecutionTransportError::ClientCertificateIdentityUnavailable { execution_id },
             )?;
@@ -799,6 +844,7 @@ impl ExecutionTransportMux {
             // Standing mode always installs an explicit certificate roster.
             transport_client_id
         };
+        drop(roster);
         let is_route_hello = envelope.kind() == ExecutionMessageKind::Control
             && envelope.payload() == EXECUTION_CLIENT_ROUTE_HELLO_V1;
         let candidate = Arc::downgrade(connection);
@@ -1598,6 +1644,29 @@ mod tests {
             .register_with_client_identities(execution(1), Vec::new())
             .unwrap();
         assert!(!mux.names_client_certificate(CertificateIdentity::from_bytes([9; 32])));
+    }
+
+    #[test]
+    fn an_empty_client_roster_is_filled_once_and_then_kept() {
+        let mux = ExecutionTransportMux::new(1).unwrap();
+        let _inbox = mux
+            .register_with_client_identities(execution(1), Vec::new())
+            .unwrap();
+        let client = CertificateIdentity::from_bytes([9; 32]);
+        mux.install_client_identities(execution(1), vec![client])
+            .unwrap();
+        assert!(mux.names_client_certificate(client));
+        assert!(matches!(
+            mux.install_client_identities(
+                execution(1),
+                vec![CertificateIdentity::from_bytes([8; 32])]
+            ),
+            Err(ExecutionTransportError::ClientRosterAlreadyInstalled(_))
+        ));
+        assert!(matches!(
+            mux.install_client_identities(execution(2), Vec::new()),
+            Err(ExecutionTransportError::UnknownExecution(_))
+        ));
     }
 
     #[tokio::test]

@@ -292,6 +292,7 @@ pub async fn start() -> Result<DevelopmentCoordinator, Box<dyn std::error::Error
             deadlines: None,
             storage: None,
             optional_clients: None,
+            direct_inputs: None,
         },
     )?;
     let host = std::env::var("STOFFEL_COORDINATOR_BIND")

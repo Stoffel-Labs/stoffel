@@ -106,6 +106,27 @@ pub struct AdmittedExecution {
     /// table. The coordinator's admission set frozen at `InputCollection` says which of them
     /// take part; the program reads those through `OptionalClientStore`.
     pub first_optional_slot: Option<usize>,
+    /// Set when the clients send their inputs straight to the parties.
+    pub direct: Option<DirectInputPolicy>,
+}
+
+/// How a party-direct execution's clients reach the parties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectInputPolicy {
+    /// How long the parties wait for the clients to connect, counted from when they start
+    /// waiting: a required client that has not reached every party by then aborts the
+    /// execution, an optional one is left out. Independent of the optional clients' window,
+    /// which bounds only how long open optional clients may bind their slots at the coordinator.
+    pub grace_period: Duration,
+}
+
+impl DirectInputPolicy {
+    fn of(request: &ExecutionRequest) -> Option<Self> {
+        let direct = request.direct_inputs?;
+        Some(Self {
+            grace_period: Duration::from_secs(direct.grace_period_seconds.get().into()),
+        })
+    }
 }
 
 impl AdmittedExecution {
@@ -1471,7 +1492,10 @@ pub fn resolve_published_execution(
     } else {
         config_digest
     };
-    let config_digest = with_optional_clients_digest(config_digest, request);
+    let config_digest = with_direct_inputs_digest(
+        with_optional_clients_digest(config_digest, request),
+        request,
+    );
 
     Ok(AdmittedExecution {
         execution_id,
@@ -1484,6 +1508,7 @@ pub fn resolve_published_execution(
         config_digest,
         storage_scope,
         first_optional_slot,
+        direct: DirectInputPolicy::of(request),
     })
 }
 
@@ -1551,9 +1576,13 @@ fn resolve_open_execution(
         expected_client_public_keys: Vec::new(),
         expected_client_certificate_identities: Vec::new(),
         open: true,
-        config_digest: with_optional_clients_digest(*hasher.finalize().as_bytes(), request),
+        config_digest: with_direct_inputs_digest(
+            with_optional_clients_digest(*hasher.finalize().as_bytes(), request),
+            request,
+        ),
         storage_scope: None,
         first_optional_slot,
+        direct: DirectInputPolicy::of(request),
     })
 }
 
@@ -1608,6 +1637,18 @@ fn with_optional_clients_digest(digest: [u8; 32], request: &ExecutionRequest) ->
     hasher.update(&digest);
     hasher.update(&optional.count.get().to_le_bytes());
     hasher.update(&optional.window_seconds.get().to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Commit that the clients send their inputs to the parties, and their grace period.
+fn with_direct_inputs_digest(digest: [u8; 32], request: &ExecutionRequest) -> [u8; 32] {
+    let Some(direct) = request.direct_inputs else {
+        return digest;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoffel-standing-admission-direct-inputs-v1");
+    hasher.update(&digest);
+    hasher.update(&direct.grace_period_seconds.get().to_le_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -1844,6 +1885,7 @@ mod tests {
             registration: ExecutionRegistration {
                 execution_id: CoordinatorExecutionId::from_bytes(execution_id),
                 request: ExecutionRequest {
+                    direct_inputs: None,
                     storage: None,
                     optional_clients: None,
                     program_hash,
