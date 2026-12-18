@@ -6350,3 +6350,77 @@ fn doc_std_conflicts_with_paths() {
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));
 }
+
+#[test]
+fn clean_refuses_a_target_dir_that_spells_src_with_a_leading_dot() {
+    let temp = TempDir::new().unwrap();
+    Command::cargo_bin("stoffel")
+        .unwrap()
+        .arg("init")
+        .arg(temp.path())
+        .arg("--force")
+        .assert()
+        .success();
+    for target in ["./src", "./src/out", "src/."] {
+        let config = fs::read_to_string(temp.path().join("Stoffel.toml")).unwrap();
+        let config = config
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("target_dir") {
+                    format!("target_dir = \"{target}\"")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(temp.path().join("Stoffel.toml"), config).unwrap();
+        Command::cargo_bin("stoffel")
+            .unwrap()
+            .current_dir(temp.path())
+            .arg("clean")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("must not be written under src/"));
+        assert!(temp.path().join("src/main.stfl").exists(), "{target}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_removes_a_target_symlink_spelled_with_a_trailing_separator_but_not_its_contents() {
+    for target in ["target/", "target/."] {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        Command::cargo_bin("stoffel")
+            .unwrap()
+            .arg("init")
+            .arg(&project)
+            .assert()
+            .success();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        fs::write(outside.join("nested/keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("target")).unwrap();
+        let config = fs::read_to_string(project.join("Stoffel.toml")).unwrap();
+        fs::write(
+            project.join("Stoffel.toml"),
+            config.replace("target_dir = \"target\"", &format!("target_dir = \"{target}\"")),
+        )
+        .unwrap();
+
+        Command::cargo_bin("stoffel")
+            .unwrap()
+            .arg("clean")
+            .arg(&project)
+            .assert()
+            .success();
+        assert!(outside.join("keep.txt").exists(), "{target}");
+        assert!(outside.join("nested/keep.txt").exists(), "{target}");
+        assert!(
+            fs::symlink_metadata(project.join("target")).is_err(),
+            "{target}: the symlink itself is removed"
+        );
+    }
+}

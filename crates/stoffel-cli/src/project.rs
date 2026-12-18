@@ -732,6 +732,9 @@ fn read_config(path: &Path, allow_existing_target_file: bool) -> Result<ProjectC
         &config.build.target_dir,
         allow_existing_target_file,
     )?;
+    // One spelling for checking and for deleting: `./src`, `target/` and `target/.` would
+    // otherwise pass checks made on their components and then be followed as written.
+    config.build.target_dir = without_current_dir_components(&config.build.target_dir);
     validate_optimization_level(config.build.optimization_level)?;
     validate_optimizer_budget("build.inline_budget", config.build.inline_budget)?;
     validate_optimizer_budget("build.unroll_budget", config.build.unroll_budget)?;
@@ -892,15 +895,26 @@ fn validate_optimizer_budget(field: &str, budget: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+/// `path` without `.` components or a trailing separator: `./src/` becomes `src`, and `.`
+/// becomes the empty path.
+pub(crate) fn without_current_dir_components(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
+}
+
 fn validate_target_dir(
     root: &Path,
     target_dir: &Path,
     allow_existing_final_file: bool,
 ) -> Result<()> {
+    let spelled = target_dir;
+    let normalized = without_current_dir_components(target_dir);
+    let target_dir = normalized.as_path();
     if target_dir.is_absolute() {
         anyhow::bail!(
             "invalid build.target_dir {}; expected a relative directory inside the project",
-            target_dir.display()
+            spelled.display()
         );
     }
     if target_dir
@@ -909,26 +923,29 @@ fn validate_target_dir(
     {
         anyhow::bail!(
             "invalid build.target_dir {}; build artifacts must stay inside the project",
-            target_dir.display()
+            spelled.display()
         );
     }
-    if target_dir == Path::new(".") {
-        anyhow::bail!("invalid build.target_dir .; choose a dedicated build directory like target");
+    if target_dir.as_os_str().is_empty() {
+        anyhow::bail!(
+            "invalid build.target_dir {}; choose a dedicated build directory like target",
+            spelled.display()
+        );
     }
     if target_dir.starts_with("src") {
         anyhow::bail!(
             "invalid build.target_dir {}; build artifacts must not be written under src/",
-            target_dir.display()
+            spelled.display()
         );
     }
     if target_dir.extension().is_some() {
         anyhow::bail!(
             "invalid build.target_dir {}; expected a directory path, not a file path",
-            target_dir.display()
+            spelled.display()
         );
     }
     validate_project_controlled_path(root, &root.join(target_dir), allow_existing_final_file)
-        .with_context(|| format!("invalid build.target_dir {}", target_dir.display()))?;
+        .with_context(|| format!("invalid build.target_dir {}", spelled.display()))?;
     let mut absolute = root.to_path_buf();
     let mut components = target_dir.components().peekable();
     while let Some(component) = components.next() {
@@ -942,7 +959,7 @@ fn validate_target_dir(
         }) {
             anyhow::bail!(
                 "invalid build.target_dir {}; {} is an existing file",
-                target_dir.display(),
+                spelled.display(),
                 absolute.display()
             );
         }

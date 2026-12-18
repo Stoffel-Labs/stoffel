@@ -3704,6 +3704,10 @@ fn remove_dir_if_exists(
     removed: &mut Vec<PathBuf>,
     skipped: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    // Check and delete the same spelling: `target/` or `target/.` would make the filesystem
+    // follow a final `target` symlink the check allows and recursively delete its contents.
+    let normalized: PathBuf = path.components().collect();
+    let path = normalized.as_path();
     validate_project_controlled_path(root, path, true)?;
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         skipped.push(path.to_path_buf());
