@@ -6424,3 +6424,26 @@ fn clean_removes_a_target_symlink_spelled_with_a_trailing_separator_but_not_its_
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn doc_replaces_a_symlinked_output_file_instead_of_writing_through_it() {
+    let project = init_documented_project();
+    let doc_dir = project.path().join("target/doc");
+    fs::create_dir_all(&doc_dir).unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "keep").unwrap();
+    std::os::unix::fs::symlink(outside.path(), doc_dir.join("index.html")).unwrap();
+
+    stoffel_doc(project.path()).assert().success();
+
+    assert_eq!(fs::read_to_string(outside.path()).unwrap(), "keep");
+    let index = fs::symlink_metadata(doc_dir.join("index.html")).unwrap();
+    assert!(!index.file_type().is_symlink());
+    assert!(fs::read_to_string(doc_dir.join("index.html"))
+        .unwrap()
+        .contains("Arithmetic helpers for the demo project."));
+
+    // A repeat build overwrites its own files.
+    stoffel_doc(project.path()).assert().success();
+}

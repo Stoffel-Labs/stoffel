@@ -609,16 +609,74 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     }
 }
 
+/// Writes the generated files under `output` without following a symlink anywhere below it:
+/// a symlinked directory is refused, and an existing file or symlink at a file's path is
+/// removed and the file created anew, so nothing outside `output` is written through it.
 fn write_site(output: &Path, files: &[OutputFile]) -> Result<()> {
     fs::create_dir_all(output).with_context(|| format!("failed to create {}", output.display()))?;
+    refuse_symlink(output)?;
     for file in files {
-        let path = output.join(&file.name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
+        let relative = Path::new(&file.name);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            anyhow::bail!("refusing to write generated file {}", file.name);
         }
-        fs::write(&path, &file.contents)
+        let mut directory = output.to_path_buf();
+        if let Some(parent) = relative.parent() {
+            for component in parent.components() {
+                directory.push(component);
+                match fs::symlink_metadata(&directory) {
+                    Ok(_) => refuse_symlink(&directory)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&directory).with_context(|| {
+                            format!("failed to create {}", directory.display())
+                        })?;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("failed to inspect {}", directory.display()));
+                    }
+                }
+            }
+        }
+        let path = output.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                anyhow::bail!("{} is a directory, not a generated file", path.display());
+            }
+            Ok(_) => fs::remove_file(&path)
+                .with_context(|| format!("failed to replace {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+            }
+        }
+        // `create_new` fails rather than follow anything that appeared at `path` since.
+        let mut destination = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+        std::io::Write::write_all(&mut destination, file.contents.as_bytes())
             .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn refuse_symlink(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "refusing to write documentation through symlink {}",
+            path.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("{} is not a directory", path.display());
     }
     Ok(())
 }
