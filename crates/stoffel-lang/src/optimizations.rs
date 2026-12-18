@@ -9331,6 +9331,7 @@ fn is_effectful_call_name(name: &str) -> bool {
             | "get_upvalue"
             | "assert"
     ) || name.starts_with("ClientStore.")
+        || name.starts_with("OptionalClientStore.")
         || name.starts_with("MpcOutput.")
         || name.contains("take_share")
 }

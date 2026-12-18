@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU32;
 use std::process::exit;
 
 use crate::cohort_trust::{
@@ -23,10 +24,10 @@ use crate::cohort_trust::{
     COHORT_CA_ROOT_FLAG,
 };
 use stoffel_mpc_coordinator_off_chain::{
-    CoordinatorLink, DurableStorage, ExecutionRequest, STORAGE_SCOPE_PAGE_SIZE,
+    CoordinatorLink, DurableStorage, ExecutionRequest, OptionalClients, STORAGE_SCOPE_PAGE_SIZE,
 };
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, ClientIdentity, ClientIndex, ClientSlotSpec, ClientSlotTable,
+    AdmissionPolicy, ClientIdentity, ClientIndex, ClientPool, ClientSlotSpec, ClientSlotTable,
     ExecutionDeadlines, ExecutionId, PinError, PreRegisteredClient, ServerPin, SpkiDer,
     UnixSeconds,
 };
@@ -40,7 +41,10 @@ Usage:
                            (--program <64-hex> | --program-file <path>)
                            [--entry <name>] [--client-slots <in:out,...>]
                            [--client <slot>=<cert path> ...]
+                           [--optional-client <slot>=<cert path> ...]
                            [--tenant-id <64-hex> [--storage-instance-id <64-hex>]]
+                           [--optional-clients <n> --optional-window <seconds>
+                            [--optional-inputs <n>]]
                            [--association-timeout-secs <n>] [--input-timeout-secs <n>]
                            [--cohort-ca-root <path> | --allow-self-signed-cohort]
 
@@ -78,6 +82,17 @@ roster, so this tool never names one: `submit` prints
   --storage-instance-id
                   Stable instance ID assigned by the operator. With a tenant
                   and no instance ID, the scope is tenant-wide for this build.
+  --optional-clients
+                  A pool of this many optional client slots besides
+                  --client-slots, numbered from 0 on its own, for a program
+                  that reads OptionalClientStore. The execution runs with those
+                  that connect within --optional-window seconds of input-mask
+                  reservation opening. Clients join one with --optional-slot.
+                  Under pre-registration, name each one's certificate with
+                  --optional-client.
+  --optional-inputs
+                  The inputs each optional client sends. Read from
+                  --program-file when not given.
   --client-slots  <inputs>:<outputs> per client slot, in slot order.
   --client        One pre-registered client per flag: its DER certificate, or its
                   raw 65-byte P-256 public key (a passkey has no certificate).
@@ -85,6 +100,9 @@ roster, so this tool never names one: `submit` prints
                   ordinal order the MPC backend numbers clients by. That ordinal
                   and the program slot are different index spaces and need not
                   agree, so the order matters.
+  --optional-client
+                  One pre-registered optional client per flag, <slot>=<path>
+                  with the slot numbered within the optional pool.
   --open-admission
                   Let any certificate holder bind a free slot, first come first
                   served, instead of pre-registering the clients, for when they
@@ -123,6 +141,10 @@ struct Flags {
     execution: Option<String>,
     tenant_id: Option<[u8; 32]>,
     storage_instance_id: Option<[u8; 32]>,
+    optional_clients: Option<NonZeroU32>,
+    optional_client_certs: Vec<String>,
+    optional_window: Option<NonZeroU32>,
+    optional_inputs: Option<u64>,
     query_program: Option<[u8; 32]>,
     json: bool,
     open_admission: bool,
@@ -163,6 +185,7 @@ fn parse_flags(arguments: &[String]) -> Flags {
             "--json" => flags.json = true,
             "--client-slots" => flags.client_slots.extend(split_list(&value())),
             "--client" => flags.clients.extend(split_list(&value())),
+            "--optional-client" => flags.optional_client_certs.extend(split_list(&value())),
             "--association-timeout-secs" => {
                 flags.association_timeout_secs =
                     parse_seconds("--association-timeout-secs", &value())
@@ -171,6 +194,16 @@ fn parse_flags(arguments: &[String]) -> Flags {
                 flags.input_timeout_secs = parse_seconds("--input-timeout-secs", &value())
             }
             "--open-admission" => flags.open_admission = true,
+            "--optional-clients" => {
+                flags.optional_clients = Some(parse_positive("--optional-clients", &value()))
+            }
+            "--optional-window" => {
+                flags.optional_window = Some(parse_positive("--optional-window", &value()))
+            }
+            "--optional-inputs" => {
+                flags.optional_inputs =
+                    Some(parse_positive("--optional-inputs", &value()).get().into())
+            }
             COHORT_CA_ROOT_FLAG => flags.cohort_ca_root = Some(value()),
             ALLOW_SELF_SIGNED_COHORT_FLAG => flags.allow_self_signed_cohort = true,
             "-h" | "--help" => help(),
@@ -270,6 +303,27 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// The inputs each optional client of a compiled program sends.
+fn optional_input_count(program: &[u8]) -> u64 {
+    let binary = stoffel_vm_types::compiled_binary::CompiledBinary::deserialize(
+        &mut std::io::Cursor::new(program),
+    )
+    .unwrap_or_else(|error| fail(format!("read --program-file: {error:?}")));
+    let Some(optional) = binary.client_io_manifest.optional_client_inputs else {
+        fail("the program does not read OptionalClientStore, so it takes no optional clients");
+    };
+    if optional.inputs.is_empty() {
+        fail("the program's optional clients send no inputs");
+    }
+    optional.inputs.len() as u64
+}
+
+fn parse_positive(flag: &str, value: &str) -> NonZeroU32 {
+    value
+        .parse()
+        .unwrap_or_else(|_| fail(format!("{flag} takes a positive number, not {value:?}")))
+}
+
 async fn submit(link: &CoordinatorLink, flags: &Flags) {
     if flags.storage_instance_id.is_some() && flags.tenant_id.is_none() {
         fail("--storage-instance-id requires --tenant-id");
@@ -280,28 +334,56 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
         (None, Some(path)) => program_id_from_bytes(&read_file(path)),
         (None, None) => fail("submit requires --program or --program-file"),
     };
+    let optional_clients = match (flags.optional_clients, flags.optional_window) {
+        (None, None) => {
+            if flags.optional_inputs.is_some() {
+                fail("--optional-inputs requires --optional-clients");
+            }
+            None
+        }
+        (Some(count), Some(window_seconds)) => {
+            let input_count = flags.optional_inputs.unwrap_or_else(|| {
+                let Some(path) = &flags.program_file else {
+                    fail("--optional-clients with --program needs --optional-inputs");
+                };
+                optional_input_count(&read_file(path))
+            });
+            Some(OptionalClients {
+                count,
+                input_count: u32::try_from(input_count)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .unwrap_or_else(|| fail("--optional-inputs is out of range")),
+                window_seconds,
+            })
+        }
+        _ => fail("--optional-clients and --optional-window go together"),
+    };
+    if optional_clients.is_none() && !flags.optional_client_certs.is_empty() {
+        fail("--optional-client requires --optional-clients");
+    }
+    let client_slots = flags
+        .client_slots
+        .iter()
+        .map(|slot| parse_slot(slot))
+        .collect::<Vec<_>>();
     let now = UnixSeconds::now();
     let request = ExecutionRequest {
+        optional_clients,
         storage: flags.tenant_id.map(|tenant_id| DurableStorage {
             tenant_id,
             storage_instance_id: flags.storage_instance_id,
         }),
         program_hash,
         entry: flags.entry.clone().unwrap_or_else(|| "main".to_owned()),
-        client_slots: ClientSlotTable::new(
-            flags
-                .client_slots
-                .iter()
-                .map(|slot| parse_slot(slot))
-                .collect(),
-        ),
+        client_slots: ClientSlotTable::new(client_slots),
         // Pre-registration is the default because it is the fail-closed one and
         // the only one a standing node admits unless told otherwise: under an open policy any
         // certificate holder that can reach the coordinator may bind a slot of
         // a program the deployment holds. A program with no client slots is
         // pre-registered with no clients, which is not the same as open.
         admission: if flags.open_admission {
-            if !flags.clients.is_empty() {
+            if !flags.clients.is_empty() || !flags.optional_client_certs.is_empty() {
                 fail("--open-admission and --client are different policies; pass one");
             }
             AdmissionPolicy::Open
@@ -310,7 +392,13 @@ async fn submit(link: &CoordinatorLink, flags: &Flags) {
                 clients: flags
                     .clients
                     .iter()
-                    .map(|entry| parse_client(entry))
+                    .map(|entry| parse_client(entry, ClientPool::Required))
+                    .chain(
+                        flags
+                            .optional_client_certs
+                            .iter()
+                            .map(|entry| parse_client(entry, ClientPool::Optional)),
+                    )
                     .collect(),
             }
         },
@@ -441,7 +529,7 @@ fn parse_slot(value: &str) -> ClientSlotSpec {
 
 /// `<slot>=<path>`, a certificate or a raw public key. Only the client's public key is
 /// published to the nodes, so a node admits only clients it already holds a file for.
-fn parse_client(value: &str) -> PreRegisteredClient {
+fn parse_client(value: &str, pool: ClientPool) -> PreRegisteredClient {
     let (slot, path) = value.split_once('=').unwrap_or_else(|| {
         fail(format!(
             "--client entry {value:?} must be <slot>=<cert path>"
@@ -456,6 +544,7 @@ fn parse_client(value: &str) -> PreRegisteredClient {
     PreRegisteredClient {
         identity,
         client_slot: ClientIndex(slot),
+        pool,
     }
 }
 

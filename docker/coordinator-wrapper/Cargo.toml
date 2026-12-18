@@ -23,8 +23,8 @@ clap = { version = "=4.6.1", features = ["derive"] }
 hex = "=0.4.3"
 jsonrpsee = { version = "=0.26.0", features = ["full"] }
 rustls = "=0.23.45"
-stoffel-mpc-coordinator-off-chain = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "6f4cccb5228d0b409a2b5396f54c886573cafd5d" }
-stoffel-mpc-coordinator-shared = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "6f4cccb5228d0b409a2b5396f54c886573cafd5d" }
+stoffel-mpc-coordinator-off-chain = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "61537616404c51beb8b5fdc14d86cf281a392e55" }
+stoffel-mpc-coordinator-shared = { version = "=0.3.0", git = "https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git", rev = "61537616404c51beb8b5fdc14d86cf281a392e55" }
 stoffelmpc-mpc = { package = "stoffelcrypto", version = "=0.1.2" }
 tokio = { version = "=1.46.1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }

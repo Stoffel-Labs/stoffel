@@ -57,6 +57,16 @@ impl VirtualMachine {
         Ok(self.state.set_client_slots(slots)?)
     }
 
+    /// Install the optional clients that took part, in `OptionalClientStore` order: position
+    /// `i` is the client ID optional client `i`'s inputs are stored under. Like the slot table,
+    /// install it after the MPC engine.
+    pub fn set_optional_clients(
+        &self,
+        clients: Vec<stoffelnet::network_utils::ClientId>,
+    ) -> VirtualMachineResult<()> {
+        Ok(self.state.set_optional_clients(clients)?)
+    }
+
     /// The installed client slot table in slot order, if a runner set one.
     pub fn client_slots(&self) -> Option<Vec<(usize, stoffelnet::network_utils::ClientId)>> {
         self.state.client_input_store().snapshot_client_slots()

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use std::num::NonZeroU32;
 use stoffel::node::{
     run_on_standing_mesh, run_on_standing_mesh_with_admission, AdmissionPolicyKind,
     LocalClientInput, StandingMesh, StandingMeshConfig, StandingMeshLayout, StandingRunRequest,
     StandingRunTimeouts,
 };
-use stoffel_mpc_coordinator_off_chain::ExecutionRequest;
+
+use stoffel_mpc_coordinator_off_chain::{ExecutionRequest, OptionalClients};
 use stoffel_mpc_coordinator_shared::{
     self_signed_certs, AdmissionPolicy, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines,
     UnixSeconds,
@@ -42,6 +44,16 @@ def main() -> int64:
     tally.send_to_client(1)
     tally.send_to_client(2)
   return Share.open(Share.retag(tally, 64))
+"#;
+
+/// Sums one input from each optional client that connected in time.
+const SUM_OF_OPTIONAL_CLIENTS: &str = r#"
+def main() -> int64:
+  var sum: secret int64 = 0
+  for i in 0..OptionalClientStore.get_number_clients():
+    var value: secret int64 = OptionalClientStore.take_share(i, 0)
+    sum = sum + value
+  return Share.open(Share.retag(sum, 64))
 "#;
 
 /// A client that only receives.
@@ -249,6 +261,7 @@ async fn open_admission_admits_run_node_clients_with_self_signed_certificates() 
         .admit(
             ExecutionRequest {
                 storage: None,
+                optional_clients: None,
                 program_hash: voting,
                 entry: "main".to_owned(),
                 client_slots: ClientSlotTable::new(vec![
@@ -316,5 +329,178 @@ async fn open_admission_admits_run_node_clients_with_self_signed_certificates() 
             "every voter receives the tally; stdout: {stdout}\nstderr: {stderr}"
         );
     }
+    mesh.shutdown().await;
+}
+
+/// Admits an open execution of `program` whose only clients are 5 optional ones with a 10-second
+/// window, runs `values.len()` optional clients that send one value each, and returns what every
+/// party's VM returned.
+async fn sum_optional_clients(
+    info: &stoffel::node::StandingMeshInfo,
+    layout: &StandingMeshLayout,
+    program: [u8; 32],
+    program_path: &std::path::Path,
+    backend: &str,
+    values: &[i64],
+) -> String {
+    let deadline = UnixSeconds(UnixSeconds::now().0 + 300);
+    let (execution_id, _) = info
+        .admitter()
+        .admit(
+            ExecutionRequest {
+                storage: None,
+                optional_clients: Some(OptionalClients {
+                    count: NonZeroU32::new(5).unwrap(),
+                    input_count: NonZeroU32::new(1).unwrap(),
+                    window_seconds: NonZeroU32::new(10).unwrap(),
+                }),
+                program_hash: program,
+                entry: "main".to_owned(),
+                client_slots: ClientSlotTable::new(Vec::new()),
+                admission: AdmissionPolicy::Open,
+                deadlines: Some(ExecutionDeadlines {
+                    association: deadline,
+                    input: deadline,
+                }),
+            },
+            StandingRunTimeouts::default().admission,
+        )
+        .await
+        .expect("admit an execution with optional clients");
+
+    let servers = info
+        .node_rpc
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let identities = tempfile::tempdir().unwrap();
+    let clients = values.iter().enumerate().map(|(position, value)| {
+        let identity = self_signed_certs::client_cert();
+        let cert_path = identities.path().join(format!("{position}.crt"));
+        let key_path = identities.path().join(format!("{position}.der"));
+        std::fs::write(&cert_path, identity.cert.der()).unwrap();
+        std::fs::write(&key_path, identity.signing_key.serialize_der()).unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stoffel"));
+        command
+            .args(["run-node", "--client", "--program"])
+            .arg(program_path)
+            .args(["--servers", &servers])
+            .args(["--n-parties", &PARTIES.to_string()])
+            .args(["--threshold", &THRESHOLD.to_string()])
+            .args(["--off-chain-coord", &info.coordinator.to_string()])
+            .arg("--coord-cert")
+            .arg(layout.coordinator_cert_path())
+            .args(["--execution-id", &execution_id.to_string()])
+            .arg("--cert")
+            .arg(&cert_path)
+            .arg("--key")
+            .arg(&key_path)
+            .args(["--mpc-backend", backend])
+            .args(["--optional-slot", "0-4"])
+            .args(["--inputs", &value.to_string()]);
+        tokio::task::spawn_blocking(move || command.output().expect("run stoffel run-node"))
+    });
+    for client in clients.collect::<Vec<_>>() {
+        let output = client.await.unwrap();
+        assert!(
+            output.status.success(),
+            "optional client failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut returned = Vec::with_capacity(PARTIES);
+    let waiting_until = std::time::Instant::now() + Duration::from_secs(120);
+    for party in 0..PARTIES {
+        let record = layout.result_dir(party).join(format!("{execution_id}.txt"));
+        let error = layout
+            .result_dir(party)
+            .join(format!("{execution_id}.error"));
+        loop {
+            if let Ok(error) = std::fs::read_to_string(&error) {
+                panic!("party {party} failed: {error}");
+            }
+            if let Ok(value) = std::fs::read_to_string(&record) {
+                returned.push(value);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < waiting_until,
+                "party {party} recorded no result"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    assert!(
+        returned.iter().all(|value| *value == returned[0]),
+        "parties returned different values: {returned:?}"
+    );
+    returned.swap_remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real standing mesh of stoffel run-node processes"]
+async fn a_sum_takes_the_optional_clients_that_connect_within_their_window() {
+    let temporary = tempfile::tempdir().unwrap();
+    let layout = StandingMeshLayout::new(temporary.path());
+    let compiled = compile(SUM_OF_OPTIONAL_CLIENTS, MpcBackend::HoneyBadger);
+    let program = layout.install_program(&compiled).unwrap();
+    let program_path = temporary.path().join("optional-sum.stflb");
+    std::fs::write(&program_path, &compiled).unwrap();
+    let avss_compiled = compile(SUM_OF_OPTIONAL_CLIENTS, MpcBackend::Avss);
+    let avss_program = layout.install_program(&avss_compiled).unwrap();
+    let avss_program_path = temporary.path().join("optional-sum-avss.stflb");
+    std::fs::write(&avss_program_path, &avss_compiled).unwrap();
+
+    let mut config = config(&layout);
+    config.allow_open_admission = true;
+    let mut mesh = StandingMesh::start(config)
+        .await
+        .expect("start the standing mesh");
+    let info = mesh.info().clone();
+
+    // All five connect: the inputs are collected without waiting out the window.
+    let started = std::time::Instant::now();
+    let all = sum_optional_clients(
+        &info,
+        &layout,
+        program,
+        &program_path,
+        "honeybadger",
+        &[1, 2, 3, 4, 5],
+    )
+    .await;
+    assert_eq!(all, "15");
+    eprintln!("five of five optional clients took {:?}", started.elapsed());
+
+    // Three of five connect: the parties sum theirs once the 10-second window has closed.
+    let started = std::time::Instant::now();
+    let some = sum_optional_clients(
+        &info,
+        &layout,
+        program,
+        &program_path,
+        "honeybadger",
+        &[10, 20, 30],
+    )
+    .await;
+    assert_eq!(some, "60");
+    assert!(
+        started.elapsed() >= Duration::from_secs(10),
+        "the run waited for the window"
+    );
+
+    // The same under AVSS, with two of five.
+    let avss = sum_optional_clients(
+        &info,
+        &layout,
+        avss_program,
+        &avss_program_path,
+        "avss",
+        &[7, 8],
+    )
+    .await;
+    assert_eq!(avss, "15");
     mesh.shutdown().await;
 }

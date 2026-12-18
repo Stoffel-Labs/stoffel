@@ -184,6 +184,36 @@ impl MpcRuntimeState {
         Ok(self.client_store.set_client_slots(slots)?)
     }
 
+    pub(super) fn set_optional_clients(&self, clients: Vec<ClientId>) -> VmResult<()> {
+        Ok(self.client_store.set_optional_clients(clients)?)
+    }
+
+    pub(super) fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        self.client_store.optional_client_id(index)
+    }
+
+    pub(super) fn optional_client_count(&self) -> usize {
+        self.client_store.optional_client_count()
+    }
+
+    pub(super) fn optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        request: ClientShareRequest,
+    ) -> VmResult<Value> {
+        let client_id = self
+            .client_store
+            .optional_client_id(client_index)
+            .ok_or_else(|| {
+                format!(
+                    "No optional client {client_index}: {} took part",
+                    self.client_store.optional_client_count()
+                )
+            })?;
+        self.client_share_as(client_id, share_index, request)
+    }
+
     pub(super) fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId> {
         self.client_store.client_id_for_slot(index)
     }

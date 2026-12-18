@@ -597,6 +597,7 @@ fn local_runner_rejects_missing_clientstore_inputs_before_spawning_parties() {
         }],
         preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand::default(),
         dynamic_client_inputs: Vec::new(),
+        optional_client_inputs: None,
     };
 
     let err = LocalCoordinatorRunner::builder(env!("CARGO_BIN_EXE_stoffel"), binary)
@@ -630,6 +631,7 @@ fn local_runner_accepts_static_output_only_clients_without_inputs() {
         }],
         preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand::default(),
         dynamic_client_inputs: Vec::new(),
+        optional_client_inputs: None,
     };
 
     LocalCoordinatorRunner::builder(env!("CARGO_BIN_EXE_stoffel"), binary)
@@ -658,6 +660,7 @@ fn local_runner_rejects_expected_output_clients_below_static_manifest_slots() {
         }],
         preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand::default(),
         dynamic_client_inputs: Vec::new(),
+        optional_client_inputs: None,
     };
 
     let err = LocalCoordinatorRunner::builder(env!("CARGO_BIN_EXE_stoffel"), binary)
@@ -692,6 +695,7 @@ fn local_runner_rejects_duplicate_client_input_slots() {
         }],
         preprocessing_demand: stoffel_vm_types::compiled_binary::PreprocessingDemand::default(),
         dynamic_client_inputs: Vec::new(),
+        optional_client_inputs: None,
     };
 
     let err = LocalCoordinatorRunner::builder(env!("CARGO_BIN_EXE_stoffel"), binary)

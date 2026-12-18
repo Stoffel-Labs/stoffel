@@ -261,6 +261,7 @@ impl LocalCoordinatorRunner {
                 coord_spki.clone(),
                 ExecutionRequest {
                     storage: None,
+                    optional_clients: None,
                     program_hash: program_id,
                     entry: self.entry.clone(),
                     client_slots: client_slots.clone(),
@@ -1198,6 +1199,7 @@ pub(crate) async fn run_honeybadger_offchain_client(
         phase = "client association";
         let admission = coord
             .associate_client(AssociationRequest {
+                pool: Default::default(),
                 slots: ClientIndex(client.client_slot as u32).into(),
             })
             .await?;
@@ -1388,6 +1390,7 @@ where
         phase = "client association";
         let admission = coord
             .associate_client(AssociationRequest {
+                pool: Default::default(),
                 slots: ClientIndex(client.client_slot as u32).into(),
             })
             .await?;

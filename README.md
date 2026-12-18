@@ -802,6 +802,39 @@ the coordinator is access-controlled, since anyone who can reach it can take eve
 slot. `run_on_standing_mesh_with_admission` drives such an execution with
 freshly generated client identities.
 
+#### Optional clients
+
+A program can take inputs from optional clients besides its required ones. It
+reads them through `OptionalClientStore`, a pool apart from `ClientStore`:
+`OptionalClientStore.get_number_clients()` is how many optional clients took
+part, and `OptionalClientStore.take_share(i, j)` (or `take_share_bool`,
+`take_share_fixed`) is input `j` of the `i`-th of them, counted from 0 without
+gaps. Every optional client sends the same inputs and receives no outputs.
+
+```python
+def main() -> int64:
+  var sum: secret int64 = 0
+  for i in 0..OptionalClientStore.get_number_clients():
+    var value: secret int64 = OptionalClientStore.take_share(i, 0)
+    sum = sum + value
+  return Share.open(Share.retag(sum, 64))
+```
+
+The operator sets the pool's size and how long its clients have to connect when
+submitting: `stoffel coord-ctl submit --optional-clients 5 --optional-window 10`
+(the inputs each sends are read from `--program-file`, or given with
+`--optional-inputs`). The two pools are numbered separately, each from 0: a
+client joins a required slot with `--client-slot` and an optional slot with
+`--optional-slot`, e.g. `--optional-slot 0-4`, never both. Under
+pre-registration, `--optional-client <slot>=<cert>` names an optional slot's
+client. The window opens when the execution reaches input-mask reservation. An
+optional client takes part if it has joined and reserved its masks before the
+window closes; the execution then goes on with those, at once if all optional
+slots have connected, and refuses later ones. Required clients are always
+waited for. A standing node prepares the preprocessing for an execution with
+optional clients when it runs, sized to its pool, rather than taking it from the
+program's reservoir.
+
 Each execution receives an isolated
 transport inbox and storage scope, with preprocessing material destructively
 allocated from its program reservoir. `--pool-id` must be globally unique for a

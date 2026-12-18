@@ -90,6 +90,32 @@ impl VMState {
         self.mpc_runtime.set_client_slots(slots)
     }
 
+    pub(crate) fn set_optional_clients(&self, clients: Vec<ClientId>) -> VmResult<()> {
+        self.mpc_runtime.set_optional_clients(clients)
+    }
+
+    pub(crate) fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        self.mpc_runtime.optional_client_id(index)
+    }
+
+    pub(crate) fn optional_client_count(&self) -> usize {
+        self.mpc_runtime.optional_client_count()
+    }
+
+    /// Load an optional client's share by its `OptionalClientStore` number.
+    pub(crate) fn load_optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        share_type: ShareType,
+    ) -> VmResult<Value> {
+        self.mpc_runtime.optional_client_share_as(
+            client_index,
+            share_index,
+            ClientShareRequest::new(share_type),
+        )
+    }
+
     /// Resolve a program-visible client number to a client ID.
     pub(crate) fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId> {
         self.mpc_runtime.client_id_at_index(index)

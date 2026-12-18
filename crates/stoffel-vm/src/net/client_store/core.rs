@@ -201,12 +201,16 @@ impl ClientInputStore {
         state.entries.clear();
         state.client_roster.clear();
         state.client_slots = None;
+        state.optional_clients.clear();
     }
 
     /// Get the total number of known clients in the store.
     pub fn len(&self) -> usize {
         let state = self.state.read();
-        if state.client_roster.is_empty() {
+        if let Some(table) = &state.client_slots {
+            // Optional clients' inputs are stored too; they are not `ClientStore`'s clients.
+            table.len()
+        } else if state.client_roster.is_empty() {
             state.entries.len()
         } else {
             state.client_roster.len()
@@ -313,6 +317,42 @@ impl ClientInputStore {
         state.client_roster = roster;
         state.client_slots = Some(table);
         Ok(())
+    }
+
+    /// Install the optional clients that took part: `OptionalClientStore` client `i` reads the
+    /// shares stored under `clients[i]`. Each must be distinct, and none may be a `ClientStore`
+    /// client of the slot table.
+    pub fn set_optional_clients(
+        &self,
+        clients: Vec<ClientId>,
+    ) -> Result<(), ClientInputStoreError> {
+        let mut seen = HashSet::new();
+        let mut state = self.state.write();
+        for &client_id in &clients {
+            let in_table = state
+                .client_slots
+                .as_ref()
+                .is_some_and(|table| table.values().any(|id| *id == client_id));
+            if !seen.insert(client_id) || in_table {
+                return Err(ClientInputStoreError::DuplicateSlotClient { client_id });
+            }
+        }
+        state.optional_clients = clients;
+        Ok(())
+    }
+
+    /// How many optional clients took part.
+    pub fn optional_client_count(&self) -> usize {
+        self.state.read().optional_clients.len()
+    }
+
+    /// The key optional client `index`'s shares are stored under.
+    pub fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        self.state
+            .read()
+            .optional_clients
+            .get(index.index())
+            .copied()
     }
 
     /// Snapshot the installed slot table, if any, in slot order.

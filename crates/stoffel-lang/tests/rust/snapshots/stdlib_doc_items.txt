@@ -70,6 +70,11 @@ module std.mpc (std/mpc.stfl)
     method ClientStore.get_number_clients :: get_number_clients() -> int64 [vm ClientStore.get_number_clients]
     method ClientStore.get_number_input_clients :: get_number_input_clients() -> int64 [vm ClientStore.get_number_input_clients]
     method ClientStore.get_number_output_clients :: get_number_output_clients() -> int64 [vm ClientStore.get_number_output_clients]
+  builtin object OptionalClientStore :: object OptionalClientStore
+    method OptionalClientStore.take_share :: take_share(client_id: int64, share_id: int64) -> Share [vm OptionalClientStore.take_share]
+    method OptionalClientStore.take_share_bool :: take_share_bool(client_id: int64, share_id: int64) -> Share [vm OptionalClientStore.take_share_bool]
+    method OptionalClientStore.take_share_fixed :: take_share_fixed(client_id: int64, share_id: int64) -> Share [vm OptionalClientStore.take_share_fixed]
+    method OptionalClientStore.get_number_clients :: get_number_clients() -> int64 [vm OptionalClientStore.get_number_clients]
   builtin object MpcOutput :: object MpcOutput
     method MpcOutput.send_to_client :: send_to_client[T](client_id: int64, value: T) -> bool [vm MpcOutput.send_to_client]
   builtin object Share :: object Share

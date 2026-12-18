@@ -32,8 +32,8 @@ use stoffel_mpc_coordinator_off_chain::{
 use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
 use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
-    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientSlotRange,
-    ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
+    AdmissionPolicy, AssociationRequest, ClientAdmissionSet, ClientIndex, ClientPool,
+    ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
     ExecutionId as CoordinatorExecutionId, NodeRPCError, NodeRoster, OutputRights, PinError,
     RosterDigest, Round, ServerPin, ShareBound, SpkiDer, MAX_CLIENT_SLOTS,
 };
@@ -137,9 +137,10 @@ fn parse_client_slots(value: &str) -> Result<ClientSlotRange, String> {
 /// Which part of taking part in an execution one client run does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientRun {
-    /// Joins in one of `slots` and submits the inputs, if any.
+    /// Joins in one of `slots` of `pool` and submits the inputs, if any.
     Join {
         slots: ClientSlotRange,
+        pool: ClientPool,
         /// Whether to wait for the outputs, if any; not with `--submit-only`.
         wait_for_outputs: bool,
     },
@@ -193,6 +194,7 @@ fn retain_output_entitled_submissions<T>(
 async fn associate_coordinator_client<F, S>(
     coord: &mut OffChainCoordinatorClient<F, S>,
     slots: ClientSlotRange,
+    pool: ClientPool,
     input_count: usize,
     output_count: impl Fn(u32) -> usize,
 ) -> (u32, Vec<u64>)
@@ -201,7 +203,7 @@ where
     S: ShareBound<F>,
 {
     let admission = coord
-        .associate_client(AssociationRequest { slots })
+        .associate_client(AssociationRequest { slots, pool })
         .await
         .unwrap_or_else(|error| {
             eprintln!("Failed to associate with the coordinator: {error}");
@@ -225,7 +227,10 @@ where
         OutputRights::Receive { output_count } => output_count.get(),
         OutputRights::None => 0,
     };
-    let output_count = output_count(admission.client_index.0);
+    let output_count = match pool {
+        ClientPool::Required => output_count(admission.client_index.0),
+        ClientPool::Optional => 0,
+    };
     if slots.first != slots.last && admitted_outputs != output_count as u64 {
         eprintln!(
             "Error: the coordinator admitted client slot {} for {admitted_outputs} output(s), and this client expects {output_count}",
@@ -2161,7 +2166,20 @@ struct ClientSlotSemantics {
 fn client_slot_semantics(
     manifest: &ClientIoManifest,
     slots: ClientSlotRange,
+    pool: ClientPool,
 ) -> Result<ClientSlotSemantics, String> {
+    if pool == ClientPool::Optional {
+        // Every optional slot takes the program's one optional-client layout and no outputs.
+        let optional = manifest.optional_client_inputs.as_ref().ok_or_else(|| {
+            "the program has no optional clients: it does not read OptionalClientStore".to_owned()
+        })?;
+        return Ok(ClientSlotSemantics {
+            inputs: optional.inputs.clone(),
+            outputs: (slots.first.0..=slots.last.0.min(MAX_CLIENT_SLOTS))
+                .map(|slot| (slot, Vec::new()))
+                .collect(),
+        });
+    }
     if slots.last.0 >= MAX_CLIENT_SLOTS {
         return Err(format!(
             "client slot {slots} is out of range; a program has at most {MAX_CLIENT_SLOTS}"
@@ -2228,7 +2246,10 @@ fn load_client_program(program_path: &Path) -> Result<CompiledBinary, String> {
         )
     })?;
     let manifest = &binary.client_io_manifest;
-    if manifest.clients.is_empty() && manifest.dynamic_client_inputs.is_empty() {
+    if manifest.clients.is_empty()
+        && manifest.dynamic_client_inputs.is_empty()
+        && manifest.optional_client_inputs.is_none()
+    {
         return Err(format!(
             "program '{}' has no client-I/O manifest",
             program_path.display()
@@ -2775,16 +2796,25 @@ impl InputClients<'_> {
 fn open_input_client_slots(
     client_to_indices: &std::collections::HashMap<Vec<u8>, Vec<u64>>,
     slots: &ClientSlotTable,
+    first_optional_slot: Option<usize>,
 ) -> Result<std::collections::HashMap<Vec<u8>, usize>, String> {
     let mut slots_by_id = std::collections::HashMap::with_capacity(client_to_indices.len());
     for slot in 0..slots.slots().len() {
         let Some(range) = slots.input_range(ClientIndex(slot as u32)) else {
             continue;
         };
-        let (client, indices) = client_to_indices
+        let Some((client, indices)) = client_to_indices
             .iter()
             .find(|(_, indices)| indices.contains(&range.start))
-            .ok_or_else(|| format!("no client reserved the inputs of client slot {slot}"))?;
+        else {
+            // An optional slot nobody connected to takes no part.
+            if first_optional_slot.is_some_and(|first| slot >= first) {
+                continue;
+            }
+            return Err(format!(
+                "no client reserved the inputs of client slot {slot}"
+            ));
+        };
         let mut indices = indices.clone();
         indices.sort_unstable();
         if !indices.iter().copied().eq(range.start..range.end())
@@ -2818,11 +2848,15 @@ async fn collect_hb_coordinator_inputs<F, G>(
     program_id: [u8; 32],
     run_id: u64,
     my_id: usize,
+    first_optional_slot: Option<usize>,
 ) -> Result<(), String>
 where
     F: SupportedMpcField,
     G: CurveGroup<ScalarField = F> + PrimeGroup + Send + Sync + 'static,
 {
+    // With optional slots the coordinator decides at InputCollection which optional clients
+    // take part, so this node reads the reservations only once that round has begun.
+    let optional = first_optional_slot.is_some();
     let profile_clients = input_clients.count();
     if profile_clients == 0 {
         return Ok(());
@@ -2839,7 +2873,7 @@ where
         total_input_count,
     );
 
-    if engine.is_standing() {
+    if engine.is_standing() && !optional {
         engine
             .reservation_ops()
             .map_err(|e| e.to_string())?
@@ -2899,10 +2933,36 @@ where
         total_input_count,
     );
 
+    let reserved_input_count = if optional {
+        eprintln!("[party {my_id}] proposing InputCollection");
+        coord.collect_inputs().await.map_err(|e| e.to_string())?;
+        coord
+            .wait_for_round(Round::InputCollection)
+            .await
+            .map_err(|e| e.to_string())?;
+        let taking_part = coordinator_input_count_taking_part(coord).await?;
+        if engine.is_standing() {
+            engine
+                .reservation_ops()
+                .map_err(|e| e.to_string())?
+                .init_reservations_for_run(
+                    program_id,
+                    taking_part as u64,
+                    run_id,
+                    PoolAvailability::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        taking_part
+    } else {
+        total_input_count
+    };
+
     eprintln!("[party {my_id}] waiting for reserved input indices");
     let client_to_indices = normalize_client_to_indices(
         coord
-            .wait_for_indices(total_input_count as u64)
+            .wait_for_indices(reserved_input_count as u64)
             .await
             .map_err(|e| e.to_string())?,
     );
@@ -2912,7 +2972,8 @@ where
     let (input_ids, client_input_slots_by_id) = match input_clients {
         InputClients::Named { ids, slots_by_id } => (ids, slots_by_id),
         InputClients::Open { slots } => {
-            open_slots_by_id = open_input_client_slots(&client_to_indices, slots)?;
+            open_slots_by_id =
+                open_input_client_slots(&client_to_indices, slots, first_optional_slot)?;
             let mut ids = open_slots_by_id.keys().cloned().collect::<Vec<_>>();
             ids.sort_unstable_by_key(|id| open_slots_by_id[id]);
             open_ids = ids;
@@ -2967,13 +3028,30 @@ where
         .iter()
         .map(|(index, _)| *index)
         .collect::<Vec<_>>();
+    // Optional slots that did not take part leave gaps in the coordinator's indices. The
+    // standing registry numbers its masks densely, so it is handed position `p` for the
+    // `p`-th reserved index; without optional slots the two are the same.
+    let dense_masks = reserved_masks
+        .iter()
+        .enumerate()
+        .map(|(position, (_, client))| (position as u64, *client))
+        .collect::<Vec<_>>();
+    let registry_masks = if optional {
+        &dense_masks
+    } else {
+        &reserved_masks
+    };
+    let registry_indices = registry_masks
+        .iter()
+        .map(|(index, _)| *index)
+        .collect::<Vec<_>>();
     if engine.is_standing() {
         let reservations = engine.reservation_ops().map_err(|e| e.to_string())?;
         // Reserve in maximal same-client contiguous runs instead of one index at a time: each
         // `reserve_masks` call round-trips through the reservation registry (and, for standing
         // engines, the mask-share cache lock), so issuing one call per index serializes that
         // cost across every reserved index instead of every client.
-        for run in canonical_mask_reservation_runs(&reserved_masks)? {
+        for run in canonical_mask_reservation_runs(registry_masks)? {
             let run_end = run
                 .start
                 .checked_add(run.count)
@@ -2998,6 +3076,28 @@ where
 
     let mask_shares = if let Some(mask_shares) = precomputed_mask_shares {
         mask_shares
+    } else if optional {
+        let dense = load_reserved_mask_shares(
+            engine,
+            reserved_input_count,
+            registry_indices.iter().copied(),
+        )
+        .await?;
+        // Back to the coordinator's indices. A gap is never unmasked, so any share fills it.
+        match dense.first().cloned() {
+            None => Vec::new(),
+            Some(filler) => {
+                let mut shares = vec![filler; total_input_count];
+                for (index, share) in reserved_mask_indices.iter().zip(dense) {
+                    let index = usize::try_from(*index)
+                        .map_err(|_| format!("reserved index {index} exceeds usize range"))?;
+                    *shares.get_mut(index).ok_or_else(|| {
+                        format!("reserved index {index} exceeds the {total_input_count} inputs")
+                    })? = share;
+                }
+                shares
+            }
+        }
     } else {
         let mask_shares = load_reserved_mask_shares(
             engine,
@@ -3071,17 +3171,19 @@ where
         total_input_count,
     );
 
-    eprintln!("[party {my_id}] proposing InputCollection");
-    coord.collect_inputs().await.map_err(|e| e.to_string())?;
-    mark_input_path_phase(
-        InputPathPhase::InputCollectionRoundWait,
-        profile_clients,
-        total_input_count,
-    );
-    coord
-        .wait_for_round(Round::InputCollection)
-        .await
-        .map_err(|e| e.to_string())?;
+    if !optional {
+        eprintln!("[party {my_id}] proposing InputCollection");
+        coord.collect_inputs().await.map_err(|e| e.to_string())?;
+        mark_input_path_phase(
+            InputPathPhase::InputCollectionRoundWait,
+            profile_clients,
+            total_input_count,
+        );
+        coord
+            .wait_for_round(Round::InputCollection)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     mark_input_path_phase(
         InputPathPhase::MaskedInputsWaitReconstruct,
         profile_clients,
@@ -3090,7 +3192,7 @@ where
 
     eprintln!("[party {my_id}] waiting for masked client inputs");
     let client_inputs = coord
-        .wait_for_inputs(total_input_count as u64, mask_shares)
+        .wait_for_inputs(reserved_input_count as u64, mask_shares)
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("[party {my_id}] masked client inputs received");
@@ -3103,7 +3205,7 @@ where
         engine
             .reservation_ops()
             .map_err(|e| e.to_string())?
-            .retire_masks(&reserved_mask_indices)
+            .retire_masks(&registry_indices)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -3120,6 +3222,15 @@ where
         client_input_slots_by_id,
         client_input_types,
     )?;
+    if let Some(first) = first_optional_slot {
+        install_vm_optional_clients(
+            vm,
+            first,
+            client_to_indices
+                .keys()
+                .filter_map(|client| client_input_slots_by_id.get(client).copied()),
+        )?;
+    }
     mark_input_path_phase(InputPathPhase::Complete, profile_clients, total_input_count);
 
     Ok(())
@@ -3817,7 +3928,12 @@ fn client_preprocessing_count(
     client_count_hint: usize,
     fallback_input_count: usize,
 ) -> Result<usize, String> {
-    if deployment_mode == DeploymentMode::Standing {
+    // A standing execution binds no clients to protocol IDs, its inputs arriving through the
+    // coordinator, so its demand is the manifest's; so is a standing execution with optional
+    // clients that preprocesses as a one-off one does.
+    if deployment_mode == DeploymentMode::Standing
+        || (clients.manifest_driven && clients.bindings.is_empty())
+    {
         checked_client_input_total(input_types.values().map(Vec::len))
     } else if clients.manifest_driven {
         checked_client_input_total(clients.input_setup.iter().map(|setup| setup.input_count))
@@ -3900,6 +4016,79 @@ fn coordinator_client_slots(client_count: usize, client_roster: &[usize]) -> Vec
 
 /// Install the run's client slot table in the VM. Every runner path stores a
 /// client's shares under its manifest slot, so each slot maps to itself.
+/// The inputs the coordinator's frozen admission set says take part: every required slot's and
+/// those of the optional clients that connected.
+async fn coordinator_input_count_taking_part<F, S>(
+    coord: &mut OffChainCoordinatorClient<F, S>,
+) -> Result<usize, String>
+where
+    F: ark_ff::FftField,
+    S: ShareBound<F>,
+{
+    let frozen = coord
+        .get_client_admissions()
+        .await
+        .map_err(|error| format!("read the execution's client admissions: {error}"))?;
+    frozen.records.iter().try_fold(0usize, |total, record| {
+        let count = record.input_range.map_or(0, |range| range.count.get());
+        total
+            .checked_add(usize::try_from(count).map_err(|_| "input count exceeds usize")?)
+            .ok_or_else(|| "input count overflows usize".to_owned())
+    })
+}
+
+/// Give `OptionalClientStore` the optional slots among `slots` that took part, in slot order.
+/// Inputs are stored under their manifest slot.
+fn install_vm_optional_clients(
+    vm: &VirtualMachine,
+    first_optional_slot: usize,
+    slots: impl IntoIterator<Item = usize>,
+) -> Result<(), String> {
+    let mut optional = slots
+        .into_iter()
+        .filter(|slot| *slot >= first_optional_slot)
+        .collect::<Vec<_>>();
+    optional.sort_unstable();
+    optional.dedup();
+    vm.set_optional_clients(optional)
+        .map_err(|error| format!("invalid optional client table: {error}"))
+}
+
+/// The admitted slots `ClientStore` names: all but the optional ones.
+fn required_client_slots(admission: &AdmittedExecution) -> impl Iterator<Item = usize> + '_ {
+    admission
+        .clients
+        .iter()
+        .map(|client| client.manifest_slot)
+        .filter(|slot| {
+            admission
+                .first_optional_slot
+                .is_none_or(|first| *slot < first)
+        })
+}
+
+/// `input_types` without the optional slots that took no part, which have no inputs to check.
+fn input_types_taking_part(
+    vm: &VirtualMachine,
+    input_types: &BTreeMap<usize, Vec<ShareType>>,
+    first_optional_slot: Option<usize>,
+) -> BTreeMap<usize, Vec<ShareType>> {
+    input_types
+        .iter()
+        .filter(|(slot, types)| {
+            first_optional_slot.is_none_or(|first| **slot < first)
+                || types.is_empty()
+                || vm
+                    .client_share_data(
+                        **slot,
+                        stoffel_vm::net::client_store::ClientShareIndex::new(0),
+                    )
+                    .is_some()
+        })
+        .map(|(slot, types)| (*slot, types.clone()))
+        .collect()
+}
+
 fn install_vm_client_slots<I>(vm: &VirtualMachine, slots: I) -> Result<(), String>
 where
     I: IntoIterator<Item = usize>,
@@ -4039,6 +4228,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         });
     let ClientRun::Join {
         slots: coordinator_client_slots,
+        pool: client_pool,
         wait_for_outputs,
     } = client_run
     else {
@@ -4055,6 +4245,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
     let (client_slot, reserved_indices) = associate_coordinator_client(
         &mut coord,
         coordinator_client_slots,
+        client_pool,
         input_values.len(),
         output_count,
     )
@@ -4091,6 +4282,7 @@ async fn run_avss_offchain_coordinator_client_for_curve<F, G>(
         associate_coordinator_client(
             &mut eager,
             coordinator_client_slots,
+            client_pool,
             input_values.len(),
             output_count,
         )
@@ -4270,6 +4462,7 @@ async fn run_hb_coordinator_client_for_field<F>(
         });
     let ClientRun::Join {
         slots: coordinator_client_slots,
+        pool: client_pool,
         wait_for_outputs,
     } = client_run
     else {
@@ -4286,6 +4479,7 @@ async fn run_hb_coordinator_client_for_field<F>(
     let (client_slot, reserved_indices) = associate_coordinator_client(
         &mut coord,
         coordinator_client_slots,
+        client_pool,
         input_values.len(),
         output_count,
     )
@@ -4321,6 +4515,7 @@ async fn run_hb_coordinator_client_for_field<F>(
         associate_coordinator_client(
             &mut eager,
             coordinator_client_slots,
+            client_pool,
             input_values.len(),
             output_count,
         )
@@ -5856,7 +6051,7 @@ where
                 .map_err(|e| e.to_string())?,
         );
         if let Some(slots) = open_slots {
-            client_input_slots_by_id = open_input_client_slots(&client_to_indices, slots)?;
+            client_input_slots_by_id = open_input_client_slots(&client_to_indices, slots, None)?;
         }
 
         node_rpc
@@ -6222,12 +6417,16 @@ impl PreparedNodeExecution for StandingPreparedExecution {
                 self.context.spec.execution_id
             )
         })?;
-        let preprocessing_bundle = self.preprocessing_bundle.take().ok_or_else(|| {
-            format!(
-                "owned preprocessing bundle for {} was already consumed",
-                self.context.spec.execution_id
-            )
-        })?;
+        // An execution with optional clients has no bundle: see `prepare`.
+        let preprocessing_bundle = match self.admission.first_optional_slot {
+            Some(_) => None,
+            None => Some(self.preprocessing_bundle.take().ok_or_else(|| {
+                format!(
+                    "owned preprocessing bundle for {} was already consumed",
+                    self.context.spec.execution_id
+                )
+            })?),
+        };
         tokio::select! {
             biased;
             _ = self.context.cancellation.cancelled() => Err("execution cancelled".to_owned()),
@@ -6276,6 +6475,21 @@ impl StandingRunnerExecutionHandler {
             .collect::<BTreeMap<_, _>>();
         let mut slots = Vec::with_capacity(admission.clients.len());
         for client in &admission.clients {
+            if admission
+                .first_optional_slot
+                .is_some_and(|first| client.manifest_slot >= first)
+            {
+                let inputs = program
+                    .client_io_manifest
+                    .optional_client_inputs
+                    .as_ref()
+                    .map_or(0, |optional| optional.inputs.len());
+                slots.push(ClientSlotSpec {
+                    input_count: inputs as u64,
+                    output_count: 0,
+                });
+                continue;
+            }
             let manifest_slot = u64::try_from(client.manifest_slot)
                 .map_err(|_| "standing client manifest slot exceeds u64".to_owned())?;
             let schema = schemas.get(&manifest_slot).ok_or_else(|| {
@@ -6800,10 +7014,7 @@ impl StandingRunnerExecutionHandler {
         // keeps output-only clients visible and makes `take_share(k, ..)` read
         // manifest slot k, the slot outputs addressed to k are routed to.
         if !admission.clients.is_empty() {
-            install_vm_client_slots(
-                vm,
-                admission.clients.iter().map(|client| client.manifest_slot),
-            )?;
+            install_vm_client_slots(vm, required_client_slots(admission))?;
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
         let mut coord =
@@ -6890,6 +7101,7 @@ impl StandingRunnerExecutionHandler {
             standing_preproc_pool_program_id(self.pool_id, admission.program_id),
             0,
             self.party_id,
+            admission.first_optional_slot,
         )
         .await?;
 
@@ -6917,7 +7129,12 @@ impl StandingRunnerExecutionHandler {
         } else {
             admission
         };
-        validate_boolean_client_inputs(vm, engine.as_ref(), client_input_types).await?;
+        validate_boolean_client_inputs(
+            vm,
+            engine.as_ref(),
+            &input_types_taking_part(vm, client_input_types, admission.first_optional_slot),
+        )
+        .await?;
         let (result, metrics) = vm
             .execute_async_with_metrics(&admission.entry, engine.as_ref())
             .await
@@ -6984,13 +7201,10 @@ impl StandingRunnerExecutionHandler {
         // keeps output-only clients visible and makes `take_share(k, ..)` read
         // manifest slot k, the slot outputs addressed to k are routed to.
         if !admission.clients.is_empty() {
-            install_vm_client_slots(
-                vm,
-                admission.clients.iter().map(|client| client.manifest_slot),
-            )?;
+            install_vm_client_slots(vm, required_client_slots(admission))?;
         }
         let execution_id = coordinator_execution_id(admission.execution_id);
-        let coord =
+        let mut coord =
             AvssOffChainCoordinator::<F, G>::start_rpc_client_for_execution_with_server_identity(
                 &self.coordinator.host,
                 self.coordinator.port,
@@ -7070,14 +7284,35 @@ impl StandingRunnerExecutionHandler {
                 .wait_for_round(Round::InputMaskReservation)
                 .await
                 .map_err(|error| error.to_string())?;
+            // With optional slots the coordinator decides at InputCollection which optional
+            // clients take part. Masks stay indexed by the coordinator's input index.
+            let optional = admission.first_optional_slot.is_some();
+            let reserved_input_count = if optional {
+                eprintln!("[party {}] proposing InputCollection", self.party_id);
+                coord
+                    .collect_inputs()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coord
+                    .wait_for_round(Round::InputCollection)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coordinator_input_count_taking_part(&mut coord).await?
+            } else {
+                input_total
+            };
             let client_to_indices = normalize_client_to_indices(
                 coord
-                    .wait_for_indices(input_total as u64)
+                    .wait_for_indices(reserved_input_count as u64)
                     .await
                     .map_err(|error| error.to_string())?,
             );
             let client_input_slots_by_id = if admission.open {
-                open_input_client_slots(&client_to_indices, &client_slots)?
+                open_input_client_slots(
+                    &client_to_indices,
+                    &client_slots,
+                    admission.first_optional_slot,
+                )?
             } else {
                 client_input_slots_by_id
             };
@@ -7097,17 +7332,19 @@ impl StandingRunnerExecutionHandler {
                 .add_mask_shares_for_execution(execution_id, &mask_share_pairs)
                 .await
                 .map_err(|error| format!("add AVSS mask shares: {error:?}"))?;
-            eprintln!("[party {}] proposing InputCollection", self.party_id);
-            coord
-                .collect_inputs()
-                .await
-                .map_err(|error| error.to_string())?;
-            coord
-                .wait_for_round(Round::InputCollection)
-                .await
-                .map_err(|error| error.to_string())?;
+            if !optional {
+                eprintln!("[party {}] proposing InputCollection", self.party_id);
+                coord
+                    .collect_inputs()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                coord
+                    .wait_for_round(Round::InputCollection)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             let client_inputs = coord
-                .wait_for_inputs(input_total as u64, mask_shares)
+                .wait_for_inputs(reserved_input_count as u64, mask_shares)
                 .await
                 .map_err(|error| error.to_string())?;
             store_reserved_client_inputs_feldman::<F, G, _>(
@@ -7118,6 +7355,15 @@ impl StandingRunnerExecutionHandler {
                 &client_input_slots_by_id,
                 client_input_types,
             )?;
+            if let Some(first) = admission.first_optional_slot {
+                install_vm_optional_clients(
+                    vm,
+                    first,
+                    client_to_indices
+                        .keys()
+                        .filter_map(|client| client_input_slots_by_id.get(client).copied()),
+                )?;
+            }
         }
 
         eprintln!("[party {}] proposing MPCExecution", self.party_id);
@@ -7144,7 +7390,12 @@ impl StandingRunnerExecutionHandler {
         } else {
             admission
         };
-        validate_boolean_client_inputs(vm, engine.as_ref(), client_input_types).await?;
+        validate_boolean_client_inputs(
+            vm,
+            engine.as_ref(),
+            &input_types_taking_part(vm, client_input_types, admission.first_optional_slot),
+        )
+        .await?;
         let (result, metrics) = vm
             .execute_async_with_metrics(&admission.entry, engine.as_ref())
             .await
@@ -7198,7 +7449,7 @@ impl StandingRunnerExecutionHandler {
         context: &NodeExecutionContext,
         execution_inbox: ExecutionInbox,
         execution_tasks: &ExecutionTaskGroup,
-        preprocessing_bundle: OwnedPreprocBundle,
+        preprocessing_bundle: Option<OwnedPreprocBundle>,
     ) -> Result<VmCooperativeExecutionMetrics, String> {
         let mut vm = load_standing_vm(
             &program.bytes,
@@ -7215,8 +7466,19 @@ impl StandingRunnerExecutionHandler {
                     None => storage.with_standing_scratch(*context.spec.execution_id.as_bytes()),
                 }),
         )?;
-        let client_input_types =
+        let mut client_input_types =
             manifest_client_input_types(&program.client_io_manifest, Some(admission.clients.len()));
+        if let (Some(first), Some(optional)) = (
+            admission.first_optional_slot,
+            &program.client_io_manifest.optional_client_inputs,
+        ) {
+            // Every optional slot takes the program's optional-client layout.
+            for client in &admission.clients {
+                if client.manifest_slot >= first {
+                    client_input_types.insert(client.manifest_slot, optional.inputs.clone());
+                }
+            }
+        }
         let manifest_client_input_count =
             client_input_types.values().map(Vec::len).max().unwrap_or(0);
         let execution_id = context.spec.execution_id;
@@ -7250,8 +7512,15 @@ impl StandingRunnerExecutionHandler {
             client_input_types: &client_input_types,
             preprocessing_demand: program.client_io_manifest.preprocessing_demand,
             program_hash: preproc_program_id,
-            preproc_store: Some(Arc::clone(&self.preproc_store)),
-            preprocessing: PartyPreprocessing::Execution(preprocessing_bundle),
+            // Without a bundle the material is made for this execution alone, in memory, as a
+            // one-off node does: the program's reservoir and store are not touched.
+            preproc_store: preprocessing_bundle
+                .is_some()
+                .then(|| Arc::clone(&self.preproc_store)),
+            preprocessing: match preprocessing_bundle {
+                Some(bundle) => PartyPreprocessing::Execution(bundle),
+                None => PartyPreprocessing::OneShot,
+            },
             execution_tasks: Some(execution_tasks),
         });
         let metrics = match program.backend {
@@ -7349,14 +7618,21 @@ impl StandingExecutionHandler for StandingRunnerExecutionHandler {
             ExecutionInboxRegistrationGuard::new(self.mux.clone(), context.spec.execution_id);
         let execution_tasks = ExecutionTaskGroup::child_of(&context.cancellation);
         let mut execution_inbox = execution_inbox;
-        let preprocessing_bundle = self
-            .reserve_reservoir_bundle(
-                &admission,
-                Arc::clone(&reservoir),
-                &context.cancellation,
-                &mut execution_inbox.control,
-            )
-            .await?;
+        // The reservoir holds what the program's fixed clients need. How many optional clients
+        // an execution has is set at submit, so an execution with optional clients makes its
+        // preprocessing when it runs, sized to its pool.
+        let preprocessing_bundle = match admission.first_optional_slot {
+            Some(_) => None,
+            None => Some(
+                self.reserve_reservoir_bundle(
+                    &admission,
+                    Arc::clone(&reservoir),
+                    &context.cancellation,
+                    &mut execution_inbox.control,
+                )
+                .await?,
+            ),
+        };
         self.register_coordinator_execution(&admission).await?;
         // Once allocation succeeds, always return an owned prepared value.
         // If cancellation raced with allocation, the supervisor takes its
@@ -7369,7 +7645,7 @@ impl StandingExecutionHandler for StandingRunnerExecutionHandler {
             execution_inbox: Some(execution_inbox),
             execution_registration: Some(execution_registration),
             execution_tasks,
-            preprocessing_bundle: Some(preprocessing_bundle),
+            preprocessing_bundle,
         }))
     }
 }
@@ -8111,6 +8387,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut client_outputs: Option<usize> = None;
     let mut client_program = positional_client_program;
     let mut client_slots: Option<ClientSlotRange> = None;
+    let mut client_pool = ClientPool::Required;
     let mut raw_client_io = false;
     let mut submit_only = false;
     let mut outputs_only = false;
@@ -8175,6 +8452,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
         } else if let Some(_rest) = arg.strip_prefix("--outputs") {
         } else if let Some(_rest) = arg.strip_prefix("--program") {
         } else if let Some(_rest) = arg.strip_prefix("--client-slot") {
+        } else if let Some(_rest) = arg.strip_prefix("--optional-slot") {
         } else if let Some(_rest) = arg.strip_prefix("--output-fixed-point-fractional-bits") {
         } else if let Some(_rest) = arg.strip_prefix("--wait-for-clients") {
         } else if let Some(_rest) = arg.strip_prefix("--client-input-count") {
@@ -8224,8 +8502,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     client_program.is_some() || raw_client_io,
                 ),
                 (
-                    "--client-slot",
-                    outputs_only || is_flag_present(&raw_args, "--client-slot"),
+                    "--client-slot or --optional-slot",
+                    outputs_only
+                        || is_flag_present(&raw_args, "--client-slot")
+                        || is_flag_present(&raw_args, "--optional-slot"),
                 ),
                 ("--n-parties", is_flag_present(&raw_args, "--n-parties")),
                 ("--servers", is_flag_present(&raw_args, "--servers")),
@@ -8308,6 +8588,10 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                 ("--outputs", is_flag_present(&raw_args, "--outputs")),
                 ("--program", is_flag_present(&raw_args, "--program")),
                 ("--client-slot", is_flag_present(&raw_args, "--client-slot")),
+                (
+                    "--optional-slot",
+                    is_flag_present(&raw_args, "--optional-slot"),
+                ),
                 ("--raw-client-io", raw_client_io),
                 ("--submit-only", submit_only),
                 ("--outputs-only", outputs_only),
@@ -8369,7 +8653,14 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     client_program = Some(PathBuf::from(v));
                 }
             }
-            "--client-slot" => {
+            "--client-slot" | "--optional-slot" => {
+                if client_slots.is_some() {
+                    eprintln!("Error: give one of --client-slot and --optional-slot, once");
+                    exit(2);
+                }
+                if a == "--optional-slot" {
+                    client_pool = ClientPool::Optional;
+                }
                 let value = args_iter.next().unwrap_or_default();
                 client_slots = Some(parse_client_slots(&value).unwrap_or_else(|error| {
                     eprintln!("Error: {error}");
@@ -8658,6 +8949,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
         } else {
             ClientRun::Join {
                 slots: client_slots.expect("--client-slot checked above"),
+                pool: client_pool,
                 wait_for_outputs: !submit_only,
             }
         };
@@ -8675,8 +8967,8 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                         manifest_client_outputs(&binary.client_io_manifest),
                     );
                 }
-                ClientRun::Join { slots, .. } => {
-                    let semantics = client_slot_semantics(&binary.client_io_manifest, slots)
+                ClientRun::Join { slots, pool, .. } => {
+                    let semantics = client_slot_semantics(&binary.client_io_manifest, slots, pool)
                         .unwrap_or_else(|error| {
                             eprintln!("Error: {error}");
                             exit(2);
@@ -9671,6 +9963,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                             program_id,
                             0,
                             my_id,
+                            None,
                         )
                         .await
                         {
@@ -10127,6 +10420,11 @@ Flags:
                           or the lowest free one of a range, e.g. 1-5. The program
                           fixes what a slot sends and receives. All slots of a range
                           have to take the same inputs; their outputs may differ
+  --optional-slot <slots> Instead of --client-slot: an optional slot of the execution's
+                          optional pool, numbered from 0 apart from the required slots,
+                          e.g. 0-4. The program reads the optional clients that joined
+                          in time through OptionalClientStore; they send its optional
+                          inputs and receive no outputs
   --submit-only           Leave once the inputs are submitted, without waiting for the
                           outputs (client mode). Submitting waits until all clients of
                           the execution have joined
@@ -10338,7 +10636,7 @@ mod tests {
                 .iter()
                 .map(|(client, indices)| (vec![*client], indices.to_vec()))
                 .collect::<HashMap<_, _>>();
-            super::open_input_client_slots(&reserved, &table)
+            super::open_input_client_slots(&reserved, &table, None)
         };
         assert_eq!(
             slots(&[(7, &[2]), (8, &[1, 0])]).unwrap(),
@@ -10577,6 +10875,7 @@ mod tests {
     fn output_submissions_are_filtered_by_admitted_rights_not_by_position() {
         let execution_id = CoordinatorExecutionId::from_bytes([7u8; 32]);
         let receives = |client: Vec<u8>, index: u32, outputs: u64| ClientAdmissionRecord {
+            pool: Default::default(),
             client,
             client_index: ClientIndex(index),
             input_range: None,
@@ -10588,6 +10887,7 @@ mod tests {
             execution_id,
             records: vec![
                 ClientAdmissionRecord {
+                    pool: Default::default(),
                     client: vec![0xaa],
                     client_index: ClientIndex(0),
                     input_range: None,
@@ -11730,6 +12030,7 @@ mod tests {
         super::client_slot_semantics(
             &binary.client_io_manifest,
             super::parse_client_slots(slots)?,
+            super::ClientPool::Required,
         )
     }
 
@@ -11750,7 +12051,11 @@ mod tests {
             slot(4, 0, 2),
         ];
         let semantics = |manifest: &_, slots: &str| {
-            super::client_slot_semantics(manifest, super::parse_client_slots(slots).unwrap())
+            super::client_slot_semantics(
+                manifest,
+                super::parse_client_slots(slots).unwrap(),
+                super::ClientPool::Required,
+            )
         };
         let outputs = |semantics: &super::ClientSlotSemantics| {
             semantics

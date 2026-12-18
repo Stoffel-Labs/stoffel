@@ -136,6 +136,7 @@ pub async fn run_on_standing_mesh_with_admission(
     )?;
     let execution = ExecutionRequest {
         storage: None,
+        optional_clients: None,
         program_hash: request.program_id,
         entry: request.entry.clone(),
         client_slots: client_slot_table(&clients)?,
@@ -146,6 +147,7 @@ pub async fn run_on_standing_mesh_with_admission(
                     .iter()
                     .map(|client| {
                         Ok(PreRegisteredClient {
+                            pool: Default::default(),
                             identity: SpkiDer::from_certificate_der(&client.cert_der)
                                 .map_err(|error| {
                                     StandingRunError::Program(format!(

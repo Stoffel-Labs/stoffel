@@ -1391,6 +1391,7 @@ where
         })?;
         let admission = coord
             .associate_client(AssociationRequest {
+                pool: Default::default(),
                 slots: ClientIndex(client_index).into(),
             })
             .await?;

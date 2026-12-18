@@ -46,6 +46,10 @@ struct ClientInputState {
     /// including with sparse slots such as `[0, 2, 3]`. Without a table, a
     /// client number is a position in sorted client order.
     client_slots: Option<BTreeMap<usize, ClientId>>,
+    /// The optional clients that took part, in the order `OptionalClientStore` numbers them:
+    /// position `i` is the key client `i`'s shares are stored under. Apart from the slot table
+    /// and the roster, so `ClientStore` neither counts nor names them.
+    optional_clients: Vec<ClientId>,
 }
 
 impl ClientInputState {

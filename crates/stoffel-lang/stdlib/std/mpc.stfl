@@ -238,6 +238,89 @@ builtin object ClientStore:
       Local; reads runtime metadata only.
     """
 
+builtin object OptionalClientStore:
+  """Secret inputs of the optional clients that took part in the computation.
+
+  Optional clients are a pool apart from `ClientStore`: the operator decides
+  how many an execution has and how long they have to connect, and the
+  program runs with whichever of them connected in time, possibly none.
+  `OptionalClientStore.get_number_clients()` says how many did; they are
+  numbered from 0 in that order, independently of `ClientStore`'s clients.
+  Every optional client sends the same inputs, so read them by a literal
+  input position. A program that never uses this object has no optional
+  clients.
+
+  Loading an input is local: it only reads this party's already-received
+  share, and nothing is revealed.
+
+  Example:
+    var count = OptionalClientStore.get_number_clients()
+    var sum: secret int64 = Share.from_clear_int(0, 64)
+    var client = 0
+    while client < count:
+      sum = sum + OptionalClientStore.take_share(client, 0)
+      client = client + 1
+  """
+  def take_share(client_id: int64, share_id: int64) -> Share {.builtin.}:
+    """Load an optional client's secret integer input.
+
+    Args:
+      client_id: Zero-based position among the optional clients that took
+        part, below `OptionalClientStore.get_number_clients()`.
+      share_id: Zero-based position of the input within that client's
+        submission.
+
+    Returns:
+      This party's share of the input.
+
+    Raises:
+      An error if fewer optional clients took part than `client_id`
+      requires, or the client submitted no input at `share_id`.
+
+    MPC:
+      Local; no communication and no preprocessing.
+    """
+  def take_share_bool(client_id: int64, share_id: int64) -> Share {.builtin.}:
+    """Load an optional client's secret boolean input as a 1-bit share.
+
+    Args:
+      client_id: Zero-based position among the optional clients that took
+        part.
+      share_id: Zero-based position of the input within that client's
+        submission.
+
+    Returns:
+      This party's 1-bit share of the input.
+
+    MPC:
+      Local; no communication and no preprocessing.
+    """
+  def take_share_fixed(client_id: int64, share_id: int64) -> Share {.builtin.}:
+    """Load an optional client's secret fixed-point input.
+
+    Args:
+      client_id: Zero-based position among the optional clients that took
+        part.
+      share_id: Zero-based position of the input within that client's
+        submission.
+
+    Returns:
+      This party's fixed-point share of the input.
+
+    MPC:
+      Local; no communication and no preprocessing.
+    """
+  def get_number_clients() -> int64 {.builtin.}:
+    """Return the number of optional clients that took part.
+
+    Returns:
+      The number of optional clients whose inputs are in the store; 0 when
+      none connected in time or the execution has no optional clients.
+
+    MPC:
+      Local; reads runtime metadata only.
+    """
+
 builtin object MpcOutput:
   """Private outputs delivered to external clients.
 

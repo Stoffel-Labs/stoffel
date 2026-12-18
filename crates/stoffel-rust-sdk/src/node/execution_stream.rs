@@ -28,11 +28,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use stoffel_mpc_coordinator_off_chain::{
-    CoordinatorIncarnation, CoordinatorLink, DurableStorage, ExecutionNotice, PublishedExecution,
-    Subscription,
+    CoordinatorIncarnation, CoordinatorLink, DurableStorage, ExecutionNotice, ExecutionRequest,
+    PublishedExecution, Subscription,
 };
 use stoffel_mpc_coordinator_shared::admission::{
-    AbortReason, AdmissionPolicy, ClientAdmissionSet, ExecutionOutcome,
+    AbortReason, AdmissionPolicy, ClientAdmissionRecord, ClientAdmissionSet, ClientPool,
+    ExecutionOutcome,
 };
 use stoffel_vm::net::session::ExecutionId;
 use stoffel_vm::net::{
@@ -101,6 +102,10 @@ pub struct AdmittedExecution {
     pub config_digest: [u8; 32],
     /// Agreed logical scope for a durable execution.
     pub storage_scope: Option<[u8; 32]>,
+    /// The first of the execution's optional client slots, which run to the end of the
+    /// table. The coordinator's admission set frozen at `InputCollection` says which of them
+    /// take part; the program reads those through `OptionalClientStore`.
+    pub first_optional_slot: Option<usize>,
 }
 
 impl AdmittedExecution {
@@ -110,7 +115,32 @@ impl AdmittedExecution {
         &self,
         bound: &ClientAdmissionSet,
     ) -> Result<Self, ExecutionStreamError> {
-        if !self.open || bound.records.len() != self.clients.len() {
+        let required = self.first_optional_slot.unwrap_or(self.clients.len());
+        // Optional slot `k` is table position `required + k`.
+        let position = |record: &ClientAdmissionRecord| match record.pool {
+            ClientPool::Required => record.client_index.0 as usize,
+            ClientPool::Optional => required + record.client_index.0 as usize,
+        };
+        let slots_ascend = bound
+            .records
+            .windows(2)
+            .all(|pair| position(&pair[0]) < position(&pair[1]));
+        // Optional slots nobody connected to are absent; every required one is bound.
+        let complete = match self.first_optional_slot {
+            None => bound.records.len() == self.clients.len(),
+            Some(_) => {
+                slots_ascend
+                    && bound.records.len() <= self.clients.len()
+                    && bound.records.len() >= required
+                    && bound
+                        .records
+                        .iter()
+                        .take(required)
+                        .enumerate()
+                        .all(|(slot, record)| position(record) == slot)
+            }
+        };
+        if !self.open || !complete {
             return Err(ExecutionStreamError::Admission(format!(
                 "the coordinator bound {} clients to the {} client slots of execution {}",
                 bound.records.len(),
@@ -120,11 +150,11 @@ impl AdmittedExecution {
         }
         let mut public_keys = Vec::with_capacity(bound.records.len());
         let mut certificate_identities = Vec::with_capacity(bound.records.len());
-        for (slot, record) in bound.records.iter().enumerate() {
-            if record.client_index.0 as usize != slot {
+        for (at, record) in bound.records.iter().enumerate() {
+            let slot = position(record);
+            if self.first_optional_slot.is_none() && slot != at {
                 return Err(ExecutionStreamError::Admission(format!(
-                    "the coordinator's client admissions name slot {} at position {slot}",
-                    record.client_index.0
+                    "the coordinator's client admissions name slot {slot} at position {at}"
                 )));
             }
             let identity = client_certificate_identity(&record.client).ok_or_else(|| {
@@ -141,6 +171,13 @@ impl AdmittedExecution {
             certificate_identities.push(identity);
         }
         Ok(Self {
+            clients: bound
+                .records
+                .iter()
+                .map(|record| AdmittedClient {
+                    manifest_slot: position(record),
+                })
+                .collect(),
             expected_client_public_keys: public_keys,
             expected_client_certificate_identities: certificate_identities,
             ..self.clone()
@@ -1359,7 +1396,15 @@ pub fn resolve_published_execution(
 
     let mut admitted_clients = Vec::with_capacity(published_clients.len());
     for client in published_clients {
-        let manifest_slot = usize::try_from(client.client_slot.0).map_err(|_| {
+        let position = request
+            .table_index(client.pool, client.client_slot)
+            .ok_or_else(|| {
+                ExecutionStreamError::Admission(format!(
+                    "published {} client slot {} is outside the execution's slots",
+                    client.pool, client.client_slot.0
+                ))
+            })?;
+        let manifest_slot = usize::try_from(position.0).map_err(|_| {
             ExecutionStreamError::Admission(format!(
                 "published client slot {} exceeds this node's usize range",
                 client.client_slot.0
@@ -1367,7 +1412,11 @@ pub fn resolve_published_execution(
         })?;
         admitted_clients.push(AdmittedClient { manifest_slot });
     }
-    validate_client_io_admission(&admitted_clients, &program.client_io_manifest)?;
+    let first_optional_slot = optional_client_slots(request, &program)?;
+    validate_client_io_admission(
+        &required_clients(&admitted_clients, first_optional_slot),
+        &program.client_io_manifest,
+    )?;
 
     let mut expected_client_public_keys = Vec::with_capacity(published_clients.len());
     let mut expected_client_certificate_identities = Vec::with_capacity(published_clients.len());
@@ -1422,6 +1471,7 @@ pub fn resolve_published_execution(
     } else {
         config_digest
     };
+    let config_digest = with_optional_clients_digest(config_digest, request);
 
     Ok(AdmittedExecution {
         execution_id,
@@ -1433,6 +1483,7 @@ pub fn resolve_published_execution(
         open: false,
         config_digest,
         storage_scope,
+        first_optional_slot,
     })
 }
 
@@ -1451,11 +1502,16 @@ fn resolve_open_execution(
             "durable storage requires a pre-registered execution".to_owned(),
         ));
     }
-    let slots = request.client_slots.slots();
+    let slot_table = request.slot_table();
+    let slots = slot_table.slots();
     let clients = (0..slots.len())
         .map(|manifest_slot| AdmittedClient { manifest_slot })
         .collect::<Vec<_>>();
-    validate_client_io_admission(&clients, &program.client_io_manifest)?;
+    let first_optional_slot = optional_client_slots(request, program)?;
+    validate_client_io_admission(
+        &required_clients(&clients, first_optional_slot),
+        &program.client_io_manifest,
+    )?;
     // A client is told what its slot takes and receives by the coordinator alone, so the table
     // has to be the program's. A program may leave an output count undeclared.
     for schema in &program.client_io_manifest.clients {
@@ -1495,9 +1551,64 @@ fn resolve_open_execution(
         expected_client_public_keys: Vec::new(),
         expected_client_certificate_identities: Vec::new(),
         open: true,
-        config_digest: *hasher.finalize().as_bytes(),
+        config_digest: with_optional_clients_digest(*hasher.finalize().as_bytes(), request),
         storage_scope: None,
+        first_optional_slot,
     })
+}
+
+/// The first optional slot of `request`, once its optional slots fit the program: it reads
+/// `OptionalClientStore`, and each optional slot takes exactly the inputs it declares for an
+/// optional client.
+fn optional_client_slots(
+    request: &ExecutionRequest,
+    program: &StandingProgram,
+) -> Result<Option<usize>, ExecutionStreamError> {
+    let Some(optional) = request.optional_clients else {
+        return Ok(None);
+    };
+    let Some(schema) = &program.client_io_manifest.optional_client_inputs else {
+        return Err(ExecutionStreamError::Admission(
+            "the execution has optional client slots, and the program does not read \
+             OptionalClientStore"
+                .to_owned(),
+        ));
+    };
+    if u64::from(optional.input_count.get()) != schema.inputs.len() as u64 {
+        return Err(ExecutionStreamError::Admission(format!(
+            "the optional clients were published with {} input(s) each, and the program's \
+             optional clients send {}",
+            optional.input_count,
+            schema.inputs.len()
+        )));
+    }
+    // Optional slot `k` sits at table position `client_slots.capacity() + k`.
+    Ok(Some(request.client_slots.capacity() as usize))
+}
+
+/// The clients of the required slots: those the program's concrete schemas describe.
+fn required_clients(
+    clients: &[AdmittedClient],
+    first_optional_slot: Option<usize>,
+) -> Vec<AdmittedClient> {
+    clients
+        .iter()
+        .filter(|client| first_optional_slot.is_none_or(|first| client.manifest_slot < first))
+        .cloned()
+        .collect()
+}
+
+/// Commit the optional clients' slots and window, which change what the parties run.
+fn with_optional_clients_digest(digest: [u8; 32], request: &ExecutionRequest) -> [u8; 32] {
+    let Some(optional) = request.optional_clients else {
+        return digest;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoffel-standing-admission-optional-clients-v1");
+    hasher.update(&digest);
+    hasher.update(&optional.count.get().to_le_bytes());
+    hasher.update(&optional.window_seconds.get().to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 fn durable_storage_scope(storage: DurableStorage, program_id: [u8; 32]) -> [u8; 32] {
@@ -1734,6 +1845,7 @@ mod tests {
                 execution_id: CoordinatorExecutionId::from_bytes(execution_id),
                 request: ExecutionRequest {
                     storage: None,
+                    optional_clients: None,
                     program_hash,
                     entry: entry.to_owned(),
                     client_slots: ClientSlotTable::new(
@@ -1749,6 +1861,7 @@ mod tests {
                         clients: clients
                             .into_iter()
                             .map(|(identity, client_slot)| PreRegisteredClient {
+                                pool: Default::default(),
                                 identity,
                                 client_slot: ClientIndex(client_slot),
                             })
@@ -2066,6 +2179,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(slot, key)| ClientAdmissionRecord {
+                    pool: Default::default(),
                     client: key.clone(),
                     client_index: ClientIndex(slot as u32),
                     input_range: None,
