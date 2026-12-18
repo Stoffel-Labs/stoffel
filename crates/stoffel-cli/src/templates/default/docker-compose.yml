@@ -5,8 +5,9 @@ x-node: &node
     context: ..
     dockerfile: scripts/Dockerfile
   command: ["stoffel-server"]
-  volumes:
-    - ../deploy/local:/app/deploy/local:ro
+  # Each node's `volumes` mount the public deployment files and only its own
+  # key: a node that could read all of deploy/local could copy every role's
+  # private key.
   environment: &node-env
     STOFFEL_COORDINATOR_ADDRESS: coordinator:19300
     STOFFEL_RUN_BIN: /usr/local/bin/stoffel
@@ -45,6 +46,12 @@ services:
   node-0:
     <<: *node
     command: ["stoffel-server", "0"]
+    volumes:
+      - ../deploy/local/deployment.json:/app/deploy/local/deployment.json:ro
+      - ../deploy/local/coordinator.cert.der:/app/deploy/local/coordinator.cert.der:ro
+      - ../deploy/local/client-0.cert.der:/app/deploy/local/client-0.cert.der:ro
+      - ../deploy/local/node-0.cert.der:/app/deploy/local/node-0.cert.der:ro
+      - ../deploy/local/node-0.key.der:/app/deploy/local/node-0.key.der:ro
     depends_on:
       coordinator:
         condition: service_healthy
@@ -60,6 +67,12 @@ services:
   node-1:
     <<: *node
     command: ["stoffel-server", "1"]
+    volumes:
+      - ../deploy/local/deployment.json:/app/deploy/local/deployment.json:ro
+      - ../deploy/local/coordinator.cert.der:/app/deploy/local/coordinator.cert.der:ro
+      - ../deploy/local/client-0.cert.der:/app/deploy/local/client-0.cert.der:ro
+      - ../deploy/local/node-1.cert.der:/app/deploy/local/node-1.cert.der:ro
+      - ../deploy/local/node-1.key.der:/app/deploy/local/node-1.key.der:ro
     depends_on:
       coordinator:
         condition: service_healthy
@@ -73,6 +86,12 @@ services:
   node-2:
     <<: *node
     command: ["stoffel-server", "2"]
+    volumes:
+      - ../deploy/local/deployment.json:/app/deploy/local/deployment.json:ro
+      - ../deploy/local/coordinator.cert.der:/app/deploy/local/coordinator.cert.der:ro
+      - ../deploy/local/client-0.cert.der:/app/deploy/local/client-0.cert.der:ro
+      - ../deploy/local/node-2.cert.der:/app/deploy/local/node-2.cert.der:ro
+      - ../deploy/local/node-2.key.der:/app/deploy/local/node-2.key.der:ro
     depends_on:
       coordinator:
         condition: service_healthy
@@ -86,6 +105,12 @@ services:
   node-3:
     <<: *node
     command: ["stoffel-server", "3"]
+    volumes:
+      - ../deploy/local/deployment.json:/app/deploy/local/deployment.json:ro
+      - ../deploy/local/coordinator.cert.der:/app/deploy/local/coordinator.cert.der:ro
+      - ../deploy/local/client-0.cert.der:/app/deploy/local/client-0.cert.der:ro
+      - ../deploy/local/node-3.cert.der:/app/deploy/local/node-3.cert.der:ro
+      - ../deploy/local/node-3.key.der:/app/deploy/local/node-3.key.der:ro
     depends_on:
       coordinator:
         condition: service_healthy
@@ -99,6 +124,12 @@ services:
   node-4:
     <<: *node
     command: ["stoffel-server", "4"]
+    volumes:
+      - ../deploy/local/deployment.json:/app/deploy/local/deployment.json:ro
+      - ../deploy/local/coordinator.cert.der:/app/deploy/local/coordinator.cert.der:ro
+      - ../deploy/local/client-0.cert.der:/app/deploy/local/client-0.cert.der:ro
+      - ../deploy/local/node-4.cert.der:/app/deploy/local/node-4.cert.der:ro
+      - ../deploy/local/node-4.key.der:/app/deploy/local/node-4.key.der:ro
     depends_on:
       coordinator:
         condition: service_healthy

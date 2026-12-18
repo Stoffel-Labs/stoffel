@@ -187,7 +187,7 @@ cargo run --bin stoffel-coordinator -- prepare
 docker compose -f scripts/docker-compose.yml up --build
 ```
 
-The Compose stack runs one coordinator and five independently addressable MPC nodes. The `input-ready` service exits successfully only when preprocessing is complete and the coordinator can accept client input. Run `./scripts/run-client.sh 42` after Compose prints `MPC network is ready for client input`.
+The Compose stack runs one coordinator and five independently addressable MPC nodes. Each node mounts only the public deployment files and its own certificate and key, never the whole `deploy/local` directory. The coordinator and the `input-ready` helper still mount it: the coordinator publishes the execution identity there, and `input-ready` checks readiness with the participant's identity. The `input-ready` service exits successfully only when preprocessing is complete and the coordinator can accept client input. Run `./scripts/run-client.sh 42` after Compose prints `MPC network is ready for client input`.
 
 Each node sets `STOFFEL_BIND_ADDRESS` to its own Compose service name (for example `node-1:19202`). `src/server.rs` resolves that name at startup and binds the MPC listener to the container's own network address, because each node tells the other parties the address it binds. `STOFFEL_PEER_ADDRESSES` lists where every party listens, in party order. Binding `0.0.0.0` instead makes every peer dial itself, and `input-ready` times out. For any other topology, set `STOFFEL_BIND_ADDRESS` to an address the other nodes can reach; a container attached to more than one network needs an explicit numeric address.
 

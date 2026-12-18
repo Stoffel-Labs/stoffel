@@ -296,6 +296,27 @@ fn init_creates_default_project() {
     }
     assert!(!compose.contains("STOFFEL_BIND_ADDRESS: 0.0.0.0"));
     assert!(!compose.contains("BOOTSTRAP"));
+    // A node sees its own key and no other: the identities directory is not
+    // mounted into the nodes as a whole.
+    let nodes = compose
+        .split("\n  node-")
+        .skip(1)
+        .map(|service| service.split("\n\n").next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(nodes.len(), 5);
+    for (party, service) in nodes.iter().enumerate() {
+        assert!(!service.contains("../deploy/local:/app"), "node {party}");
+        assert!(service.contains("coordinator.cert.der"), "node {party}");
+        for other in 0..5 {
+            assert_eq!(
+                service.contains(&format!("node-{other}.key.der")),
+                other == party,
+                "node {party} mounts node {other}'s key"
+            );
+        }
+        assert!(!service.contains("coordinator.key.der"), "node {party}");
+        assert!(!service.contains("client-0.key.der"), "node {party}");
+    }
     // Every node is told where all the others listen, and none waits for another
     // one: a node only becomes healthy after every party has joined.
     assert!(compose.contains(
