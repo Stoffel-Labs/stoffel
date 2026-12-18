@@ -92,6 +92,12 @@ const CONNECTION_SCAN_INTERVAL: Duration = Duration::from_millis(50);
 const EXECUTION_INGRESS_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTION_INGRESS_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 const GLOBAL_INGRESS_ITEM_CAPACITY: usize = 4096;
+/// Messages one execution may hold queued at once, out of the shared
+/// [`GLOBAL_INGRESS_ITEM_CAPACITY`]. A standing node registers an execution's
+/// inbox before it drains it (while a predecessor on the same storage scope
+/// still runs), so without this share an authenticated party could fill that
+/// inbox with the whole shared budget and stall every other execution's frames.
+const MAX_EXECUTION_INGRESS_ITEMS: usize = GLOBAL_INGRESS_ITEM_CAPACITY / 4;
 
 /// A physical client is not useful to the standing node until it proves an
 /// authorized execution route. Keep this short so certificate-valid but idle
@@ -722,7 +728,11 @@ impl ExecutionTransportMux {
                 expected_client_identities,
                 client_routes: Mutex::new(HashMap::new()),
                 execution_bytes,
-                execution_items: Arc::new(Semaphore::new(self.inbox_capacity.saturating_mul(3))),
+                execution_items: Arc::new(Semaphore::new(
+                    self.inbox_capacity
+                        .saturating_mul(3)
+                        .min(MAX_EXECUTION_INGRESS_ITEMS),
+                )),
                 // Preserve room for protocol/control traffic while clients
                 // wait for preprocessing and their inbox is not being drained.
                 client_bytes: Arc::new(Semaphore::new(
@@ -1411,6 +1421,27 @@ mod tests {
             .is_ok());
         drop(held);
         assert!(accounting.reserve(bytes, items, 1, true).is_ok());
+    }
+
+    /// STO-1160: one execution's inbox, registered but not yet drained, holds at most its
+    /// share of the shared item budget, so a party filling it leaves room for the others.
+    #[tokio::test]
+    async fn an_undrained_inbox_cannot_take_the_whole_shared_item_budget() {
+        let mux = ExecutionTransportMux::new(4096).unwrap();
+        let flooded = execution(93);
+        let _flooded_inbox = mux.register(flooded).unwrap();
+        let other = execution(94);
+        let mut other_inbox = mux.register(other).unwrap();
+        for _ in 0..MAX_EXECUTION_INGRESS_ITEMS {
+            mux.route_party_frame(1, &frame(flooded, ExecutionMessageKind::Mpc, &[0]))
+                .unwrap();
+        }
+        assert!(mux
+            .route_party_frame(1, &frame(flooded, ExecutionMessageKind::Mpc, &[0]))
+            .is_err());
+        mux.route_party_frame(2, &frame(other, ExecutionMessageKind::Mpc, b"other"))
+            .expect("another execution keeps its room");
+        assert_eq!(other_inbox.party.recv().await.unwrap().payload, b"other");
     }
 
     #[tokio::test]
