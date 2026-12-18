@@ -406,3 +406,24 @@ fn named_default_and_variadic_arguments_keep_dataflow_facts() {
     accepts("object P:\n  x: int64\ndef init(value: int64, p: P):\n  p.x = value\ndef main() -> int64:\n  var p: P\n  init(p: p, value: 11)\n  return p.x\n");
     rejects("object P:\n  x: int64\ndef consume(*ps: P):\n  print(ps)\ndef main():\n  var p: P\n  consume(p)\n", "p.x");
 }
+
+/// A secret moved into a clear register is opened by the VM, so an assignment that would
+/// do so without an explicit reveal is refused (STO-1081, STO-1163).
+#[test]
+fn a_secret_is_not_assigned_into_a_clear_register_without_a_reveal() {
+    // A loop variable over a clear list of secrets.
+    rejects(
+        "def main() -> int64:\n  var s: secret int64 = Share.from_clear_int(42, 64)\n  var xs: list[secret int64] = [Share.from_clear_int(1, 64)]\n  for x in xs:\n    x = s\n    print(x)\n  return 0\n",
+        "Cannot assign a secret value",
+    );
+    // An untyped parameter.
+    rejects(
+        "def leak(x):\n  var s: secret int64 = Share.from_clear_int(42, 64)\n  x = s\n  print(x)\ndef main() -> int64:\n  leak(0)\n  return 0\n",
+        "Cannot assign a secret value",
+    );
+    // Secret into secret and an explicit reveal still compile.
+    outputs(
+        "def main() -> int64:\n  var s: secret int64 = Share.from_clear_int(42, 64)\n  var t: secret int64 = Share.from_clear_int(1, 64)\n  t = s\n  var c = 0\n  c = Share.open(Share.retag(t, 64))\n  return c\n",
+        &[],
+    );
+}

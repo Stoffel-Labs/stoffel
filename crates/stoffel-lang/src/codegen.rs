@@ -2416,7 +2416,7 @@ impl CodeGenerator {
                                     .get(name)
                                     .and_then(share_type_for_secret_scalar_symbol_type)
                             });
-                        let (value_vr, _value_is_secret) = if let Some(share_type) =
+                        let (value_vr, value_is_secret) = if let Some(share_type) =
                             target_share_type
                         {
                             match self.compile_clear_scalar_literal_as_share(value, share_type)? {
@@ -2433,8 +2433,25 @@ impl CodeGenerator {
                                     name
                                 ))
                             })?;
-                        // The MOV instruction implicitly handles potential hide/reveal
-                        // based on the source and destination register halves.
+                        // A MOV from a secret register into a clear one is an opening: the VM
+                        // reconstructs the value. Only an explicit reveal may open a secret, so
+                        // refuse it here, where every identifier assignment is lowered, whatever
+                        // left the destination clear: an untyped parameter, a loop variable over
+                        // a clear list of secrets, or a clear Share handle.
+                        let value_in_secret_register = value_is_secret
+                            || self.vr_secrecy.get(value_vr.0) == Some(&true);
+                        if value_in_secret_register
+                            && self.vr_secrecy.get(dest_vr_index) != Some(&true)
+                        {
+                            return Err(CompilerError::type_error(
+                                format!(
+                                    "Cannot assign a secret value to '{name}', which holds clear values; \
+                                     declare it secret, or reveal the value explicitly"
+                                ),
+                                location.clone(),
+                            ));
+                        }
+                        // The MOV instruction hides a clear value moved into a secret register.
                         self.emit(Instruction::MOV(dest_vr_index, value_vr.0));
 
                         // Assignment itself doesn't produce a value/register to be used further.
