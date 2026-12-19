@@ -286,9 +286,12 @@ pub async fn start() -> Result<DevelopmentCoordinator, Box<dyn std::error::Error
                 clients: vec![PreRegisteredClient {
                     identity: public_key(&dir.join(&deployment.client_cert))?.client_identity(),
                     client_slot: ClientIndex(0),
+                    pool: Default::default(),
                 }],
             },
             deadlines: None,
+            storage: None,
+            optional_clients: None,
         },
     )?;
     let host = std::env::var("STOFFEL_COORDINATOR_BIND")
