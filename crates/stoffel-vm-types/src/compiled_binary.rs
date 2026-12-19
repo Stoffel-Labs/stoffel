@@ -211,6 +211,9 @@ fn read_u16<R: Read>(reader: &mut R) -> BinaryResult<u16> {
     Ok(u16::from_le_bytes(bytes))
 }
 
+/// Opens the IO manifest's optional-client section.
+const OPTIONAL_CLIENT_INPUTS_TAG: u8 = 1;
+
 fn read_u8<R: Read>(reader: &mut R) -> BinaryResult<u8> {
     let mut bytes = [0u8; 1];
     reader.read_exact(&mut bytes)?;
@@ -319,6 +322,17 @@ pub struct ClientIoManifest {
     /// precedence.
     #[serde(default)]
     pub dynamic_client_inputs: Vec<DynamicClientInputSchema>,
+    /// Present when the program reads `OptionalClientStore`: the inputs every optional client
+    /// sends. Optional clients are a pool apart from the client slots above; the operator
+    /// decides how many an execution has, and the program sees those that took part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_client_inputs: Option<OptionalClientInputSchema>,
+}
+
+/// The input layout every optional client sends, in `OptionalClientStore.take_share` order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalClientInputSchema {
+    pub inputs: Vec<ShareType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1235,6 +1249,15 @@ impl CompiledBinary {
                 Self::serialize_share_type(*share_type, writer)?;
             }
         }
+        // A trailing section, written only when present, so that a program without optional
+        // clients keeps its bytes and its program ID.
+        if let Some(optional) = &manifest.optional_client_inputs {
+            writer.write_all(&[OPTIONAL_CLIENT_INPUTS_TAG])?;
+            write_usize_as_u32(writer, optional.inputs.len(), "optional client input count")?;
+            for share_type in &optional.inputs {
+                Self::serialize_share_type(*share_type, writer)?;
+            }
+        }
         Ok(())
     }
 
@@ -1874,12 +1897,36 @@ impl CompiledBinary {
             }
             schemas
         };
+        let mut tag = [0u8; 1];
+        let optional_client_inputs = match reader.read(&mut tag)? {
+            0 => None,
+            _ if tag[0] == OPTIONAL_CLIENT_INPUTS_TAG => {
+                let input_count = read_u32_len_bounded(
+                    reader,
+                    "optional client input count",
+                    MAX_BINARY_COLLECTION_LEN,
+                )?;
+                let mut inputs = Vec::new();
+                reserve_vec(&mut inputs, input_count, "optional client input count")?;
+                for _ in 0..input_count {
+                    inputs.push(Self::deserialize_share_type(reader)?);
+                }
+                Some(OptionalClientInputSchema { inputs })
+            }
+            _ => {
+                return Err(invalid_data(format!(
+                    "unknown IO manifest section tag {}",
+                    tag[0]
+                )));
+            }
+        };
         Ok(ClientIoManifest {
             mpc_backend,
             mpc_curve,
             clients,
             preprocessing_demand,
             dynamic_client_inputs,
+            optional_client_inputs,
         })
     }
 
@@ -2843,6 +2890,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_without_optional_clients_ends_after_its_dynamic_inputs() {
+        let mut binary = CompiledBinary::new();
+        let mut without = Vec::new();
+        binary.serialize(&mut without).unwrap();
+        binary.client_io_manifest.optional_client_inputs = Some(OptionalClientInputSchema {
+            inputs: vec![ShareType::secret_int(64)],
+        });
+        let mut with = Vec::new();
+        binary.serialize(&mut with).unwrap();
+        // The optional section is a pure suffix: tag, count and one share type.
+        assert!(with.starts_with(&without));
+        assert!(with.len() > without.len());
+        let decoded = CompiledBinary::deserialize(&mut std::io::Cursor::new(&without)).unwrap();
+        assert_eq!(decoded.client_io_manifest.optional_client_inputs, None);
+    }
+
+    #[test]
     fn bytecode_v2_client_io_manifest_round_trips() {
         let mut binary = CompiledBinary::new();
         binary.client_io_manifest = ClientIoManifest {
@@ -2872,6 +2936,9 @@ mod tests {
                 first_client_slot: 10,
                 inputs: vec![ShareType::secret_fixed_point_from_bits(64, 16); 4],
             }],
+            optional_client_inputs: Some(OptionalClientInputSchema {
+                inputs: vec![ShareType::secret_int(64), ShareType::boolean()],
+            }),
         };
 
         let mut buffer = Vec::new();

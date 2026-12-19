@@ -16,7 +16,10 @@ use hpke::{
     single_shot_open, Deserializable, OpModeR,
 };
 use p256::{
-    ecdsa::{signature::Signer, Signature, SigningKey},
+    ecdsa::{
+        signature::{Signer, Verifier},
+        Signature, SigningKey, VerifyingKey,
+    },
     elliptic_curve::sec1::ToEncodedPoint,
     pkcs8::DecodePrivateKey,
     SecretKey,
@@ -33,6 +36,8 @@ use stoffel_vm_types::fixed_point_codec::{
 use wasm_bindgen::prelude::*;
 
 const AUTH_DOMAIN: &[u8] = b"stoffel-browser-rpc-auth";
+const MASKED_INPUTS_DOMAIN: &[u8] = b"stoffel-masked-inputs-v1";
+const SEALED_OUTPUT_DOMAIN: &[u8] = b"stoffel-sealed-output-v1";
 const OUTPUT_HPKE_DOMAIN: &[u8] = b"StoffelOutputShareEncryption";
 const MAX_PARTIES: usize = 32;
 const MAX_THRESHOLD: usize = 8;
@@ -61,16 +66,25 @@ export interface TypedClientInput {
   value: ClientScalarValue;
 }
 
+/** As the nodes' `browser_assigned_mask_shares` returns it: `share_bytes` is base64. */
 export interface AssignedMaskShare {
   reserved_index: number | bigint;
-  share_bytes: Uint8Array;
+  share_bytes: string;
 }
 
+/** Ready for the coordinator's `browser_submit_masked_inputs`: `masked_input` is base64. */
 export interface MaskedInput {
   reserved_index: number;
-  masked_input: Uint8Array;
+  masked_input: string;
 }
 
+/** One node's entry in the coordinator's `browser_output_shares`; the sealed bytes are base64. */
+export interface SealedOutputShares {
+  node_position: number;
+  sealed: { encapsulated_key: string; ciphertext: string; signature: number[] };
+}
+
+/** One node's sealed output shares, as `verify_outputs` returns them. */
 export interface EncryptedOutputShare {
   encapped_key: Uint8Array;
   ciphertext: Uint8Array;
@@ -82,6 +96,7 @@ export interface SignedBrowserRequest {
   nonce: Uint8Array;
   signature: Uint8Array;
   body: Uint8Array;
+  session_token: string;
 }
 "#;
 
@@ -95,6 +110,10 @@ pub enum ClientError {
     NoSigningKey,
     #[error("this client was constructed from a public key only and has no decryption key - decrypt output shares externally (e.g. via a non-extractable WebCrypto key) and use reconstruct_outputs")]
     NoSecretKey,
+    #[error("the registration nonce must be 32 bytes")]
+    InvalidRegistrationNonce,
+    #[error("expected the public keys of {expected} nodes, got {actual}")]
+    NodeKeyCount { expected: usize, actual: usize },
     #[error("execution ID must contain exactly 64 hexadecimal characters")]
     InvalidExecutionId,
     #[error("unsupported topology n={n}, t={t}")]
@@ -134,21 +153,60 @@ pub struct SignedBrowserRequest {
     pub nonce: Vec<u8>,
     pub signature: Vec<u8>,
     pub body: Vec<u8>,
+    pub session_token: String,
+}
+
+/// Byte payloads on the coordinator and node browser wire are base64 strings, the same
+/// encoding as the coordinator's `WireBytes`, not JSON integer arrays.
+mod wire_base64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssignedMaskShare {
     pub reserved_index: u64,
+    #[serde(with = "wire_base64")]
     pub share_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaskedInput {
     pub reserved_index: u64,
+    #[serde(with = "wire_base64")]
     pub masked_input: Vec<u8>,
 }
 
+/// What one node sent this client: its output shares, sealed to the client and signed by the node
+/// (the coordinator's `SealedOutputShares`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealedOutputShares {
+    /// The node's position in the coordinator's node roster, which is also its share index.
+    pub node_position: u32,
+    pub sealed: SealedOutput,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealedOutput {
+    #[serde(with = "wire_base64")]
+    pub encapsulated_key: Vec<u8>,
+    #[serde(with = "wire_base64")]
+    pub ciphertext: Vec<u8>,
+    /// ASN.1 DER ECDSA over `sealed_output_message`.
+    pub signature: Vec<u8>,
+}
+
+/// One node's sealed output shares by position; both fields are empty when the node sent none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedOutputShare {
     pub encapped_key: Vec<u8>,
     pub ciphertext: Vec<u8>,
@@ -302,11 +360,19 @@ impl StoffelWasmExecution {
     }
 
     /// Sign a request with a fresh random nonce and the current timestamp.
-    /// Errors with `NoSigningKey` on a public-key-only client (the WebAuthn
+    /// `audience` is the `host[:port]` of the server the request goes to, as `new URL(url).host`
+    /// gives it for the URL this page was configured with, and `session_token` what that server
+    /// answered the bind with. Errors with `NoSigningKey` on a public-key-only client (the WebAuthn
     /// session-key path) - build `authenticationMessage` and sign externally
     /// there instead (see the browser client library).
     #[wasm_bindgen(unchecked_return_type = "SignedBrowserRequest")]
-    pub fn sign_request(&self, method: &str, body: &[u8]) -> Result<JsValue, JsValue> {
+    pub fn sign_request(
+        &self,
+        method: &str,
+        body: &[u8],
+        audience: &str,
+        session_token: &str,
+    ) -> Result<JsValue, JsValue> {
         let signing_key = self
             .core
             .signing_key
@@ -314,7 +380,15 @@ impl StoffelWasmExecution {
             .ok_or(ClientError::NoSigningKey)?;
         let created = (js_sys::Date::now() / 1000.0) as u64;
         let nonce = random_nonce()?;
-        let message = authentication_message(method, &self.execution_id, created, &nonce, body);
+        let message = authentication_message(
+            method,
+            &self.execution_id,
+            created,
+            &nonce,
+            body,
+            audience,
+            session_token,
+        );
         let signature: Signature = signing_key.sign(&message);
         serde_wasm_bindgen::to_value(&SignedBrowserRequest {
             public_key: self.core.public_key.clone(),
@@ -322,6 +396,7 @@ impl StoffelWasmExecution {
             nonce: nonce.to_vec(),
             signature: signature.to_bytes().to_vec(),
             body: body.to_vec(),
+            session_token: session_token.to_owned(),
         })
         .map_err(|error| ClientError::Js(error.to_string()).into())
     }
@@ -348,6 +423,69 @@ impl StoffelWasmExecution {
             first_reserved_index,
             &fields,
             &responses,
+        )?)
+        .map_err(|error| ClientError::Js(error.to_string()).into())
+    }
+
+    /// Sign one of this module's messages with the client's key, as raw `r || s`. Errors with
+    /// `NoSigningKey` on a public-key-only client, which signs externally.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let signing_key = self
+            .core
+            .signing_key
+            .as_ref()
+            .ok_or(ClientError::NoSigningKey)?;
+        let signature: Signature = signing_key.sign(message);
+        Ok(signature.to_bytes().to_vec())
+    }
+
+    /// What the session key signs to submit `mask_inputs`' result: every node checks that
+    /// signature, so the coordinator cannot alter the inputs. `registration_nonce` and
+    /// `client_index` are the ones `browser_execution_status` reports.
+    pub fn masked_inputs_message(
+        &self,
+        registration_nonce: &[u8],
+        client_index: u32,
+        first_index: u64,
+        #[wasm_bindgen(unchecked_param_type = "MaskedInput[]")] masked_inputs: JsValue,
+    ) -> Result<Vec<u8>, JsValue> {
+        let masked: Vec<MaskedInput> = serde_wasm_bindgen::from_value(masked_inputs)
+            .map_err(|error| ClientError::Js(error.to_string()))?;
+        Ok(masked_inputs_message(
+            &self.execution_id,
+            &parse_registration_nonce(registration_nonce)?,
+            client_index,
+            first_index,
+            &masked,
+        ))
+    }
+
+    /// Check which node sent each item of `browser_output_shares`, and put the items in node
+    /// order for `decrypt_outputs` (or an external decryption and `reconstruct_outputs`).
+    ///
+    /// `node_public_keys` are the nodes' P-256 public keys (raw uncompressed points) in the order
+    /// of the coordinator's node roster. They must come from the page's own configuration: the
+    /// coordinator relays the items, and could otherwise replace the result with one of its
+    /// choosing. A position whose node sent nothing that verifies gets empty byte arrays.
+    #[wasm_bindgen(unchecked_return_type = "EncryptedOutputShare[]")]
+    pub fn verify_outputs(
+        &self,
+        registration_nonce: &[u8],
+        client_index: u32,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array[]")] node_public_keys: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "SealedOutputShares[]")] items: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let keys: Vec<Vec<u8>> = serde_wasm_bindgen::from_value(node_public_keys)
+            .map_err(|error| ClientError::Js(error.to_string()))?;
+        let items: Vec<SealedOutputShares> = serde_wasm_bindgen::from_value(items)
+            .map_err(|error| ClientError::Js(error.to_string()))?;
+        serde_wasm_bindgen::to_value(&verify_outputs_core(
+            self.core.parties,
+            &self.execution_id,
+            &parse_registration_nonce(registration_nonce)?,
+            client_index,
+            &keys,
+            &items,
         )?)
         .map_err(|error| ClientError::Js(error.to_string()).into())
     }
@@ -519,6 +657,50 @@ fn mask_fields_core(
             })
         })
         .collect()
+}
+
+fn verify_outputs_core(
+    parties: usize,
+    execution_id: &[u8; 32],
+    registration_nonce: &[u8; 32],
+    client_index: u32,
+    node_public_keys: &[Vec<u8>],
+    items: &[SealedOutputShares],
+) -> Result<Vec<EncryptedOutputShare>, ClientError> {
+    if node_public_keys.len() != parties {
+        return Err(ClientError::NodeKeyCount {
+            expected: parties,
+            actual: node_public_keys.len(),
+        });
+    }
+    let keys = node_public_keys
+        .iter()
+        .map(|key| VerifyingKey::from_sec1_bytes(key).map_err(|_| ClientError::InvalidPublicKey))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut by_position = vec![EncryptedOutputShare::default(); parties];
+    for item in items {
+        let position = item.node_position as usize;
+        let Some(key) = keys.get(position) else {
+            continue;
+        };
+        let message = sealed_output_message(
+            execution_id,
+            registration_nonce,
+            client_index,
+            item.node_position,
+            &item.sealed.encapsulated_key,
+            &item.sealed.ciphertext,
+        );
+        let verified = Signature::from_der(&item.sealed.signature)
+            .is_ok_and(|signature| key.verify(&message, &signature).is_ok());
+        if verified {
+            by_position[position] = EncryptedOutputShare {
+                encapped_key: item.sealed.encapsulated_key.clone(),
+                ciphertext: item.sealed.ciphertext.clone(),
+            };
+        }
+    }
+    Ok(by_position)
 }
 
 fn decrypt_fields_core(
@@ -758,14 +940,10 @@ fn to_js_value_with_bigints<T: Serialize>(value: &T) -> Result<JsValue, JsValue>
 }
 
 /// JS-callable wrapper around `authentication_message`, for the WebAuthn
-/// session-key path: the browser client library calls this to get the
-/// exact same signature-base bytes the coordinator verifies against
-/// (`crates/stoffel-mpc-coordinator/.../browser_rpc.rs`'s `authenticate()`),
-/// rather than reimplementing this byte layout independently in JS where it
-/// could drift out of sync. The library then appends the session token as
-/// an additional signed field (see the plan) before signing with
-/// `subtle.sign` - this function only builds the base, unmodified from what
-/// `sign_request` already signs, to keep the two paths byte-compatible.
+/// session-key path: the browser client library signs these bytes with a
+/// WebCrypto key, rather than reimplementing the layout in JS where it could
+/// drift out of sync with what the coordinator and the nodes verify.
+/// `audience` and `session_token` are as in `sign_request`.
 #[wasm_bindgen(js_name = authenticationMessage)]
 pub fn authentication_message_js(
     method: &str,
@@ -773,6 +951,8 @@ pub fn authentication_message_js(
     created: u64,
     nonce: &[u8],
     body: &[u8],
+    audience: &str,
+    session_token: &str,
 ) -> Result<Vec<u8>, JsValue> {
     let execution_id = parse_execution_id(execution_id)?;
     Ok(authentication_message(
@@ -781,6 +961,8 @@ pub fn authentication_message_js(
         created,
         nonce,
         body,
+        audience,
+        session_token,
     ))
 }
 
@@ -790,16 +972,22 @@ pub fn authentication_message_js(
 /// enough: `created` has only second resolution, so distinct legitimate
 /// requests routinely share a value, and a bare timestamp check doesn't stop
 /// a captured request from being replayed anywhere inside the window.
+///
+/// `audience` names the one server the request is for, so that a malicious
+/// node cannot relay a request to another node. `session_token` ties the
+/// request to the session that server bound.
 pub fn authentication_message(
     method: &str,
     execution_id: &[u8; 32],
     created: u64,
     nonce: &[u8],
     body: &[u8],
+    audience: &str,
+    session_token: &str,
 ) -> Vec<u8> {
     let body_hash = Sha256::digest(body);
-    let mut message =
-        Vec::with_capacity(AUTH_DOMAIN.len() + method.len() + 1 + 32 + 8 + nonce.len() + 32);
+    let audience_hash = Sha256::digest(audience.as_bytes());
+    let mut message = Vec::new();
     message.extend_from_slice(AUTH_DOMAIN);
     message.push(0);
     message.extend_from_slice(method.as_bytes());
@@ -808,7 +996,55 @@ pub fn authentication_message(
     message.extend_from_slice(&created.to_le_bytes());
     message.extend_from_slice(nonce);
     message.extend_from_slice(&body_hash);
+    message.extend_from_slice(&audience_hash);
+    message.extend_from_slice(session_token.as_bytes());
     message
+}
+
+/// The coordinator's `masked_inputs_signing_bytes`.
+fn masked_inputs_message(
+    execution_id: &[u8; 32],
+    registration_nonce: &[u8; 32],
+    client_index: u32,
+    first_index: u64,
+    masked_inputs: &[MaskedInput],
+) -> Vec<u8> {
+    let mut message = Vec::new();
+    message.extend_from_slice(MASKED_INPUTS_DOMAIN);
+    message.extend_from_slice(execution_id);
+    message.extend_from_slice(registration_nonce);
+    message.extend_from_slice(&client_index.to_le_bytes());
+    message.extend_from_slice(&first_index.to_le_bytes());
+    message.extend_from_slice(&(masked_inputs.len() as u64).to_le_bytes());
+    for input in masked_inputs {
+        push_length_prefixed(&mut message, &input.masked_input);
+    }
+    message
+}
+
+/// The coordinator's `sealed_output_signing_bytes`.
+fn sealed_output_message(
+    execution_id: &[u8; 32],
+    registration_nonce: &[u8; 32],
+    client_index: u32,
+    node_position: u32,
+    encapsulated_key: &[u8],
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    let mut message = Vec::new();
+    message.extend_from_slice(SEALED_OUTPUT_DOMAIN);
+    message.extend_from_slice(execution_id);
+    message.extend_from_slice(registration_nonce);
+    message.extend_from_slice(&client_index.to_le_bytes());
+    message.extend_from_slice(&node_position.to_le_bytes());
+    push_length_prefixed(&mut message, encapsulated_key);
+    push_length_prefixed(&mut message, ciphertext);
+    message
+}
+
+fn push_length_prefixed(message: &mut Vec<u8>, bytes: &[u8]) {
+    message.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    message.extend_from_slice(bytes);
 }
 
 /// 16 CSPRNG-random bytes (128 bits - collisions within any realistic
@@ -845,6 +1081,12 @@ fn parse_execution_id(value: &str) -> Result<[u8; 32], ClientError> {
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(ClientError::InvalidExecutionId)
+}
+
+fn parse_registration_nonce(value: &[u8]) -> Result<[u8; 32], ClientError> {
+    value
+        .try_into()
+        .map_err(|_| ClientError::InvalidRegistrationNonce)
 }
 
 fn field_from_i64(value: i64) -> Fr {
@@ -974,7 +1216,6 @@ fn for_each_combination(n: usize, k: usize, mut visit: impl FnMut(&[usize])) {
 mod tests {
     use super::*;
     use hpke::{single_shot_seal, OpModeS, Serializable};
-    use p256::ecdsa::{signature::Verifier, VerifyingKey};
     use rand::{rngs::StdRng, SeedableRng};
     use stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::RobustShare as ProtocolRobustShare;
 
@@ -1261,6 +1502,120 @@ mod tests {
         assert!(matches!(result, Err(ClientError::NoSecretKey)));
     }
 
+    #[test]
+    fn signed_messages_are_the_coordinators() {
+        use stoffel_mpc_coordinator_shared::{
+            masked_inputs_signing_bytes, sealed_output_signing_bytes, ClientIndex, ExecutionId,
+            RegistrationNonce,
+        };
+        let execution = ExecutionId::from_bytes([1; 32]);
+        let nonce = RegistrationNonce::from_bytes([2; 32]);
+        let masked = [vec![0xaa; 3], vec![0xbb; 2]]
+            .into_iter()
+            .zip(7..)
+            .map(|(masked_input, reserved_index)| MaskedInput {
+                reserved_index,
+                masked_input,
+            })
+            .collect::<Vec<_>>();
+        let raw = masked
+            .iter()
+            .map(|input| input.masked_input.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            masked_inputs_message(&[1; 32], &[2; 32], 5, 7, &masked),
+            masked_inputs_signing_bytes(execution, nonce, ClientIndex(5), 7, &raw)
+        );
+        assert_eq!(
+            sealed_output_message(&[1; 32], &[2; 32], 5, 3, &[0xcc; 4], &[0xdd; 6]),
+            sealed_output_signing_bytes(
+                execution,
+                nonce,
+                ClientIndex(5),
+                3,
+                &[0xcc; 4],
+                &[0xdd; 6]
+            )
+        );
+    }
+
+    #[test]
+    fn only_outputs_signed_by_the_node_at_their_position_are_used() {
+        let node_keys = (1..=4u8)
+            .map(|byte| SigningKey::from_slice(&[byte; 32]).unwrap())
+            .collect::<Vec<_>>();
+        let public_keys = node_keys
+            .iter()
+            .map(|key| {
+                key.verifying_key()
+                    .to_encoded_point(false)
+                    .as_bytes()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let (execution, nonce) = ([1; 32], [2; 32]);
+        let item = |signer: usize, position: u32, byte: u8| {
+            let (encapsulated_key, ciphertext) = (vec![byte; 4], vec![byte; 6]);
+            let message = sealed_output_message(
+                &execution,
+                &nonce,
+                5,
+                position,
+                &encapsulated_key,
+                &ciphertext,
+            );
+            let signature: Signature = node_keys[signer].sign(&message);
+            SealedOutputShares {
+                node_position: position,
+                sealed: SealedOutput {
+                    encapsulated_key,
+                    ciphertext,
+                    signature: signature.to_der().as_bytes().to_vec(),
+                },
+            }
+        };
+        let verify = |nonce: &[u8; 32], items: &[SealedOutputShares]| {
+            verify_outputs_core(4, &execution, nonce, 5, &public_keys, items).unwrap()
+        };
+        // In arrival order; one is forged by another node, one names no node.
+        let items = [item(2, 2, 7), item(0, 1, 8), item(0, 0, 9), item(3, 9, 1)];
+        let ordered = verify(&nonce, &items);
+        assert_eq!(ordered.len(), 4);
+        assert_eq!(ordered[0].encapped_key, vec![9; 4]);
+        assert_eq!(ordered[1], EncryptedOutputShare::default());
+        assert_eq!(ordered[2].ciphertext, vec![7; 6]);
+        assert_eq!(ordered[3], EncryptedOutputShare::default());
+        // A signature is for one registration of the execution.
+        assert!(verify(&[3; 32], &items)
+            .iter()
+            .all(|share| *share == EncryptedOutputShare::default()));
+        assert!(
+            verify_outputs_core(4, &execution, &nonce, 5, &public_keys[..3], &items).is_err(),
+            "every node's key is needed"
+        );
+    }
+
+    /// The shapes the coordinator and the nodes put on the browser wire (`WireBytes`, see the
+    /// coordinator's `browser_payloads_are_base64` test for the same bytes).
+    #[test]
+    fn wire_payloads_are_base64() {
+        let share: AssignedMaskShare =
+            serde_json::from_str(r#"{"reserved_index":3,"share_bytes":"BwcH"}"#).unwrap();
+        assert_eq!(share.share_bytes, vec![7, 7, 7]);
+        assert!(serde_json::from_str::<AssignedMaskShare>(
+            r#"{"reserved_index":3,"share_bytes":[7,7,7]}"#
+        )
+        .is_err());
+        let masked = MaskedInput {
+            reserved_index: 0,
+            masked_input: vec![7, 7, 7],
+        };
+        assert_eq!(
+            serde_json::to_value(&masked).unwrap(),
+            serde_json::json!({ "reserved_index": 0, "masked_input": "BwcH" })
+        );
+    }
+
     /// The JS-callable wrapper must produce byte-identical output to the
     /// function `sign_request` itself signs with - this is what lets the
     /// browser client library build a signature base by calling into WASM
@@ -1277,6 +1632,8 @@ mod tests {
             1_700_000_000,
             &nonce,
             b"payload",
+            "party0.example:443",
+            "token",
         );
         let via_js = match authentication_message_js(
             "browser_submit_masked_inputs",
@@ -1284,11 +1641,25 @@ mod tests {
             1_700_000_000,
             &nonce,
             b"payload",
+            "party0.example:443",
+            "token",
         ) {
             Ok(bytes) => bytes,
             Err(_) => panic!("authentication_message_js unexpectedly failed"),
         };
         assert_eq!(expected, via_js);
+        // The layout `browser_rpc`'s `authentication_message` verifies.
+        let layout = [
+            b"stoffel-browser-rpc-auth\0browser_submit_masked_inputs\0".as_slice(),
+            &execution_id,
+            &1_700_000_000u64.to_le_bytes(),
+            &nonce,
+            &Sha256::digest(b"payload"),
+            &Sha256::digest(b"party0.example:443"),
+            b"token",
+        ]
+        .concat();
+        assert_eq!(expected, layout);
     }
 
     // Not tested directly: authentication_message_js's error path (a
@@ -1305,8 +1676,15 @@ mod tests {
         let client = StoffelWasmClient::from_secret_key(secret, 5, 1).unwrap();
         let execution = [3u8; 32];
         let nonce = [4u8; 16];
-        let message =
-            authentication_message("browser_round", &execution, 1_700_000_000, &nonce, b"body");
+        let message = authentication_message(
+            "browser_round",
+            &execution,
+            1_700_000_000,
+            &nonce,
+            b"body",
+            "a.example",
+            "t",
+        );
         let signature: Signature = client.core.signing_key.as_ref().unwrap().sign(&message);
         let verifier = VerifyingKey::from_sec1_bytes(&client.core.public_key).unwrap();
         verifier.verify(&message, &signature).unwrap();

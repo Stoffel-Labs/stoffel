@@ -2,6 +2,15 @@
 
 # Symbolized Linux build of the VM-only profiling workloads. Run this image
 # privileged so bpftrace can sample the process through Linux eBPF.
+#
+# Example:
+#   docker build -f docker/vm-ebpf-profile.Dockerfile \
+#     --build-context coordinator=../stoffel-mpc-coordinator \
+#     --build-context networking=../stoffel-networking \
+#     -t stoffelvm-ebpf-profile .
+#
+# The coordinator context replaces the pinned commit in the workspace manifest,
+# and the networking context replaces the published stoffelnet.
 FROM rustlang/rust:nightly-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,15 +26,22 @@ ENV RUSTUP_TOOLCHAIN=nightly-2026-08-19
 
 WORKDIR /build
 COPY . .
-COPY --from=networking . /build/stoffelnet
+# Keep external workspaces outside /build so Cargo does not attach their
+# workspace-inherited manifests to the Stoffel workspace.
+COPY --from=coordinator . /opt/stoffel-coordinator
+COPY --from=networking . /opt/stoffelnet
 
 RUN mkdir -p /build/.cargo && \
     printf '%s\n' \
       '[net]' \
       'git-fetch-with-cli = true' \
       '' \
+      '[patch."https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git"]' \
+      'stoffel-mpc-coordinator-off-chain = { path = "/opt/stoffel-coordinator/crates/off-chain" }' \
+      'stoffel-mpc-coordinator-shared = { path = "/opt/stoffel-coordinator/crates/coord-shared" }' \
+      '' \
       '[patch.crates-io]' \
-      'stoffelnet = { path = "/build/stoffelnet" }' \
+      'stoffelnet = { path = "/opt/stoffelnet" }' \
       > /build/.cargo/config.toml
 
 ENV RUSTFLAGS="--cfg aes_armv8 --cfg polyval_armv8 -C debuginfo=2 -C force-frame-pointers=yes"

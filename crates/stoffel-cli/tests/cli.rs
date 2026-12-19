@@ -54,9 +54,13 @@ fn use_workspace_crates(project: &std::path::Path) {
         toml::from_str(&fs::read_to_string(workspace.join("Cargo.toml")).unwrap()).unwrap();
     let mut manifest: toml::Value = toml::from_str(&cargo_toml).unwrap();
     // Use the SDK's coordinator pin so both crates use the same Rust types.
-    manifest["dependencies"]["stoffel-mpc-coordinator-off-chain"] = workspace_manifest["workspace"]
-        ["dependencies"]["stoffel-mpc-coordinator-off-chain"]
-        .clone();
+    for name in [
+        "stoffel-mpc-coordinator-off-chain",
+        "stoffel-mpc-coordinator-shared",
+    ] {
+        manifest["dependencies"][name] =
+            workspace_manifest["workspace"]["dependencies"][name].clone();
+    }
     fs::write(&cargo_toml_path, toml::to_string(&manifest).unwrap()).unwrap();
     fs::copy(workspace.join("Cargo.lock"), project.join("Cargo.lock")).unwrap();
 }
@@ -198,13 +202,13 @@ fn init_creates_default_project() {
     let server_rs = fs::read_to_string(src.join("server.rs")).unwrap();
     assert!(server_rs.contains("config.parties"));
     assert!(server_rs.contains(".server(party_id)"));
-    // Bind and bootstrap addresses share one resolver so a Compose service
+    // Bind and peer addresses share one resolver so a Compose service
     // name becomes the numeric, routable address the runner needs.
     assert!(server_rs.contains("fn resolve_socket_address("));
     assert!(server_rs.contains("resolve_socket_address(\n        \"bind\","));
-    assert!(server_rs.contains("resolve_socket_address(\n            \"bootstrap\","));
+    assert!(server_rs.contains("resolve_socket_address(\"peer\", address)"));
     assert!(!server_rs.contains("numeric_bind_address"));
-    assert!(!server_rs.contains("resolve_bootstrap_address"));
+    assert!(!server_rs.contains("bootstrap"));
     // The template pins a published SDK without `.advertise()`.
     assert!(!server_rs.contains(".advertise("));
     assert!(server_rs.contains(".to_socket_addrs()"));
@@ -232,8 +236,8 @@ fn init_creates_default_project() {
     assert!(temp.path().join("hello/tests/topology.rs").exists());
     assert!(temp.path().join("hello/scripts/run-local.sh").exists());
     let run_local = fs::read_to_string(temp.path().join("hello/scripts/run-local.sh")).unwrap();
-    assert!(run_local.contains("command -v stoffel-run"));
-    assert!(run_local.contains("cargo install stoffel-vm-runner --version 0.2.0 --locked"));
+    assert!(run_local.contains("stoffel_bin=${STOFFEL_BIN:-stoffel}"));
+    assert!(run_local.contains("cargo install stoffel-cli --version 0.2.0 --locked"));
     assert!(run_local.contains("export STOFFEL_RUN_BIN"));
     assert!(run_local.contains("STOFFEL_AUTO_ADDRESSES=1"));
     let prepare = run_local.find("stoffel-coordinator\" prepare").unwrap();
@@ -278,9 +282,9 @@ fn init_creates_default_project() {
             compose.contains(&format!("[\"stoffel-server\", \"{party}\"]")),
             "Compose is missing node {party}"
         );
-        // Each node binds its MPC listener to its own service address: the
-        // bootnode hands that address to the other parties, so 0.0.0.0 would
-        // make every peer dial itself.
+        // Each node binds its MPC listener to its own service address: it tells
+        // the other parties that address, so 0.0.0.0 would make every peer dial
+        // itself.
         assert!(compose.contains(&format!(
             "STOFFEL_BIND_ADDRESS: node-{party}:{}",
             19_200 + party * 2
@@ -291,15 +295,13 @@ fn init_creates_default_project() {
         )));
     }
     assert!(!compose.contains("STOFFEL_BIND_ADDRESS: 0.0.0.0"));
-    assert_eq!(
-        compose
-            .matches("STOFFEL_BOOTSTRAP_ADDRESS: node-0:19200")
-            .count(),
-        4
-    );
-    // Peers gate on node-0 starting, not on its health: node-0 only becomes
-    // healthy after every party has joined.
-    assert_eq!(compose.matches("condition: service_started").count(), 4);
+    assert!(!compose.contains("BOOTSTRAP"));
+    // Every node is told where all the others listen, and none waits for another
+    // one: a node only becomes healthy after every party has joined.
+    assert!(compose.contains(
+        "STOFFEL_PEER_ADDRESSES: node-0:19200,node-1:19202,node-2:19204,node-3:19206,node-4:19208"
+    ));
+    assert!(!compose.contains("condition: service_started"));
     assert!(compose.contains("[\"stoffel-coordinator\", \"wait-ready\"]"));
     assert!(compose.contains("condition: service_healthy"));
     assert!(!compose.contains("--client-input-total"));
@@ -346,7 +348,8 @@ fn init_creates_default_project() {
     let missing_runner = StdCommand::new("sh")
         .arg(temp.path().join("hello/scripts/run-local.sh"))
         .current_dir(temp.path().join("hello"))
-        .env("STOFFEL_RUN_BIN", "/definitely/missing/stoffel-run")
+        .env("STOFFEL_BIN", assert_cmd::cargo::cargo_bin("stoffel"))
+        .env("STOFFEL_RUN_BIN", "/definitely/missing/stoffel")
         .output()
         .unwrap();
     assert!(!missing_runner.status.success());
@@ -500,10 +503,7 @@ fn init_default_project_builds_with_cargo_and_sdk_bindings() {
     let node_binds = deployment["node_bind_addresses"].as_array().unwrap();
     let servers = deployment["servers"].as_array().unwrap();
     let node_rpcs = deployment["node_rpc_addresses"].as_array().unwrap();
-    assert_ne!(servers[0], node_binds[0]);
-    for party in 1..5 {
-        assert_eq!(servers[party], node_binds[party]);
-    }
+    assert_eq!(servers, node_binds);
     for addresses in [node_binds, node_rpcs] {
         assert_eq!(
             addresses
@@ -612,9 +612,9 @@ fn init_force_preserves_ignore_rules_and_local_identities() {
 }
 
 /// Deploy the generated application against this release candidate as separate processes.
-/// Requires the matching stoffel-run binary. Local ports are selected dynamically.
+/// Local ports are selected dynamically.
 #[test]
-#[ignore = "builds a public-dependency app and starts coordinator + nodes; set STOFFEL_RUN_BIN"]
+#[ignore = "builds a public-dependency app and starts coordinator + nodes"]
 fn init_default_project_runs_with_separate_services() {
     let _guard = local_mpc_guard();
     let temp = TempDir::new().unwrap();
@@ -643,13 +643,6 @@ fn init_default_project_runs_with_separate_services() {
         .status()
         .unwrap()
         .success());
-    let runner = PathBuf::from(std::env::var_os("STOFFEL_RUN_BIN").expect("set STOFFEL_RUN_BIN"));
-    let runner_dir = runner.parent().expect("stoffel-run has a parent directory");
-    let mut path_entries = vec![runner_dir.to_path_buf()];
-    path_entries.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let runner_path = std::env::join_paths(path_entries).unwrap();
     let stoffel = assert_cmd::cargo::cargo_bin("stoffel");
     let occupied_default = std::net::TcpListener::bind("127.0.0.1:19300")
         .expect("reserve the default coordinator address");
@@ -661,8 +654,6 @@ fn init_default_project_runs_with_separate_services() {
         .env("CARGO_TARGET_DIR", &cargo_target)
         .env("STOFFEL_BIN", stoffel)
         .env_remove("STOFFEL_RUN_BIN")
-        .env("PATH", runner_path)
-        .env("STOFFEL_AUTH_TOKEN", "stoffel-local-example")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -2532,9 +2523,27 @@ fn run_network_validates_config_path_before_parsing() {
                 .and(predicate::str::contains("does not exist")),
         );
 
+    // An off-chain client config with no coordinator certificate: the path
+    // checks have to run first, and then this field's own refusal has to be
+    // what surfaces — an unpinned coordinator connection accepts any server.
     fs::write(
         temp.path().join("network.toml"),
-        "protocol = \"honeybadger\"\nparties = 5\nthreshold = 1\n",
+        r#"
+execution_id = [81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81]
+coordinator_host = "127.0.0.1"
+coordinator_port = 31415
+coordinator_cert_der = []
+timestamp = 1
+client_slot = 0
+backend = "honeybadger"
+node_rpc_addresses = ["127.0.0.1:19100"]
+cert_der = [1]
+key_der = [2]
+output_count = 0
+input_types = []
+output_types = []
+timeout = 1000
+"#,
     )
     .unwrap();
     let parent = temp.path().parent().unwrap();
@@ -2554,7 +2563,9 @@ fn run_network_validates_config_path_before_parsing() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("missing server address"))
+        .stderr(predicate::str::contains(
+            "requires the coordinator's certificate DER",
+        ))
         .stderr(predicate::str::contains("network config network.toml does not exist").not())
         .stderr(predicate::str::contains("Invalid configuration: Invalid configuration").not());
 
@@ -2671,7 +2682,7 @@ fn run_rejects_mixed_local_and_network_only_options() {
             "--config",
             "network.toml",
             "--runner",
-            "stoffel-run",
+            "stoffel",
         ])
         .assert()
         .failure()
@@ -2692,7 +2703,7 @@ fn run_dev_and_test_validate_explicit_runner_paths_early() {
         .assert()
         .success();
 
-    let missing_runner = temp.path().join("missing-stoffel-run");
+    let missing_runner = temp.path().join("missing-stoffel");
     Command::cargo_bin("stoffel")
         .unwrap()
         .arg("run")
@@ -2840,8 +2851,12 @@ fn run_network_validates_program_before_parsing_config_contents() {
         .stderr(predicate::str::contains("failed to parse").not());
 }
 
+/// A node deployment descriptor is not something a client can run from: a
+/// client's nodes are the ones its coordinator's roster names, and this file
+/// names bind addresses and peers but no coordinator and no client identity.
+/// The refusal says what the mode does take, and names no removed mode.
 #[test]
-fn run_network_accepts_network_config_and_attempts_connection() {
+fn run_network_refuses_a_node_deployment_config() {
     let temp = TempDir::new().unwrap();
     Command::cargo_bin("stoffel")
         .unwrap()
@@ -2895,9 +2910,14 @@ random_shares = 1
         ])
         .assert()
         .failure()
-        .stderr(
-            predicate::str::contains("failed to connect").or(predicate::str::contains("timed out")),
-        );
+        .stderr(predicate::str::contains("is a node deployment config"))
+        .stderr(predicate::str::contains(
+            "takes an off-chain client config: the coordinator's address and certificate",
+        ))
+        // Nothing is dialled: the refusal happens while reading the file, so no
+        // connection attempt to the peers it lists can appear here.
+        .stderr(predicate::str::contains("failed to connect").not())
+        .stderr(predicate::str::contains("timed out").not());
 
     Command::cargo_bin("stoffel")
         .unwrap()
@@ -2919,7 +2939,7 @@ random_shares = 1
         .stderr(predicate::str::contains(
             "0 is not valid here; use a positive whole number",
         ))
-        .stderr(predicate::str::contains("failed to connect").not());
+        .stderr(predicate::str::contains("is a node deployment config").not());
 }
 
 #[test]
@@ -4860,7 +4880,7 @@ fn test_rejects_run_only_flags_with_actionable_guidance() {
         .unwrap()
         .arg("test")
         .arg(temp.path())
-        .args(["--runner", "stoffel-run"])
+        .args(["--runner", "stoffel"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(

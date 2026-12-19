@@ -1106,10 +1106,13 @@ impl<'a> SemanticAnalyzer<'a> {
         match name.as_str() {
             "Share.random" => Self::share_random_expected_type(dst),
             "ClientStore.take_share"
+            | "OptionalClientStore.take_share"
             | "Share.from_clear"
             | "Share.from_clear_int"
             | "Share.from_clear_uint" => dst.is_secret() && dst.is_integer(),
-            "ClientStore.take_share_fixed" | "Share.from_clear_fixed" => matches!(
+            "ClientStore.take_share_fixed"
+            | "OptionalClientStore.take_share_fixed"
+            | "Share.from_clear_fixed" => matches!(
                 dst,
                 SymbolType::Secret(inner)
                     if matches!(inner.underlying_type(), SymbolType::Fixed { .. })
@@ -5700,7 +5703,14 @@ impl<'a> SemanticAnalyzer<'a> {
                     let unknown_involved = matches!(l_under, SymbolType::Unknown)
                         || matches!(r_under, SymbolType::Unknown);
                     if unknown_involved {
-                        return Ok((rebuild(checked_left, checked_right), SymbolType::Unknown));
+                        // Keep the secret wrapper: a bare Unknown result can be
+                        // refined into a clear assignment, bypassing the
+                        // explicit-reveal check while codegen still emits a
+                        // secret-to-clear move that the VM opens.
+                        return Ok((
+                            rebuild(checked_left, checked_right),
+                            wrap(SymbolType::Unknown),
+                        ));
                     }
 
                     // Opaque Share values support arithmetic via the MPC runtime;

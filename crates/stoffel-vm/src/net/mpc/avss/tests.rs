@@ -429,7 +429,7 @@ async fn preprocess_reserves_persistent_avss_random_shares_when_loaded() {
     let shares = generate_feldman_shares(Fr::from(77u64), 3, t);
     let (data, item_size) = preproc::serialize_feldman_shares::<Fr, G1>(&shares).unwrap();
     store
-        .store(
+        .seed_items(
             &key,
             &PreprocBlob::try_new(data, item_size, shares.len()).unwrap(),
         )
@@ -475,7 +475,7 @@ async fn preprocess_reserves_persistent_avss_random_shares_when_loaded() {
     );
     let consumed = engine.standing_preproc_snapshot().await.unwrap();
     let refill = preproc::agree_standing_preproc_plan(
-        engine.standing_preproc_targets().await.unwrap(),
+        engine.preproc_targets().await.unwrap(),
         &[consumed; 2],
         [0x44; 32],
     )
@@ -510,7 +510,7 @@ async fn standing_avss_consumption_uses_owned_bundle_without_touching_reservoir(
     let (reservoir_data, reservoir_item_size) =
         preproc::serialize_feldman_shares::<Fr, G1>(&shares_b).unwrap();
     store
-        .store(
+        .seed_items(
             &reservoir.random_share(),
             &PreprocBlob::try_new(reservoir_data, reservoir_item_size, shares_b.len()).unwrap(),
         )
@@ -669,7 +669,7 @@ async fn standing_avss_reservoir_uses_stable_program_scope_despite_execution_tra
         (stable_b.random_share(), 3, 0xB2),
     ] {
         store
-            .store(
+            .seed_items(
                 &key,
                 &PreprocBlob::try_new(vec![fill; count], 1, count).unwrap(),
             )
@@ -747,7 +747,7 @@ async fn standing_avss_activation_requires_complete_owned_bundle_without_top_up(
     let execution_random = generate_feldman_shares(Fr::from(43u64), 1, t);
     let (data, item_size) = preproc::serialize_feldman_shares::<Fr, G1>(&stable_random).unwrap();
     store
-        .store(
+        .seed_items(
             &stable.random_share(),
             &PreprocBlob::try_new(data, item_size, 1).unwrap(),
         )
@@ -1310,6 +1310,106 @@ fn avss_open_in_exponent_filters_forged_partial_points() {
     assert_eq!(
         G1::deserialize_compressed(&reconstructed[..]).expect("deserialize reconstructed"),
         expected
+    );
+}
+
+#[test]
+fn avss_open_in_exponent_skips_replayed_evaluation_ids() {
+    let n = 4;
+    let t = 1;
+    let secret = Fr::from(424242u64);
+    let shares = generate_feldman_shares(secret, n, t);
+    let generator = G1::generator() * Fr::from(5u64);
+    let expected = generator * secret;
+
+    let local_share =
+        Bls12381AvssMpcEngine::encode_feldman_share(&shares[0]).expect("encode local share");
+    let contribution_1 = Bls12381AvssMpcEngine::encode_verified_exp_contribution(
+        &shares[0],
+        generator,
+        generator * shares[0].feldmanshare.share[0],
+    )
+    .expect("encode contribution 1");
+    let contribution_3 = Bls12381AvssMpcEngine::encode_verified_exp_contribution(
+        &shares[2],
+        generator,
+        generator * shares[2].feldmanshare.share[0],
+    )
+    .expect("encode contribution 3");
+    // A second sender replays the valid evaluation-ID-1 contribution before
+    // the distinct honest contribution arrives.
+    let collected = vec![
+        (shares[0].feldmanshare.id, contribution_1.clone()),
+        (shares[0].feldmanshare.id, contribution_1),
+        (shares[2].feldmanshare.id, contribution_3),
+    ];
+
+    let verified = Bls12381AvssMpcEngine::filter_verified_exp_points(
+        &local_share,
+        generator,
+        &collected,
+        t + 1,
+        "test open-in-exp replay",
+    )
+    .expect("a replayed evaluation ID must not occupy a verified slot");
+    assert_eq!(
+        verified
+            .iter()
+            .map(|(share_id, _)| *share_id)
+            .collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    let reconstructed =
+        crate::net::group_interpolation::interpolate_compressed_group_points::<Fr, G1, _>(
+            &verified,
+            |id| field_from_usize::<Fr>(id, "AVSS evaluation point"),
+            "deserialize partial point",
+            "zero denominator",
+            "serialize result",
+        )
+        .expect("distinct evaluation IDs interpolate");
+    assert_eq!(
+        G1::deserialize_compressed(&reconstructed[..]).expect("deserialize reconstructed"),
+        expected
+    );
+}
+
+#[test]
+fn avss_g2_open_in_exponent_skips_replayed_evaluation_ids() {
+    let n = 4;
+    let t = 1;
+    let shares = generate_feldman_shares(Fr::from(31337u64), n, t);
+    let generator = G2::generator() * Fr::from(13u64);
+    let local_share =
+        Bls12381AvssMpcEngine::encode_feldman_share(&shares[0]).expect("encode local share");
+    let contribution_1 = Bls12381AvssMpcEngine::encode_verified_g2_exp_contribution(
+        generator * shares[0].feldmanshare.share[0],
+    )
+    .expect("encode contribution 1");
+    let contribution_3 = Bls12381AvssMpcEngine::encode_verified_g2_exp_contribution(
+        generator * shares[2].feldmanshare.share[0],
+    )
+    .expect("encode contribution 3");
+    let collected = vec![
+        (shares[0].feldmanshare.id, contribution_1.clone()),
+        (shares[0].feldmanshare.id, contribution_1),
+        (shares[2].feldmanshare.id, contribution_3),
+    ];
+
+    let verified = Bls12381AvssMpcEngine::filter_verified_bls12381_g2_exp_points(
+        &local_share,
+        generator,
+        &collected,
+        t + 1,
+        "test G2 open-in-exp replay",
+    )
+    .expect("a replayed G2 evaluation ID must not occupy a verified slot");
+    assert_eq!(
+        verified
+            .iter()
+            .map(|(share_id, _)| *share_id)
+            .collect::<Vec<_>>(),
+        vec![1, 3]
     );
 }
 

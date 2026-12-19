@@ -14,7 +14,7 @@ use crate::ast::{AstNode, Parameter, Pragma, Value};
 use crate::errors::{CompilerError, SourceLocation};
 use crate::symbol_table::SymbolType;
 use stoffel_vm_types::compiled_binary::{
-    ClientIoManifest, ClientIoSchema, DynamicClientInputSchema,
+    ClientIoManifest, ClientIoSchema, DynamicClientInputSchema, OptionalClientInputSchema,
 };
 use stoffel_vm_types::core_types::ShareType;
 
@@ -199,6 +199,8 @@ struct Planner<'a> {
     domain_sensitive: HashSet<String>,
     inputs: InferredInputs,
     dynamic_inputs: InferredDynamicInputs,
+    /// The optional clients' input layout, when the program uses `OptionalClientStore`.
+    optional_inputs: Option<Vec<Option<ShareType>>>,
     output_counts: InferredOutputCounts,
     call_stack: Vec<(String, Vec<AbstractValue>)>,
     scalar_cache: HashMap<(String, Vec<AbstractValue>), AbstractValue>,
@@ -315,7 +317,15 @@ const MAX_STATIC_LOOP_ITERATIONS: usize = 1_000_000;
 /// manifest. Existing output schemas and directly inferred input types remain
 /// intact.
 pub(crate) fn merge_inferred_client_inputs(program: &AstNode, manifest: &mut ClientIoManifest) {
-    let (inputs, dynamic_inputs, output_counts) = infer_client_io(program);
+    let (inputs, dynamic_inputs, optional_inputs, output_counts) = infer_client_io(program);
+    if let Some(optional_inputs) = optional_inputs {
+        manifest.optional_client_inputs = Some(OptionalClientInputSchema {
+            inputs: optional_inputs
+                .into_iter()
+                .map(|share_type| share_type.unwrap_or_else(ShareType::default_secret_int))
+                .collect(),
+        });
+    }
     for (client_slot, inferred) in inputs {
         let schema = match manifest
             .clients
@@ -437,11 +447,17 @@ pub(crate) fn merge_inferred_client_inputs(program: &AstNode, manifest: &mut Cli
 
 fn infer_client_io(
     program: &AstNode,
-) -> (InferredInputs, InferredDynamicInputs, InferredOutputCounts) {
+) -> (
+    InferredInputs,
+    InferredDynamicInputs,
+    Option<Vec<Option<ShareType>>>,
+    InferredOutputCounts,
+) {
     let planner = plan_client_io(program, &[], false);
     (
         planner.inputs,
         planner.dynamic_inputs,
+        planner.optional_inputs,
         planner.output_counts,
     )
 }
@@ -549,6 +565,7 @@ fn plan_client_io<'a>(
         domain_sensitive,
         inputs: HashMap::new(),
         dynamic_inputs: HashMap::new(),
+        optional_inputs: None,
         output_counts: HashMap::new(),
         call_stack: Vec::new(),
         scalar_cache: HashMap::new(),
@@ -599,7 +616,9 @@ fn has_client_io(node: &AstNode) -> bool {
             command: function, ..
         } => {
             if matches!(function.as_ref(), AstNode::Identifier(name, _)
-                if is_client_input_call(name) || is_client_output_call(name))
+                if is_client_input_call(name)
+                    || is_client_output_call(name)
+                    || name.starts_with("OptionalClientStore."))
             {
                 return true;
             }
@@ -711,7 +730,10 @@ fn collect_calls(node: &AstNode, calls: &mut HashSet<String>, reads_client: &mut
     } = node
     {
         if let AstNode::Identifier(name, _) = function.as_ref() {
-            if is_client_input_call(name) || is_client_output_call(name) {
+            if is_client_input_call(name)
+                || is_client_output_call(name)
+                || name.starts_with("OptionalClientStore.")
+            {
                 *reads_client = true;
             } else {
                 calls.insert(name.clone());
@@ -746,6 +768,7 @@ impl<'a> Planner<'a> {
                 AstNode::Identifier(name, _) => {
                     if is_client_input_call(name)
                         || is_client_output_call(name)
+                        || name.starts_with("OptionalClientStore.")
                         || self.relevant.contains(name)
                         || matches!(name.as_str(), "call_closure" | "call_closure_with_arg")
                     {
@@ -1235,6 +1258,10 @@ impl<'a> Planner<'a> {
                 runtime_client_count: true,
                 ..AbstractValue::default()
             };
+        } else if name == "OptionalClientStore.get_number_clients" {
+            self.optional_inputs.get_or_insert_with(Vec::new);
+        } else if is_optional_client_input_call(name) {
+            self.record_optional_client_input(name, argument_values, resolved_return_type);
         } else if is_client_input_sum_call(name) {
             self.record_client_input_sum(name, argument_values, resolved_return_type);
         } else if is_client_input_call(name) {
@@ -1561,6 +1588,34 @@ impl<'a> Planner<'a> {
             } else {
                 return;
             };
+        if inputs.len() <= ordinal {
+            inputs.resize(ordinal + 1, None);
+        }
+        inputs[ordinal] = Some(share_type);
+    }
+
+    /// Every optional client sends the same inputs, so only the input position matters.
+    fn record_optional_client_input(
+        &mut self,
+        name: &str,
+        arguments: &[AbstractValue],
+        resolved_return_type: Option<&SymbolType>,
+    ) {
+        let inputs = self.optional_inputs.get_or_insert_with(Vec::new);
+        let Some(ordinal) = arguments
+            .get(1)
+            .and_then(|value| value.int)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return;
+        };
+        let share_type = resolved_return_type
+            .and_then(crate::codegen::share_type_for_secret_scalar_symbol_type)
+            .unwrap_or_else(|| match name {
+                "OptionalClientStore.take_share_fixed" => ShareType::default_secret_fixed_point(),
+                "OptionalClientStore.take_share_bool" => ShareType::boolean(),
+                _ => ShareType::default_secret_int(),
+            });
         if inputs.len() <= ordinal {
             inputs.resize(ordinal + 1, None);
         }
@@ -2359,19 +2414,25 @@ impl<'a> Planner<'a> {
                     arithmetic_domain("+", first, args.get(1).and_then(|v| v.share))
                 }
             }
-            "ClientStore.take_share_bool" | "ClientStore.sum_shares_bool" => {
-                Some(ShareType::boolean())
-            }
-            "ClientStore.take_share_fixed" | "ClientStore.sum_shares_fixed" => {
+            "ClientStore.take_share_bool"
+            | "ClientStore.sum_shares_bool"
+            | "OptionalClientStore.take_share_bool" => Some(ShareType::boolean()),
+            "ClientStore.take_share_fixed"
+            | "ClientStore.sum_shares_fixed"
+            | "OptionalClientStore.take_share_fixed" => {
                 Some(ShareType::default_secret_fixed_point())
             }
-            "ClientStore.take_share" | "ClientStore.sum_shares" | "Share.random" => {
-                Some(ShareType::default_secret_int())
-            }
+            "ClientStore.take_share"
+            | "ClientStore.sum_shares"
+            | "OptionalClientStore.take_share"
+            | "Share.random" => Some(ShareType::default_secret_int()),
             _ => None,
         };
         let typed = ty.map(|ty| self.typed_value(ty)).unwrap_or_default();
-        let share = if is_client_input_call(name) || name == "Share.random" {
+        let share = if is_client_input_call(name)
+            || is_optional_client_input_call(name)
+            || name == "Share.random"
+        {
             typed.share.or(share)
         } else {
             share.or(typed.share.filter(|_| !args.iter().any(|a| a.opaque)))
@@ -2552,6 +2613,15 @@ fn is_client_input_call(name: &str) -> bool {
             | "ClientStore.sum_shares"
             | "ClientStore.sum_shares_bool"
             | "ClientStore.sum_shares_fixed"
+    )
+}
+
+fn is_optional_client_input_call(name: &str) -> bool {
+    matches!(
+        name,
+        "OptionalClientStore.take_share"
+            | "OptionalClientStore.take_share_fixed"
+            | "OptionalClientStore.take_share_bool"
     )
 }
 
@@ -3029,6 +3099,40 @@ def main() -> int64:
         let schema = &program.client_io_manifest.clients[0];
         assert_eq!(schema.client_slot, 0);
         assert_eq!(schema.inputs, vec![ShareType::boolean(); 4]);
+    }
+
+    #[test]
+    fn optional_clients_record_one_input_layout_apart_from_the_client_slots() {
+        let source = r#"
+def main() -> int64:
+  var base: secret int64 = ClientStore.take_share(0, 0)
+  var count = OptionalClientStore.get_number_clients()
+  var sum: secret int64 = base
+  var client = 0
+  while client < count:
+    sum = sum + OptionalClientStore.take_share(client, 0)
+    var flag: secret bool = OptionalClientStore.take_share_bool(client, 1)
+    client = client + 1
+  return sum.open()
+"#;
+        let program = compile(source, "optional_clients.stfl", &CompilerOptions::default())
+            .expect("program should compile");
+        let manifest = &program.client_io_manifest;
+        assert_eq!(manifest.clients.len(), 1);
+        assert_eq!(manifest.clients[0].client_slot, 0);
+        assert!(manifest.dynamic_client_inputs.is_empty());
+        assert_eq!(
+            manifest.optional_client_inputs.as_ref().unwrap().inputs,
+            vec![ShareType::default_secret_int(), ShareType::boolean()]
+        );
+    }
+
+    #[test]
+    fn programs_without_optional_clients_have_no_optional_layout() {
+        let source = "def main() -> int64:\n  var a: secret int64 = ClientStore.take_share(0, 0)\n  return a.open()\n";
+        let program = compile(source, "required_only.stfl", &CompilerOptions::default())
+            .expect("program should compile");
+        assert_eq!(program.client_io_manifest.optional_client_inputs, None);
     }
 
     #[test]

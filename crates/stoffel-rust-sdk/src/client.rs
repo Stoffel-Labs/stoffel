@@ -3,10 +3,19 @@
 //! The SDK validates client configuration and program input arity here. Live
 //! submission and ordering verification remain delegated to `stoffel-networking`
 //! and the MPC runtime instead of being simulated in the SDK.
+//!
+//! Every client here is a coordinator client. A client's node set, and the
+//! certificates the dials to that node set are pinned to, come from the roster
+//! the pinned coordinator serves and from nowhere else
+//! (`docs/design/bootnode-elimination.md` §13), so
+//! [`ClientBuilder::connect`] opens the coordinator link and keeps the roster
+//! it served. There is no coordinator-less client and no way to hand this
+//! client a node list to trust on its own: the node RPC legs that carry mask
+//! shares are pinned to that same roster by
+//! `OffChainNodeRPCClient::start_rpc_client_for_execution`.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -14,18 +23,24 @@ use std::time::Duration;
 
 use ark_bls12_381::Fr;
 use ark_ff::PrimeField;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use stoffel_mpc_coordinator_off_chain::{
-    node_rpc::NodeRPCClient as OffChainNodeRPCClient, OffChainCoordinatorClient,
+    node_rpc::NodeRPCClient as OffChainNodeRPCClient, CoordinatorLink, OffChainCoordinatorClient,
 };
-use stoffel_mpc_coordinator_shared::{Coordinator as _, ExecutionId};
+use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
+use stoffel_mpc_coordinator_shared::{
+    AssociationRequest, ClientIndex, Coordinator as _, ExecutionId, NodeRoster, ServerPin, SpkiDer,
+};
+use stoffel_vm::net::roster::Roster;
 use stoffel_vm_types::core_types::ShareType;
 use stoffelmpc_mpc::common::share::feldman::FeldmanShamirShare;
 use stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::RobustShare;
-use stoffelnet::network_utils::Network as _;
-use stoffelnet::transports::quic::QuicNetworkManager;
 
 use crate::client_value_codec::{decode_fixed_point_value, encode_fixed_point_value};
+use crate::cohort_trust::{
+    load_cohort_ca_root, parse_endpoint, resolve_cohort_trust, CohortTrustError,
+};
 use crate::config::{validate_socket_address, Curve, MpcBackend, NetworkConfig, NetworkDeployment};
 use crate::consensus::VerifiedOrdering;
 use crate::error::{Error, Result};
@@ -278,47 +293,75 @@ impl ClientBuilder {
             servers: self.servers,
             program: self.program,
             client_id: self.client_id,
-            transport_client_id: None,
             verified_ordering: self.verified_ordering,
-            network: None,
+            node_roster: None,
             offchain_io: self.offchain_io,
             state: ClientState::Disconnected,
         })
     }
 
+    /// Open the pinned coordinator link and keep the node roster it serves.
+    ///
+    /// This is what connecting a client means: the coordinator is the roster
+    /// authority, so it is the coordinator — not `--servers`, not a config file
+    /// — that tells a client which nodes exist and which certificate each one
+    /// must prove. A client that has not reached its coordinator has no node
+    /// identity to pin and therefore nothing it may safely dial, so this
+    /// refuses a client with no off-chain IO configuration rather than opening
+    /// a connection that would accept whatever answered the address.
     #[tracing::instrument(skip_all, fields(server_count = self.servers.len()))]
     pub async fn connect(self) -> Result<StoffelClient> {
         let connection_timeout = self.connection_timeout;
         let mut client = self.build()?;
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut network = QuicNetworkManager::new();
-
-        for server in &client.servers {
-            let address = server.parse::<SocketAddr>().map_err(|error| {
-                Error::Configuration(format!("invalid client server address '{server}': {error}"))
+        let config = client.offchain_io.clone().ok_or_else(|| {
+            Error::Configuration(
+                "connecting a client requires off-chain client IO configuration: the coordinator \
+                 is what serves a client the node certificates its dials are pinned to"
+                    .to_owned(),
+            )
+        })?;
+        let coordinator_pin =
+            SpkiDer::from_certificate_der(&config.coordinator_cert_der).map_err(|error| {
+                Error::Configuration(format!(
+                    "the configured coordinator certificate is not a usable DER X.509 \
+                     certificate: {error}"
+                ))
             })?;
-            match tokio::time::timeout(connection_timeout, network.connect_as_client(address)).await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    return Err(Error::NetworkConnection(format!(
-                        "failed to connect to server '{server}': {error}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(Error::NetworkConnection(format!(
-                        "timed out after {:?} connecting to server '{server}'",
-                        connection_timeout
-                    )));
-                }
-            }
-        }
-
-        client.transport_client_id = Some(network.local_derived_id());
-        client.network = Some(network);
+        let link = tokio::time::timeout(
+            connection_timeout,
+            CoordinatorLink::connect_with_server_identity(
+                &config.coordinator_host,
+                config.coordinator_port,
+                &ServerPin::Exact(coordinator_pin),
+                None,
+                config.cert_der.clone(),
+                config.key_der.clone(),
+                config.cohort_trust()?,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            Error::NetworkConnection(format!(
+                "timed out after {connection_timeout:?} connecting to the coordinator at {}:{}",
+                config.coordinator_host, config.coordinator_port
+            ))
+        })?
+        .map_err(Error::Coordinator)?;
+        client.node_roster = Some(client_node_roster(link.node_roster())?);
         client.state = ClientState::Connected;
         Ok(client)
     }
+}
+
+/// Which certificates an off-chain client accepts from the coordinator and the MPC nodes, besides
+/// requiring that they hold the keys it pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CohortServerIdentity {
+    /// Server certificates must chain to this cohort CA root (DER) and name the dialed address.
+    PinnedRoot { ca_root_der: Vec<u8> },
+    /// Accept any self-signed server certificate. Local development only.
+    DevSelfSigned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,17 +370,24 @@ pub struct OffChainClientConfig {
     pub execution_id: ExecutionId,
     pub coordinator_host: String,
     pub coordinator_port: u16,
+    /// DER of the certificate the coordinator serves. Every coordinator
+    /// connection is pinned to its key, so whoever else answers at the
+    /// coordinator's address cannot serve this client an admission, a round or
+    /// a node roster.
+    pub coordinator_cert_der: Vec<u8>,
     pub timestamp: u64,
     #[serde(default)]
     pub client_slot: u64,
-    #[serde(default)]
-    pub input_start_index: u64,
-    pub parties: usize,
-    pub threshold: usize,
     pub backend: MpcBackend,
     pub node_rpc_addresses: Vec<String>,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
+    /// Which server certificates to accept. `None` is allowed only when every endpoint is loopback,
+    /// and then means [`CohortServerIdentity::DevSelfSigned`]. With
+    /// [`CohortServerIdentity::PinnedRoot`], `coordinator_host` and `node_rpc_addresses` must be
+    /// DNS names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_identity: Option<CohortServerIdentity>,
     pub output_count: u64,
     pub input_types: Vec<ShareType>,
     pub output_types: Vec<ShareType>,
@@ -366,20 +416,22 @@ impl OffChainClientConfig {
                 "off-chain coordinator timestamp must be greater than zero".to_owned(),
             ));
         }
-        if self.threshold == 0 {
-            return Err(Error::Configuration(
-                "off-chain client threshold must be greater than zero".to_owned(),
-            ));
-        }
-        self.backend
-            .ensure_minimum_parties(self.parties, self.threshold)?;
         if self.node_rpc_addresses.is_empty() {
             return Err(Error::Configuration(
                 "off-chain client IO requires at least one node RPC address".to_owned(),
             ));
         }
         for (index, address) in self.node_rpc_addresses.iter().enumerate() {
-            validate_socket_address(&format!("node RPC address at index {index}"), address)?;
+            parse_endpoint(address).map_err(|error| {
+                Error::Configuration(format!("node RPC address at index {index}: {error}"))
+            })?;
+        }
+        if self.coordinator_cert_der.is_empty() {
+            return Err(Error::Configuration(
+                "off-chain client IO requires the coordinator's certificate DER; an unpinned \
+                 coordinator connection accepts any server"
+                    .to_owned(),
+            ));
         }
         if self.cert_der.is_empty() {
             return Err(Error::Configuration(
@@ -391,6 +443,7 @@ impl OffChainClientConfig {
                 "off-chain client IO requires a client key DER".to_owned(),
             ));
         }
+        self.cohort_trust()?;
         if self.timeout.is_zero() {
             return Err(Error::Configuration(
                 "off-chain client IO timeout must be greater than zero".to_owned(),
@@ -406,14 +459,53 @@ impl OffChainClientConfig {
         Ok(())
     }
 
+    /// Which server certificates this client accepts. A deployment that is not all loopback has to
+    /// choose, so that self-signed certificates are never accepted from it silently.
+    fn cohort_trust(&self) -> Result<CohortTrust> {
+        let (root, allow_self_signed) = match &self.server_identity {
+            Some(CohortServerIdentity::PinnedRoot { ca_root_der }) if ca_root_der.is_empty() => {
+                return Err(Error::Configuration(
+                    "off-chain cohort CA root certificate must not be empty".to_owned(),
+                ))
+            }
+            Some(CohortServerIdentity::PinnedRoot { ca_root_der }) => {
+                (Some(CertificateDer::from(ca_root_der.clone())), false)
+            }
+            Some(CohortServerIdentity::DevSelfSigned) => (None, true),
+            None => (None, false),
+        };
+        let endpoints = self.node_rpc_endpoints()?;
+        let hosts = std::iter::once(self.coordinator_host.as_str())
+            .chain(endpoints.iter().map(|(host, _)| host.as_str()));
+        resolve_cohort_trust(root, allow_self_signed, hosts, []).map_err(|error| {
+            Error::Configuration(match error {
+                CohortTrustError::Conflict => {
+                    "cohort_ca_root_* and allow_self_signed_cohort() are mutually exclusive"
+                        .to_owned()
+                }
+                CohortTrustError::IpAddress(ip) => format!(
+                    "off-chain endpoint '{ip}' is an IP address: with a cohort CA root, address \
+                     the coordinator and nodes by the DNS names their certificates carry (IP \
+                     addresses are allowed only with allow_self_signed_cohort())"
+                ),
+                CohortTrustError::Unchosen(remote) => format!(
+                    "off-chain client IO to non-loopback endpoint '{remote}' requires a cohort CA \
+                     root (cohort_ca_root_*) to authenticate the servers, or \
+                     allow_self_signed_cohort() for local development only"
+                ),
+            })
+        })
+    }
+
+    /// The node RPC endpoints as given, so that each node's certificate is checked against the
+    /// name the client dials.
     fn node_rpc_endpoints(&self) -> Result<Vec<(String, u16)>> {
         self.node_rpc_addresses
             .iter()
             .map(|address| {
-                let parsed = address.parse::<SocketAddr>().map_err(|error| {
-                    Error::Configuration(format!("invalid node RPC address '{address}': {error}"))
-                })?;
-                Ok((parsed.ip().to_string(), parsed.port()))
+                parse_endpoint(address).map_err(|error| {
+                    Error::Configuration(format!("invalid node RPC address: {error}"))
+                })
             })
             .collect()
     }
@@ -424,15 +516,15 @@ pub struct OffChainClientConfigBuilder {
     execution_id: Option<ExecutionId>,
     coordinator_host: String,
     coordinator_port: Option<u16>,
+    coordinator_cert_der: Option<Vec<u8>>,
     timestamp: Option<u64>,
     client_slot: u64,
-    input_start_index: u64,
-    parties: usize,
-    threshold: usize,
     backend: MpcBackend,
     node_rpc_addresses: Vec<String>,
     cert_der: Option<Vec<u8>>,
     key_der: Option<Vec<u8>>,
+    cohort_ca_root_der: Option<Vec<u8>>,
+    allow_self_signed_cohort: bool,
     output_count: u64,
     input_types: Vec<ShareType>,
     output_types: Vec<ShareType>,
@@ -453,6 +545,21 @@ impl OffChainClientConfigBuilder {
         self
     }
 
+    /// Pin the coordinator to the key of this certificate.
+    pub fn coordinator_cert_der(mut self, cert_der: Vec<u8>) -> Self {
+        self.coordinator_cert_der = Some(cert_der);
+        self
+    }
+
+    /// [`Self::coordinator_cert_der`] from a file.
+    pub fn coordinator_cert_file(mut self, cert_path: impl AsRef<Path>) -> Self {
+        match std::fs::read(cert_path) {
+            Ok(cert) => self.coordinator_cert_der = Some(cert),
+            Err(error) => self.config_error = Some(error.to_string()),
+        }
+        self
+    }
+
     pub fn timestamp(mut self, timestamp: u64) -> Self {
         self.timestamp = Some(timestamp);
         self
@@ -460,21 +567,6 @@ impl OffChainClientConfigBuilder {
 
     pub fn client_slot(mut self, client_slot: u64) -> Self {
         self.client_slot = client_slot;
-        self
-    }
-
-    pub fn input_start_index(mut self, input_start_index: u64) -> Self {
-        self.input_start_index = input_start_index;
-        self
-    }
-
-    pub fn parties(mut self, parties: usize) -> Self {
-        self.parties = parties;
-        self
-    }
-
-    pub fn threshold(mut self, threshold: usize) -> Self {
-        self.threshold = threshold;
         self
     }
 
@@ -536,6 +628,30 @@ impl OffChainClientConfigBuilder {
         self
     }
 
+    /// Accept only coordinator and node certificates issued under this cohort CA root (DER) for the
+    /// DNS name they are dialed by. Their keys are pinned as well, whichever certificates are
+    /// accepted.
+    pub fn cohort_ca_root_der(mut self, ca_root_der: Vec<u8>) -> Self {
+        self.cohort_ca_root_der = Some(ca_root_der);
+        self
+    }
+
+    /// [`Self::cohort_ca_root_der`] from a certificate file (PEM or DER).
+    pub fn cohort_ca_root_file(mut self, path: impl AsRef<Path>) -> Self {
+        match load_cohort_ca_root(path) {
+            Ok(root) => self.cohort_ca_root_der = Some(root.to_vec()),
+            Err(error) => self.config_error = Some(error),
+        }
+        self
+    }
+
+    /// Accept self-signed coordinator and node certificates: local development only. Implied when
+    /// every endpoint is loopback.
+    pub fn allow_self_signed_cohort(mut self) -> Self {
+        self.allow_self_signed_cohort = true;
+        self
+    }
+
     pub fn output_count(mut self, output_count: u64) -> Self {
         self.output_count = output_count;
         self
@@ -567,6 +683,17 @@ impl OffChainClientConfigBuilder {
         if let Some(error) = self.config_error {
             return Err(Error::Io(std::io::Error::other(error)));
         }
+        let server_identity = match (self.cohort_ca_root_der, self.allow_self_signed_cohort) {
+            (Some(_), true) => {
+                return Err(Error::Configuration(
+                    "cohort_ca_root_* and allow_self_signed_cohort() are mutually exclusive"
+                        .to_owned(),
+                ))
+            }
+            (Some(ca_root_der), false) => Some(CohortServerIdentity::PinnedRoot { ca_root_der }),
+            (None, true) => Some(CohortServerIdentity::DevSelfSigned),
+            (None, false) => None,
+        };
         let config = OffChainClientConfig {
             execution_id: self.execution_id.ok_or_else(|| {
                 Error::Configuration("off-chain execution ID is required".to_owned())
@@ -575,13 +702,17 @@ impl OffChainClientConfigBuilder {
             coordinator_port: self.coordinator_port.ok_or_else(|| {
                 Error::Configuration("off-chain coordinator port is required".to_owned())
             })?,
+            coordinator_cert_der: self.coordinator_cert_der.ok_or_else(|| {
+                Error::Configuration(
+                    "off-chain coordinator certificate DER is required: the connection pins the \
+                     coordinator's key"
+                        .to_owned(),
+                )
+            })?,
             timestamp: self.timestamp.ok_or_else(|| {
                 Error::Configuration("off-chain coordinator timestamp is required".to_owned())
             })?,
             client_slot: self.client_slot,
-            input_start_index: self.input_start_index,
-            parties: self.parties,
-            threshold: self.threshold,
             backend: self.backend,
             node_rpc_addresses: self.node_rpc_addresses,
             cert_der: self.cert_der.ok_or_else(|| {
@@ -590,6 +721,7 @@ impl OffChainClientConfigBuilder {
             key_der: self.key_der.ok_or_else(|| {
                 Error::Configuration("off-chain client key DER is required".to_owned())
             })?,
+            server_identity,
             output_count: self.output_count,
             input_types: self.input_types,
             output_types: self.output_types,
@@ -606,15 +738,15 @@ impl Default for OffChainClientConfigBuilder {
             execution_id: None,
             coordinator_host: "127.0.0.1".to_owned(),
             coordinator_port: None,
+            coordinator_cert_der: None,
             timestamp: None,
             client_slot: 0,
-            input_start_index: 0,
-            parties: 5,
-            threshold: 1,
             backend: MpcBackend::HoneyBadger,
             node_rpc_addresses: Vec::new(),
             cert_der: None,
             key_der: None,
+            cohort_ca_root_der: None,
+            allow_self_signed_cohort: false,
             output_count: 0,
             input_types: Vec::new(),
             output_types: Vec::new(),
@@ -635,9 +767,10 @@ pub struct StoffelClient {
     servers: Vec<String>,
     program: Option<Program>,
     client_id: ClientId,
-    transport_client_id: Option<ClientId>,
     verified_ordering: Option<VerifiedOrdering>,
-    network: Option<QuicNetworkManager>,
+    /// The node certificates this client authorizes, exactly as the
+    /// coordinator it pinned served them. `None` until [`ClientBuilder::connect`].
+    node_roster: Option<Roster>,
     offchain_io: Option<OffChainClientConfig>,
     state: ClientState,
 }
@@ -645,7 +778,9 @@ pub struct StoffelClient {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientSummary {
     pub client_id: ClientId,
-    pub transport_client_id: Option<ClientId>,
+    /// How many node certificates the coordinator's roster named, once this
+    /// client has connected to that coordinator.
+    pub pinned_node_count: Option<usize>,
     pub server_count: usize,
     pub has_program: bool,
     pub has_verified_ordering: bool,
@@ -657,14 +792,6 @@ pub struct ClientSummary {
 impl StoffelClient {
     pub fn builder() -> ClientBuilder {
         ClientBuilder::new()
-    }
-
-    #[tracing::instrument(skip_all, fields(server_count = servers.len()))]
-    pub async fn connect(servers: &[&str]) -> Result<Self> {
-        ClientBuilder::new()
-            .servers(servers.iter().copied())
-            .connect()
-            .await
     }
 
     #[tracing::instrument(skip_all, fields(client_id = self.client_id))]
@@ -842,13 +969,6 @@ impl StoffelClient {
         if let Some(ordering) = &self.verified_ordering {
             return Ok(ordering.clone());
         }
-        if let Some(ordering) = self
-            .network
-            .as_ref()
-            .and_then(|network| network.verified_ordering())
-        {
-            return Ok(ordering);
-        }
         Err(Error::Unsupported(
             "ordering verification is performed by stoffel-networking over live QUIC connections"
                 .to_owned(),
@@ -862,7 +982,7 @@ impl StoffelClient {
     pub fn summary(&self) -> ClientSummary {
         ClientSummary {
             client_id: self.client_id,
-            transport_client_id: self.transport_client_id,
+            pinned_node_count: self.pinned_node_count(),
             server_count: self.servers.len(),
             has_program: self.has_program(),
             has_verified_ordering: self.verified_ordering.is_some(),
@@ -876,8 +996,10 @@ impl StoffelClient {
         self.client_id
     }
 
-    pub fn transport_client_id(&self) -> Option<ClientId> {
-        self.transport_client_id
+    /// How many node certificates the coordinator's roster named, or `None`
+    /// while this client has not reached its coordinator.
+    pub fn pinned_node_count(&self) -> Option<usize> {
+        self.node_roster.as_ref().map(|roster| roster.nodes().len())
     }
 
     pub fn servers(&self) -> &[String] {
@@ -892,8 +1014,10 @@ impl StoffelClient {
         self.verified_ordering.as_ref()
     }
 
-    pub fn network_manager(&self) -> Option<&QuicNetworkManager> {
-        self.network.as_ref()
+    /// The node certificates this client authorizes its dials against, as the
+    /// coordinator served them. `None` until it has connected.
+    pub fn node_roster(&self) -> Option<&Roster> {
+        self.node_roster.as_ref()
     }
 
     pub fn offchain_io(&self) -> Option<&OffChainClientConfig> {
@@ -901,7 +1025,7 @@ impl StoffelClient {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.state == ClientState::Connected && self.network.is_some()
+        self.state == ClientState::Connected && self.node_roster.is_some()
     }
 
     pub fn has_program(&self) -> bool {
@@ -1136,6 +1260,27 @@ fn sdk_backend_from_program(program: &Program) -> MpcBackend {
     }
 }
 
+/// Build the node allowlist a client pins its dials to from the certificates
+/// its coordinator served.
+///
+/// The §9.B digest is recomputed over those certificates, so a coordinator that
+/// served a digest its own certificates do not produce is refused here rather
+/// than pinned.
+fn client_node_roster(served: &NodeRoster) -> Result<Roster> {
+    let certificates: Vec<&[u8]> = served
+        .node_certificates()
+        .iter()
+        .map(|certificate| certificate.as_bytes())
+        .collect();
+    Roster::from_coordinator(&certificates, served.t(), *served.digest().as_bytes()).map_err(
+        |error| {
+            Error::Configuration(format!(
+                "the coordinator served a node roster this client cannot pin its nodes to: {error}"
+            ))
+        },
+    )
+}
+
 async fn run_offchain_inputs_with_config(
     config: &OffChainClientConfig,
     inputs: &[Value],
@@ -1199,18 +1344,33 @@ where
     F: stoffel_vm::net::curve::SupportedMpcField,
     S: stoffel_mpc_coordinator_shared::ShareBound<F, ValueType = F>,
 {
+    let cohort_trust = config.cohort_trust()?;
     tokio::time::timeout(config.timeout, async {
-        let coord = OffChainCoordinatorClient::<F, S>::start_rpc_client_for_execution(
-            &config.coordinator_host,
-            config.coordinator_port,
-            config.threshold as u64,
-            config.parties as u64,
-            config.output_count,
-            config.execution_id,
-            config.cert_der.clone(),
-            config.key_der.clone(),
-        )
-        .await?;
+        let coordinator_pin =
+            SpkiDer::from_certificate_der(&config.coordinator_cert_der).map_err(|error| {
+                Error::Configuration(format!(
+                    "the configured coordinator certificate is not a usable DER X.509 \
+                     certificate: {error}"
+                ))
+            })?;
+        let coord =
+            OffChainCoordinatorClient::<F, S>::start_rpc_client_for_execution_with_server_identity(
+                &config.coordinator_host,
+                config.coordinator_port,
+                &ServerPin::Exact(coordinator_pin),
+                None,
+                config.execution_id,
+                config.cert_der.clone(),
+                config.key_der.clone(),
+                cohort_trust.clone(),
+            )
+            .await?;
+        // `n` and `t` are the coordinator's, so this backend's topology rule is
+        // checked against the roster it served, before anything is submitted.
+        let roster = coord.node_roster();
+        config
+            .backend
+            .ensure_minimum_parties(roster.n() as usize, roster.t() as usize)?;
         if config.input_types.len() != inputs.len() {
             return Err(Error::InvalidInput(format!(
                 "off-chain client config for slot {} has {} input type(s), got {} input value(s)",
@@ -1220,23 +1380,51 @@ where
             )));
         }
         let mut coord = coord;
-        let reserved_indices = (0..inputs.len())
-            .map(|ordinal| config.input_start_index + ordinal as u64)
-            .collect::<Vec<_>>();
+        // This client was not listed when the deployment was built: it binds
+        // its slot now, and the coordinator's answer — not the configuration —
+        // is what fixes the input range it may reserve and submit.
+        let client_index = u32::try_from(config.client_slot).map_err(|_| {
+            Error::Configuration(format!(
+                "off-chain client slot {} exceeds the coordinator's slot index width",
+                config.client_slot
+            ))
+        })?;
+        let admission = coord
+            .associate_client(AssociationRequest {
+                pool: Default::default(),
+                slots: ClientIndex(client_index).into(),
+            })
+            .await?;
+        let reserved_indices = match admission.input_range {
+            Some(range) => (range.start..range.end()).collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        if reserved_indices.len() != inputs.len() {
+            return Err(Error::Configuration(format!(
+                "the coordinator admitted client slot {} for {} input(s), and {} were supplied",
+                config.client_slot,
+                reserved_indices.len(),
+                inputs.len()
+            )));
+        }
         if !reserved_indices.is_empty() {
             coord.reserve_mask_indices(&reserved_indices).await?;
         }
-        let node_rpc = OffChainNodeRPCClient::<F, S>::start_rpc_client_for_execution(
-            config.parties,
-            config.threshold,
-            config.node_rpc_endpoints()?,
-            config.execution_id,
-            config.cert_der.clone(),
-            config.key_der.clone(),
-        )
-        .await?;
+        // Each node RPC leg is pinned to a member of the coordinator's verified
+        // roster, which is also where `n` and `t` come from.
+        let node_rpc =
+            OffChainNodeRPCClient::<F, S>::start_rpc_client_for_execution_with_server_identity(
+                coord.node_roster(),
+                config.node_rpc_endpoints()?,
+                config.execution_id,
+                config.cert_der.clone(),
+                config.key_der.clone(),
+                cohort_trust,
+            )
+            .await?;
+        let input_start_index = reserved_indices.first().copied().unwrap_or(0);
         let masks = node_rpc
-            .receive_assigned_masks(config.input_start_index, inputs.len() as u64)
+            .receive_assigned_masks(input_start_index, inputs.len() as u64)
             .await?;
         let curve = config.backend.curve().unwrap_or(Curve::Bls12_381);
         let masked_inputs = inputs
@@ -1244,7 +1432,7 @@ where
             .zip(config.input_types.iter())
             .enumerate()
             .map(|(ordinal, (input, share_type))| {
-                let reserved_index = config.input_start_index + ordinal as u64;
+                let reserved_index = input_start_index + ordinal as u64;
                 let mask = masks.get(ordinal).ok_or_else(|| {
                     Error::Coordinator(stoffel_mpc_coordinator_shared::CoordinatorError::JSONError(
                         format!("missing assigned mask for input ordinal {ordinal}"),

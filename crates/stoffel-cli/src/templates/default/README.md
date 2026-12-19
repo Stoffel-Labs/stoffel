@@ -132,6 +132,7 @@ Do not route participant plaintext through an application backend just to reach 
 - `src/main.rs` contains the reusable client-side artifact, manifest, deployment, and identity wiring.
 - `src/server.rs` is the MPC node process. Application feature code should not be added there.
 - `src/coordinator.rs` prepares development identities and runs the off-chain coordinator. Treat it as deployment infrastructure, not the application's private-input endpoint.
+- `deploy/local/execution-id` is the identity the coordinator minted for the running execution; it is rewritten each time the coordinator starts, and the participant client reads it.
 - `deploy/local/deployment.json` is the generated development deployment configuration. Operator-managed environments should supply equivalent endpoints and identities through their deployment platform.
 
 If another team operates the MPC services, your app may need only the bytecode, generated bindings, participant-client integration, and their deployment configuration. If you operate the services, use the [deployment runbook](https://docs.stoffelmpc.com/developer-skills/stoffel-deployment-runbook).
@@ -188,7 +189,7 @@ docker compose -f scripts/docker-compose.yml up --build
 
 The Compose stack runs one coordinator and five independently addressable MPC nodes. The `input-ready` service exits successfully only when preprocessing is complete and the coordinator can accept client input. Run `./scripts/run-client.sh 42` after Compose prints `MPC network is ready for client input`.
 
-Each node sets `STOFFEL_BIND_ADDRESS` to its own Compose service name (for example `node-1:19202`). `src/server.rs` resolves that name at startup and binds the MPC listener to the container's own network address, because the bootnode on party 0 hands each node's bind address to the other parties. Binding `0.0.0.0` instead makes every peer dial itself, and `input-ready` times out. For any other topology, set `STOFFEL_BIND_ADDRESS` to an address the other nodes can reach; a container attached to more than one network needs an explicit numeric address. Party 0 serves the bootnode on its bind port and its party listener on the bind port + 1000.
+Each node sets `STOFFEL_BIND_ADDRESS` to its own Compose service name (for example `node-1:19202`). `src/server.rs` resolves that name at startup and binds the MPC listener to the container's own network address, because each node tells the other parties the address it binds. `STOFFEL_PEER_ADDRESSES` lists where every party listens, in party order. Binding `0.0.0.0` instead makes every peer dial itself, and `input-ready` times out. For any other topology, set `STOFFEL_BIND_ADDRESS` to an address the other nodes can reach; a container attached to more than one network needs an explicit numeric address.
 
 An open port only means a process is listening. If readiness times out, inspect the coordinator and node logs. Party 0 must remain running and advance the coordinator through preprocessing to input-mask reservation.
 

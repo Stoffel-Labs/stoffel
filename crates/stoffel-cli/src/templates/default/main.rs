@@ -26,8 +26,8 @@ struct Deployment {
     program: PathBuf,
     coordinator_host: String,
     coordinator_port: u16,
+    coordinator_cert: PathBuf,
     timestamp: u64,
-    execution_id: stoffel::ExecutionId,
     parties: usize,
     threshold: usize,
     node_bind_addresses: Vec<String>,
@@ -50,6 +50,7 @@ impl Deployment {
         config.program = root.join(config.program);
         config.client_cert = root.join(config.client_cert);
         config.client_key = root.join(config.client_key);
+        config.coordinator_cert = root.join(config.coordinator_cert);
         Ok(config)
     }
 }
@@ -67,6 +68,18 @@ pub fn client() -> Result<StoffelClient, Box<dyn std::error::Error>> {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("deploy/local/deployment.json")
         });
     let config = Deployment::load(&config_path)?;
+    // The coordinator mints the execution's identity when it starts and writes it
+    // next to the deployment file. In an operator-managed environment, whoever
+    // submitted the execution hands it to the participants.
+    let execution_id_path = config_path.with_file_name("execution-id");
+    let execution_id = std::fs::read_to_string(&execution_id_path)
+        .map_err(|error| {
+            format!(
+                "no execution is registered yet ({}: {error}); start the coordinator first",
+                execution_id_path.display()
+            )
+        })?
+        .parse::<stoffel::ExecutionId>()?;
 
     // Exact bytecode + generated manifest form the client/application contract.
     let runtime = Stoffel::load_file(&config.program)?
@@ -86,7 +99,8 @@ pub fn client() -> Result<StoffelClient, Box<dyn std::error::Error>> {
     let offchain = runtime
         .offchain_client_config(0)?
         .coordinator(config.coordinator_host, config.coordinator_port)
-        .execution_id(config.execution_id)
+        .coordinator_cert_file(config.coordinator_cert)
+        .execution_id(execution_id)
         .timestamp(config.timestamp)
         .node_rpc_addresses(config.node_rpc_addresses)
         .identity_files(config.client_cert, config.client_key)

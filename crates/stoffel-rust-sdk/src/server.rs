@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::avss::AvssEngine;
+use crate::cohort_trust::{load_cohort_ca_root, parse_endpoint, resolve_cohort_trust};
 use crate::config::{
     validate_socket_address, Curve, MpcBackend, MpcConfig, NetworkConfig, NetworkDeployment,
     PreprocessingConfig,
@@ -94,8 +95,6 @@ pub struct ServerBuilder {
     avss_engine: Option<AvssEngine>,
     verified_ordering: Option<VerifiedOrdering>,
     runner_path: Option<PathBuf>,
-    party_certificates: Vec<PathBuf>,
-    bootstrap_addr: Option<String>,
     advertise_addr: Option<SocketAddr>,
     entry: String,
     offchain_coordinator: Option<OffChainServerConfig>,
@@ -118,8 +117,6 @@ impl ServerBuilder {
             avss_engine: None,
             verified_ordering: None,
             runner_path: None,
-            party_certificates: Vec::new(),
-            bootstrap_addr: None,
             advertise_addr: None,
             entry: "main".to_owned(),
             offchain_coordinator: None,
@@ -225,33 +222,23 @@ impl ServerBuilder {
         self
     }
 
-    /// Override the `stoffel-run` binary used by [`StoffelServer::start`].
+    /// Override the `stoffel` binary whose `run-node` subcommand [`StoffelServer::start`] runs.
     pub fn runner_path(mut self, path: impl AsRef<Path>) -> Self {
         self.runner_path = Some(path.as_ref().to_path_buf());
         self
     }
 
-    /// Set the entrypoint passed to `stoffel-run`. Default is `main`.
+    /// Set the entrypoint passed to `stoffel run-node`. Default is `main`.
     pub fn entry(mut self, entry: impl Into<String>) -> Self {
         self.entry = entry.into();
         self
     }
 
-    /// Configure this server as a follower of an existing bootnode.
-    ///
-    /// Without a bootstrap address, party 0 starts as the leader/bootnode.
-    pub fn bootstrap(mut self, address: impl Into<String>) -> Self {
-        self.bootstrap_addr = Some(address.into());
-        self
-    }
-
     /// Set the address other parties dial to reach this party's mesh listener.
     ///
-    /// The address is forwarded to `stoffel-run` as `--advertise` and is what
-    /// the bootnode hands to the other parties, so it must be reachable from
-    /// them. The port must be the party mesh port: for the leader (party 0
-    /// without a bootstrap address) that is the bind port + 1000, for every
-    /// other party it is the bind port itself.
+    /// The address is forwarded to `stoffel run-node` as `--advertise` and is what
+    /// this party tells the others over the mesh, so it must be reachable from
+    /// them.
     ///
     /// Host names are resolved once, here, preferring IPv4. When unset, the
     /// runner advertises the address derived from the bind address, which is
@@ -276,18 +263,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Pin the discovery certificate roster in logical party order (leader first).
-    /// When omitted, the launcher reads STOFFEL_PARTY_CERTIFICATES.
-    pub fn party_certificates<I, P>(mut self, paths: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.party_certificates = paths.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Configure the off-chain coordinator flags passed to `stoffel-run`.
+    /// Configure the off-chain coordinator flags passed to `stoffel run-node`.
     ///
     /// This is required when the attached program declares ClientStore IO.
     pub fn offchain_coordinator(mut self, config: OffChainServerConfig) -> Self {
@@ -357,10 +333,6 @@ impl ServerBuilder {
 
     pub fn configured_entry(&self) -> &str {
         &self.entry
-    }
-
-    pub fn configured_bootstrap(&self) -> Option<&str> {
-        self.bootstrap_addr.as_deref()
     }
 
     pub fn configured_advertise(&self) -> Option<SocketAddr> {
@@ -551,8 +523,6 @@ impl ServerBuilder {
             state: Arc::new(AtomicU8::new(ServerState::Created.as_u8())),
             verified_ordering: self.verified_ordering,
             runner_path: self.runner_path,
-            party_certificates: self.party_certificates,
-            bootstrap_addr: self.bootstrap_addr,
             advertise_addr: self.advertise_addr,
             entry: self.entry,
             offchain_coordinator: self.offchain_coordinator,
@@ -565,12 +535,25 @@ impl ServerBuilder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OffChainServerConfig {
     pub coordinator_address: String,
+    /// DER-encoded X.509 certificate the coordinator must prove it holds.
+    ///
+    /// The coordinator is the roster authority — it decides which keys are the
+    /// `n` parties and what `t` is — so an unpinned connection to it accepts a
+    /// roster from any server (design doc §9.A).
+    pub coordinator_cert_path: PathBuf,
     pub rpc_bind_address: String,
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
     pub timestamp: u64,
-    pub execution_id: crate::ExecutionId,
     pub expected_client_certs: Vec<PathBuf>,
+    /// The cohort's CA root (PEM or DER). The coordinator and the clients must then present
+    /// certificates issued under it, and `coordinator_address` must use a DNS name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_ca_root_path: Option<PathBuf>,
+    /// Accept self-signed coordinator and client certificates: local development only. Implied
+    /// when the coordinator and RPC bind addresses are both loopback.
+    #[serde(default)]
+    pub allow_self_signed_cohort: bool,
 }
 
 impl OffChainServerConfig {
@@ -581,16 +564,33 @@ impl OffChainServerConfig {
     pub fn validate(&self, expected_clients: usize) -> Result<()> {
         validate_socket_address("off-chain coordinator address", &self.coordinator_address)?;
         validate_socket_address("off-chain node RPC bind address", &self.rpc_bind_address)?;
-        if self.execution_id.is_zero() {
-            return Err(Error::Configuration(
-                "off-chain execution ID must be nonzero".to_owned(),
-            ));
-        }
         if self.timestamp == 0 {
             return Err(Error::Configuration(
                 "off-chain coordinator timestamp must be greater than zero".to_owned(),
             ));
         }
+        validate_existing_file(
+            "off-chain coordinator certificate",
+            &self.coordinator_cert_path,
+        )?;
+        let root = self
+            .cohort_ca_root_path
+            .as_ref()
+            .map(load_cohort_ca_root)
+            .transpose()
+            .map_err(Error::Configuration)?;
+        let host = |address: &str| {
+            parse_endpoint(address)
+                .map(|(host, _)| host)
+                .map_err(Error::Configuration)
+        };
+        resolve_cohort_trust(
+            root,
+            self.allow_self_signed_cohort,
+            [host(&self.coordinator_address)?.as_str()],
+            [host(&self.rpc_bind_address)?.as_str()],
+        )
+        .map_err(|error| Error::Configuration(error.to_string()))?;
         validate_existing_file("off-chain server certificate", &self.cert_path)?;
         validate_existing_file("off-chain server private key", &self.key_path)?;
         for path in &self.expected_client_certs {
@@ -609,17 +609,39 @@ impl OffChainServerConfig {
 #[derive(Debug, Clone, Default)]
 pub struct OffChainServerConfigBuilder {
     coordinator_address: Option<String>,
+    coordinator_cert_path: Option<PathBuf>,
     rpc_bind_address: Option<String>,
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
     timestamp: Option<u64>,
-    execution_id: Option<crate::ExecutionId>,
     expected_client_certs: Vec<PathBuf>,
+    cohort_ca_root_path: Option<PathBuf>,
+    allow_self_signed_cohort: bool,
 }
 
 impl OffChainServerConfigBuilder {
     pub fn coordinator(mut self, address: impl Into<String>) -> Self {
         self.coordinator_address = Some(address.into());
+        self
+    }
+
+    /// Pin the coordinator's certificate. Required: see
+    /// [`OffChainServerConfig::coordinator_cert_path`].
+    pub fn coordinator_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.coordinator_cert_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Accept only certificates issued under this cohort CA root; see
+    /// [`OffChainServerConfig::cohort_ca_root_path`].
+    pub fn cohort_ca_root(mut self, path: impl AsRef<Path>) -> Self {
+        self.cohort_ca_root_path = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Accept self-signed certificates; see [`OffChainServerConfig::allow_self_signed_cohort`].
+    pub fn allow_self_signed_cohort(mut self) -> Self {
+        self.allow_self_signed_cohort = true;
         self
     }
 
@@ -635,11 +657,6 @@ impl OffChainServerConfigBuilder {
     ) -> Self {
         self.cert_path = Some(cert_path.as_ref().to_path_buf());
         self.key_path = Some(key_path.as_ref().to_path_buf());
-        self
-    }
-
-    pub fn execution_id(mut self, execution_id: crate::ExecutionId) -> Self {
-        self.execution_id = Some(execution_id);
         self
     }
 
@@ -667,11 +684,15 @@ impl OffChainServerConfigBuilder {
 
     pub fn build(self) -> Result<OffChainServerConfig> {
         let config = OffChainServerConfig {
-            execution_id: self.execution_id.ok_or_else(|| {
-                Error::Configuration("off-chain execution ID is required".to_owned())
-            })?,
             coordinator_address: self.coordinator_address.ok_or_else(|| {
                 Error::Configuration("off-chain coordinator address is required".to_owned())
+            })?,
+            coordinator_cert_path: self.coordinator_cert_path.ok_or_else(|| {
+                Error::Configuration(
+                    "the off-chain coordinator's certificate path is required: the coordinator \
+                     is the roster authority, and an unpinned connection accepts any server"
+                        .to_owned(),
+                )
             })?,
             rpc_bind_address: self.rpc_bind_address.ok_or_else(|| {
                 Error::Configuration("off-chain node RPC bind address is required".to_owned())
@@ -686,6 +707,8 @@ impl OffChainServerConfigBuilder {
                 Error::Configuration("off-chain coordinator timestamp is required".to_owned())
             })?,
             expected_client_certs: self.expected_client_certs,
+            cohort_ca_root_path: self.cohort_ca_root_path,
+            allow_self_signed_cohort: self.allow_self_signed_cohort,
         };
         config.validate(config.expected_client_certs.len())?;
         Ok(config)
@@ -708,8 +731,6 @@ pub struct StoffelServer {
     state: Arc<AtomicU8>,
     verified_ordering: Option<VerifiedOrdering>,
     runner_path: Option<PathBuf>,
-    party_certificates: Vec<PathBuf>,
-    bootstrap_addr: Option<String>,
     advertise_addr: Option<SocketAddr>,
     entry: String,
     offchain_coordinator: Option<OffChainServerConfig>,
@@ -762,27 +783,26 @@ impl StoffelServer {
         let program = self.program.as_ref().ok_or_else(|| {
             Error::Configuration("server start requires a compiled program".to_owned())
         })?;
-        if (program.has_client_io() || self.expected_clients > 0)
-            && self.offchain_coordinator.is_none()
-        {
-            return Err(Error::Configuration(
-                "server start for ClientStore IO requires off-chain coordinator configuration"
+        // A party forms the mesh its coordinator's roster defines, so there is
+        // no server start without a coordinator: it is the authority for
+        // membership, for the party count and for the threshold (design doc
+        // §9.B), and nothing else can supply them.
+        self.offchain_coordinator.as_ref().ok_or_else(|| {
+            Error::Configuration(
+                "server start requires off-chain coordinator configuration: the coordinator \
+                 serves the node roster this party forms its mesh from"
                     .to_owned(),
-            ));
-        }
+            )
+        })?;
         let mpc_config = self
             .mpc_config
             .as_ref()
             .ok_or_else(|| Error::Configuration("MPC configuration is required".to_owned()))?;
-        if self.party_id != 0 && self.bootstrap_addr.is_none() {
-            return Err(Error::Configuration(
-                "non-leader server start requires a bootstrap address".to_owned(),
-            ));
-        }
 
-        let runner_path = resolve_stoffel_run_binary(self.runner_path.as_deref())?;
+        let runner_path =
+            crate::node::resolve_stoffel_binary(self.runner_path.as_deref(), "server start")?;
         eprintln!(
-            "[stoffel] using stoffel-run binary: {}",
+            "[stoffel] using stoffel binary for run-node: {}",
             runner_path.display()
         );
         let tempdir = tempfile::tempdir()?;
@@ -790,7 +810,6 @@ impl StoffelServer {
         program.save_bytecode(&program_path)?;
 
         let args = self.runner_args(&program_path, mpc_config)?;
-        let party_certificates = self.discovery_certificate_paths(mpc_config.parties)?;
         if self.advertise_addr.is_none() && bind_ip_is_unspecified(&self.bind_addr) {
             eprintln!(
                 "[stoffel] warning: party {} binds {} without an advertise address; parties on other hosts cannot dial it",
@@ -800,15 +819,8 @@ impl StoffelServer {
 
         let mut command = Command::new(runner_path);
         command
+            .arg(crate::node::RUN_NODE_SUBCOMMAND)
             .args(args)
-            .env(
-                "STOFFEL_PARTY_CERTIFICATES",
-                party_certificates
-                    .iter()
-                    .map(|path| path.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -823,27 +835,7 @@ impl StoffelServer {
         Ok(())
     }
 
-    fn discovery_certificate_paths(&self, n_parties: usize) -> Result<Vec<PathBuf>> {
-        let paths = if self.party_certificates.is_empty() {
-            std::env::var("STOFFEL_PARTY_CERTIFICATES")
-                .map(|value| value.split(',').map(|path| PathBuf::from(path.trim())).collect())
-                .map_err(|_| Error::Configuration("server discovery requires party_certificates or STOFFEL_PARTY_CERTIFICATES".to_owned()))?
-        } else {
-            self.party_certificates.clone()
-        };
-        if paths.len() != n_parties {
-            return Err(Error::Configuration(format!(
-                "discovery requires {n_parties} party certificates, got {}",
-                paths.len()
-            )));
-        }
-        for path in &paths {
-            validate_existing_file("discovery party certificate", path)?;
-        }
-        Ok(paths)
-    }
-
-    /// Build the `stoffel-run` argument list for this server.
+    /// Build the `stoffel run-node` argument list for this server.
     fn runner_args(&self, program_path: &Path, mpc_config: &MpcConfig) -> Result<Vec<OsString>> {
         let mut args: Vec<OsString> = vec![
             program_path.into(),
@@ -867,18 +859,23 @@ impl StoffelServer {
         }
         if let Some(config) = &self.offchain_coordinator {
             config.validate(self.expected_clients)?;
-            args.push("--execution-id".into());
-            args.push(config.execution_id.to_string().into());
             args.push("--off-chain-coord".into());
             args.push((&config.coordinator_address).into());
+            args.push("--coord-cert".into());
+            args.push((&config.coordinator_cert_path).into());
+            if let Some(root) = &config.cohort_ca_root_path {
+                args.push("--cohort-ca-root".into());
+                args.push(root.into());
+            }
+            if config.allow_self_signed_cohort {
+                args.push("--allow-self-signed-cohort".into());
+            }
             args.push("--rpc-bind".into());
             args.push((&config.rpc_bind_address).into());
             args.push("--key".into());
             args.push((&config.key_path).into());
             args.push("--cert".into());
             args.push((&config.cert_path).into());
-            args.push("--timestamp".into());
-            args.push(config.timestamp.to_string().into());
             if !config.expected_client_certs.is_empty() {
                 args.push("--expected-clients".into());
                 args.push(
@@ -892,19 +889,22 @@ impl StoffelServer {
                 );
             }
         }
-        if let Some(bootstrap) = &self.bootstrap_addr {
-            args.push("--party-id".into());
-            args.push(self.party_id.to_string().into());
-            args.push("--bootstrap".into());
-            args.push(bootstrap.into());
-        } else {
-            if self.party_id != 0 {
-                return Err(Error::Configuration(
-                    "only party 0 can start as leader without bootstrap".to_owned(),
-                ));
-            }
-            args.push("--leader".into());
-        }
+        // Seed hints, not membership: `ServerBuilder::build` already requires
+        // an address for every other party, which is exactly the list a first
+        // mesh needs — each pair is dialed from one end only, in an order
+        // derived from the certificates, so a short list would leave an edge
+        // undialed from both ends.
+        args.push("--party-id".into());
+        args.push(self.party_id.to_string().into());
+        args.push("--peers".into());
+        args.push(
+            self.peers
+                .iter()
+                .map(|(_, address)| address.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+                .into(),
+        );
         Ok(args)
     }
 
@@ -924,7 +924,7 @@ impl StoffelServer {
         self.set_state(ServerState::Shutdown);
         if !status.success() {
             return Err(Error::Computation(format!(
-                "stoffel-run for party {} exited unsuccessfully: {status}",
+                "stoffel run-node for party {} exited unsuccessfully: {status}",
                 self.party_id
             )));
         }
@@ -1059,11 +1059,7 @@ impl StoffelServer {
         self.runner_path.as_deref()
     }
 
-    pub fn bootstrap_addr(&self) -> Option<&str> {
-        self.bootstrap_addr.as_deref()
-    }
-
-    /// The address forwarded to `stoffel-run` as `--advertise`, if any.
+    /// The address forwarded to `stoffel run-node` as `--advertise`, if any.
     pub fn advertise_addr(&self) -> Option<SocketAddr> {
         self.advertise_addr
     }
@@ -1092,37 +1088,6 @@ fn bind_ip_is_unspecified(bind_addr: &str) -> bool {
     bind_addr
         .parse::<SocketAddr>()
         .is_ok_and(|addr| addr.ip().is_unspecified())
-}
-
-fn resolve_stoffel_run_binary(explicit_path: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = explicit_path {
-        return path.exists().then(|| path.to_path_buf()).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "server start requires an existing stoffel-run binary; configured path does not exist: {}",
-                path.display()
-            ))
-        });
-    }
-    if let Some(path) = std::env::var_os("STOFFEL_RUN_BIN").map(PathBuf::from) {
-        return path.exists().then_some(path.clone()).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "server start requires an existing stoffel-run binary; STOFFEL_RUN_BIN points to a missing path: {}",
-                path.display()
-            ))
-        });
-    }
-    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(|root| root.join("target").join("debug").join("stoffel-run"));
-    candidate
-        .filter(|path| path.exists())
-        .ok_or_else(|| {
-            Error::Unsupported(
-                "server start requires a built stoffel-run binary; set STOFFEL_RUN_BIN, call runner_path, or build `cargo build -p stoffel-vm-runner --bin stoffel-run`"
-                    .to_owned(),
-            )
-        })
 }
 
 fn validate_existing_file(label: &str, path: &Path) -> Result<()> {
@@ -1208,48 +1173,42 @@ mod tests {
     }
 
     #[test]
-    fn offchain_execution_id_is_required_and_forwarded() -> Result<()> {
-        let missing = OffChainServerConfig::builder().build().unwrap_err();
-        assert!(missing.to_string().contains("execution ID"));
+    fn the_pinned_coordinator_and_every_peer_are_forwarded() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let cert = dir.path().join("cert.der");
-        let key = dir.path().join("key.der");
-        std::fs::write(&cert, "certificate")?;
-        std::fs::write(&key, "key")?;
-        let execution_id = crate::ExecutionId::from_bytes([0x39; 32]);
-        let config = OffChainServerConfig::builder()
-            .execution_id(execution_id)
+        let [coordinator, cert, key] = ["coordinator.der", "cert.der", "key.der"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).expect("write fixture");
+            path
+        });
+        let unpinned = OffChainServerConfig::builder()
             .coordinator("127.0.0.1:19300")
+            .rpc_bind("127.0.0.1:19301")
+            .identity_files(&cert, &key)
+            .build()
+            .unwrap_err();
+        assert!(unpinned
+            .to_string()
+            .contains("certificate path is required"));
+        let config = OffChainServerConfig::builder()
+            .coordinator("127.0.0.1:19300")
+            .coordinator_cert(&coordinator)
             .rpc_bind("127.0.0.1:19301")
             .identity_files(&cert, &key)
             .timestamp(1)
             .build()?;
-        let mut invalid = config.clone();
-        invalid.execution_id = crate::ExecutionId::from_bytes([0; 32]);
-        assert!(invalid.validate(0).is_err());
-        let server = five_party_builder(0).offchain_coordinator(config).build()?;
-        let args = runner_args_for(&server)?;
-        let index = args.iter().position(|arg| arg == "--execution-id").unwrap();
-        assert_eq!(args[index + 1], execution_id.to_string().as_str());
-        Ok(())
-    }
-
-    #[test]
-    fn discovery_roster_is_validated_before_spawning_a_runner() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let paths: Vec<_> = (0..5)
-            .map(|party| dir.path().join(format!("party{party}.crt")))
-            .collect();
-        for path in &paths {
-            std::fs::write(path, "certificate fixture")?;
-        }
-        let server = five_party_builder(0)
-            .party_certificates(paths.clone())
-            .build()?;
-        assert_eq!(server.discovery_certificate_paths(5)?, paths);
-        assert!(server.discovery_certificate_paths(4).is_err());
-        std::fs::remove_file(&paths[0])?;
-        assert!(server.discovery_certificate_paths(5).is_err());
+        let args = runner_args_for(&five_party_builder(1).offchain_coordinator(config).build()?)?;
+        let value = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).expect(flag);
+            args[index + 1].to_str().expect("UTF-8 argument").to_owned()
+        };
+        assert_eq!(value("--coord-cert"), coordinator.to_str().unwrap());
+        assert_eq!(value("--party-id"), "1");
+        assert_eq!(
+            value("--peers"),
+            "127.0.0.1:19300,127.0.0.1:19302,127.0.0.1:19303,127.0.0.1:19304"
+        );
+        // A node learns its execution from the coordinator's stream.
+        assert!(!args.iter().any(|arg| arg == "--execution-id"));
         Ok(())
     }
 
@@ -1262,33 +1221,18 @@ mod tests {
         assert_eq!(server.advertise_addr(), None);
         let args = runner_args_for(&server)?;
         assert!(!args.iter().any(|arg| arg == "--advertise"));
-        assert_eq!(
-            args.last().map(OsString::as_os_str),
-            Some("--leader".as_ref())
-        );
         Ok(())
     }
 
     #[test]
-    fn advertise_round_trips_and_is_forwarded_for_leader_and_follower() -> Result<()> {
+    fn advertise_round_trips_and_is_forwarded() -> Result<()> {
         let expected: SocketAddr = "10.0.0.5:20200".parse().expect("numeric socket address");
-
-        let builder = five_party_builder(0).advertise("10.0.0.5:20200");
+        let builder = five_party_builder(2).advertise("10.0.0.5:20200");
         assert_eq!(builder.configured_advertise(), Some(expected));
-        let leader = builder.build()?;
-        assert_eq!(leader.advertise_addr(), Some(expected));
-        let args = runner_args_for(&leader)?;
+        let server = builder.build()?;
+        assert_eq!(server.advertise_addr(), Some(expected));
+        let args = runner_args_for(&server)?;
         assert_eq!(advertise_values(&args), ["10.0.0.5:20200"]);
-        assert!(args.iter().any(|arg| arg == "--leader"));
-
-        let follower = five_party_builder(2)
-            .bootstrap("10.0.0.4:19200")
-            .advertise(expected)
-            .build()?;
-        let args = runner_args_for(&follower)?;
-        assert_eq!(advertise_values(&args), ["10.0.0.5:20200"]);
-        assert!(args.iter().any(|arg| arg == "--bootstrap"));
-        assert!(!args.iter().any(|arg| arg == "--leader"));
         Ok(())
     }
 
@@ -1323,14 +1267,6 @@ mod tests {
             matches!(&err, Error::Configuration(message) if message.contains("invalid server advertise address")),
             "{err}"
         );
-    }
-
-    #[test]
-    fn non_leader_without_bootstrap_has_no_runner_args() -> Result<()> {
-        let server = five_party_builder(1).build()?;
-        let err = runner_args_for(&server).unwrap_err();
-        assert!(matches!(err, Error::Configuration(_)));
-        Ok(())
     }
 
     #[test]
