@@ -16,7 +16,7 @@ x-party: &party
     context: .
     dockerfile: Dockerfile.benchmark
     additional_contexts:
-      coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
+      coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#87235affe0db7395879cc2f4a05a778d359ccef2}"
     args:
       PROFILE_BUILD: "${STOFFEL_PROFILE_BUILD:-false}"
   volumes:
@@ -63,7 +63,7 @@ services:
       context: .
       dockerfile: docker/coordinator.Dockerfile
       additional_contexts:
-        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
+        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#87235affe0db7395879cc2f4a05a778d359ccef2}"
     volumes:
       - ./ids/server_key.der:/app/ids/server_key.der:ro
     entrypoint: ["/bin/sh", "-c"]
@@ -113,7 +113,7 @@ services:
       context: .
       dockerfile: Dockerfile.benchmark
       additional_contexts:
-        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#6f4cccb5228d0b409a2b5396f54c886573cafd5d}"
+        coordinator: "${STOFFEL_COORDINATOR_CONTEXT:-https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#87235affe0db7395879cc2f4a05a778d359ccef2}"
       args:
         PROFILE_BUILD: "${STOFFEL_PROFILE_BUILD:-false}"
     volumes:

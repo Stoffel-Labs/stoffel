@@ -29,6 +29,10 @@
 #      inside its merge — and each override still does NOT resolve alone, so an
 #      override that silently became a whole project is noticed rather than
 #      half-validated;
+#   8. every pinned coordinator source the Docker builds use (CI's build
+#      contexts, the campaigns' checkouts, the examples' default context) is the
+#      revision Cargo.toml pins. The images compile the VM against that source,
+#      so a stale pin builds against an older coordinator API and fails.
 #   7. every preprocessing-bearing project still gives each party its own
 #      DISTINCT volume at the store path, and gives no client and no coordinator
 #      one. This is the structural fact that makes `--preproc-store` reachable
@@ -290,6 +294,27 @@ assert_preproc_volumes "standing reserve-index" \
     "${BASE_RESERVE_INDEX}" docker-compose.coordinator.reserve-index.preproc.yml
 assert_preproc_volumes "standing concurrency" \
     docker-compose.standing-concurrency.yml
+
+echo "== 8. Docker coordinator pins match Cargo.toml =="
+cargo_rev="$(sed -n 's/^stoffel-mpc-coordinator-shared = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' "${ROOT_DIR}/Cargo.toml")"
+if [[ -z "${cargo_rev}" ]]; then
+    fail "Cargo.toml pins no coordinator revision this step can read"
+else
+    pin_count=0
+    while IFS=: read -r file line rev; do
+        pin_count=$((pin_count + 1))
+        [[ "${rev}" == "${cargo_rev}" ]] ||
+            fail "${file}:${line} pins coordinator ${rev}, Cargo.toml pins ${cargo_rev}"
+    done < <(cd "${ROOT_DIR}" && grep -rnoE \
+        '(stoffel-mpc-coordinator\.git#|checkout --detach )[0-9a-f]{40}' \
+        .github/workflows crates/stoffel-lang/examples docker-compose*.yml docker 2>/dev/null |
+        sed -E 's/(stoffel-mpc-coordinator\.git#|checkout --detach )//')
+    if (( pin_count == 0 )); then
+        fail "no Docker coordinator pin was found, so this step asserted nothing"
+    else
+        echo "  ok: ${pin_count} pin(s) at ${cargo_rev:0:7}"
+    fi
+fi
 
 if (( failed )); then
     echo "Harness wiring check FAILED." >&2

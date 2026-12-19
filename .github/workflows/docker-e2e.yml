@@ -100,7 +100,7 @@ jobs:
           git clone https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git \
             "${{ github.workspace }}/../coordinator-checkout"
           git -C "${{ github.workspace }}/../coordinator-checkout" \
-            checkout --detach 6f4cccb5228d0b409a2b5396f54c886573cafd5d
+            checkout --detach 87235affe0db7395879cc2f4a05a778d359ccef2
 
       # The pair, in this order on purpose. The one-shot suite asserts the
       # PRESENCE of the commit marker and the standing suite asserts its
@@ -152,7 +152,7 @@ jobs:
           git clone https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git \
             "${{ github.workspace }}/../coordinator-checkout"
           git -C "${{ github.workspace }}/../coordinator-checkout" \
-            checkout --detach 6f4cccb5228d0b409a2b5396f54c886573cafd5d
+            checkout --detach 87235affe0db7395879cc2f4a05a778d359ccef2
 
       # acceptance.py requires BOTH contexts to be absolute local Git
       # checkouts, and docker-compose.standing-concurrency.yml demands both
