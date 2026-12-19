@@ -10,7 +10,9 @@ use stoffel_mpc_coordinator_off_chain::{
     CoordinatorRPCServerSharedBase, ExecutionRequest, OffChainCoordinatorServer,
     StoffelCoordinatorRPCServer,
 };
-use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RPCServerConnection, RpcServerLimits};
+use stoffel_mpc_coordinator_shared::rpc::{
+    caller_identity, CapacityClass, RPCServerConnection, RpcServerLimits,
+};
 use stoffel_mpc_coordinator_shared::self_signed_certs::{parse_ca_root, CohortTrust};
 use stoffel_mpc_coordinator_shared::{
     AdmissionPolicy, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionId,
@@ -196,6 +198,12 @@ impl RPCServerConnection for CoordinatorConnection {
         Self {
             base: CoordinatorRPCServerConnectionBase::new(internal, id),
         }
+    }
+
+    /// Without this every caller would draw on the unreserved pool and be closed when idle:
+    /// parties, registered clients and open clients that took a slot alike.
+    fn capacity_class(internal: &Self::Internal, id: &ClientIdentity) -> CapacityClass {
+        internal.capacity_class(id)
     }
 
     fn into_rpc(self) -> RpcModule<Self> {
