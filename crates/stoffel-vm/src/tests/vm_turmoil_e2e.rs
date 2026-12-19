@@ -1,9 +1,10 @@
 use crate::core_vm::VirtualMachine;
 use crate::net::client_store::ClientOutputShareCount;
-use crate::net::curve::field_to_clear_share_value;
+use crate::net::curve::{field_from_i64, field_to_clear_share_value, fixed_point_float_to_i64};
+use crate::net::mpc::honeybadger::run_secret_binary_op;
 use crate::net::mpc_engine::{
     AsyncMpcEngine, MpcCapabilities, MpcEngine, MpcEngineClientOutput, MpcEngineError,
-    MpcEngineMultiplication, MpcEngineResult, MpcSessionTopology,
+    MpcEngineMultiplication, MpcEngineResult, MpcSessionTopology, SecretBinaryOp,
 };
 use crate::net::open_registry::{InstanceRegistry, OpenMessageRouter};
 use ark_bls12_381::{Fr, G1Projective};
@@ -484,11 +485,25 @@ impl MpcEngine for HbTurmoilVmEngine {
         Ok(())
     }
 
-    fn input_share(&self, _clear: ClearShareInput) -> MpcEngineResult<ShareData> {
-        Err(MpcEngineError::operation_failed(
-            "input_share",
-            "sync input_share is not used by turmoil VM e2e tests",
-        ))
+    fn input_share(&self, clear: ClearShareInput) -> MpcEngineResult<ShareData> {
+        let (ShareType::SecretFixedPoint { precision }, ClearShareValue::FixedPoint(value)) =
+            clear.into_parts()
+        else {
+            return Err(MpcEngineError::operation_failed(
+                "input_share",
+                "expected fixed point",
+            ));
+        };
+        let scaled = fixed_point_float_to_i64(precision, value)
+            .map_err(|err| MpcEngineError::operation_failed("input_share", err.to_string()))?;
+        let share = RobustShare::new(
+            field_from_i64(scaled),
+            self.topology.party_id(),
+            self.topology.threshold(),
+        );
+        let bytes = Self::encode_share(&share)
+            .map_err(|err| MpcEngineError::operation_failed("input_share", err))?;
+        Ok(ShareData::Opaque(bytes.into()))
     }
 
     fn open_share(&self, _ty: ShareType, _share_bytes: &[u8]) -> MpcEngineResult<ClearShareValue> {
@@ -561,6 +576,30 @@ impl AsyncMpcEngine for HbTurmoilVmEngine {
             .ok_or_else(|| MpcEngineError::operation_failed("hb_multiply", "empty result"))?;
         let bytes = Self::encode_share(&result)
             .map_err(|error| MpcEngineError::operation_failed("encode_hb_share", error))?;
+        Ok(ShareData::Opaque(bytes.into()))
+    }
+
+    async fn secret_binary_op_async(
+        &self,
+        op: SecretBinaryOp,
+        ty: ShareType,
+        left: &[u8],
+        right: &[u8],
+    ) -> MpcEngineResult<ShareData> {
+        let error = |err| MpcEngineError::operation_failed(op.function_name(), err);
+        let left = Self::decode_share(left).map_err(error)?;
+        let right = Self::decode_share(right).map_err(error)?;
+        let result = run_secret_binary_op(
+            &mut self.clone_node().await,
+            self.network.clone(),
+            op,
+            ty,
+            left,
+            right,
+        )
+        .await
+        .map_err(error)?;
+        let bytes = Self::encode_share(&result).map_err(error)?;
         Ok(ShareData::Opaque(bytes.into()))
     }
 
@@ -1103,14 +1142,10 @@ fn topology_for(party_id: PartyId) -> MpcSessionTopology {
 }
 
 fn hb_opts() -> HoneyBadgerMPCNodeOpts {
-    HoneyBadgerMPCNodeOpts::new(
+    let mut opts = HoneyBadgerMPCNodeOpts::new(
         N_PARTIES,
         THRESHOLD,
-        2,
-        1,
         INSTANCE_ID as u32,
-        0,
-        0,
         FixedPointPrecision::new(
             DEFAULT_FIXED_POINT_TOTAL_BITS,
             DEFAULT_FIXED_POINT_FRACTIONAL_BITS,
@@ -1118,7 +1153,10 @@ fn hb_opts() -> HoneyBadgerMPCNodeOpts {
         MIN_STATISTICAL_SECURITY,
         Duration::from_secs(30),
     )
-    .expect("HB opts should be valid")
+    .expect("HB opts should be valid");
+    opts.extra_demand.triples = 2;
+    opts.extra_demand.random_shares = 1;
+    opts
 }
 
 fn avss_opts(party_id: PartyId) -> AvssMPCNodeOpts<Fr, G1Projective> {
@@ -1482,6 +1520,130 @@ fn hb_vm_turmoil_mul_open_e2e() {
     install_driver(&mut sim, N_PARTIES, done_rx);
     sim.run().expect("HB turmoil VM sim should complete");
     collect_results(rx_done, N_PARTIES).expect("HB turmoil VM results should pass");
+}
+
+#[test]
+fn hb_vm_turmoil_compiled_secret_fixed_point_e2e() {
+    use stoffel_vm_types::core_types::F64;
+    let source = r#"
+def main(x: secret fix32, y: secret fix32) -> fix32:
+  var quotient = x / y
+  var less_share = y < x
+  var less: bool = reveal(less_share)
+  var inverted_less: bool = reveal(not less_share)
+  var greater: bool = reveal(1.0 > y)
+  var at_most: bool = reveal(y <= y)
+  var at_least: bool = reveal(x >= y)
+  var equal: bool = reveal(y == y)
+  var different: bool = reveal(y != -2.4999847412109375)
+  var unequal: bool = reveal(x == y)
+  assert(less and greater and at_most and at_least and equal and different)
+  assert(not inverted_less and not unequal)
+  var scaled_bit: fix64 = Share.open_fixed(Share.lt(y, x))
+  assert(scaled_bit == 1.0)
+  return reveal(quotient)
+"#;
+    let program = stoffellang::compile(
+        source,
+        "secret_fixed.stfl",
+        &stoffellang::CompilerOptions {
+            optimize: true,
+            optimization_level: 3,
+            ..Default::default()
+        },
+    )
+    .expect("compile fixed-point program");
+    let functions = Arc::new(
+        stoffellang::convert_to_binary(&program)
+            .try_to_vm_functions()
+            .expect("decode compiled fixed-point program"),
+    );
+    let mut rng = StdRng::seed_from_u64(0x4658_4449);
+    let left = hb_shares(15 << 15, &mut rng);
+    let right =
+        RobustShare::compute_shares(-Fr::from(5u64 << 15), N_PARTIES, THRESHOLD, None, &mut rng)
+            .expect("generate shares for the negative divisor");
+    let inner = VmTurmoilInnerNetwork::new(N_PARTIES, Vec::new(), 512, 7000, 8000);
+    let (tx, rx_done) = std::sync::mpsc::channel::<TestResult>();
+    let (done_tx, done_rx) = tokio::sync::broadcast::channel(N_PARTIES);
+    let barrier = Arc::new(tokio::sync::Barrier::new(N_PARTIES));
+    let mut sim = turmoil_sim();
+
+    for party_id in 0..N_PARTIES {
+        let inner = inner.clone();
+        let tx = tx.clone();
+        let done_tx = done_tx.clone();
+        let barrier = barrier.clone();
+        let functions = functions.clone();
+        let ty = ShareType::secret_fixed_point_from_bits(32, 16);
+        let args = [&left[party_id], &right[party_id]].map(|share| {
+            Value::Share(
+                ty,
+                ShareData::Opaque(HbTurmoilVmEngine::encode_share(share).unwrap().into()),
+            )
+        });
+
+        sim.host(format!("node{party_id}"), move || {
+            let (inner, tx, done_tx, barrier, functions, args) = (
+                inner.clone(),
+                tx.clone(),
+                done_tx.clone(),
+                barrier.clone(),
+                functions.clone(),
+                args.clone(),
+            );
+            async move {
+                let (network, mut rx) =
+                    VmTurmoilNetwork::new(TurmoilSenderId::Node(party_id), inner).await;
+                let network = Arc::new(network);
+                let node = Arc::new(Mutex::new(create_hb_node(party_id, Vec::new()).await));
+                let router = Arc::new(OpenMessageRouter::new());
+                let engine = Arc::new(HbTurmoilVmEngine::new(
+                    topology_for(party_id),
+                    network.clone(),
+                    node.clone(),
+                    router.clone(),
+                ));
+                let mut vm = VirtualMachine::builder()
+                    .with_mpc_engine(engine.clone())
+                    .build();
+                for function in functions.iter().cloned() {
+                    vm.try_register_function(function)
+                        .expect("register compiled function");
+                }
+                barrier.wait().await;
+
+                let result = run_hb_vm_until_done(
+                    vm,
+                    HbVmRunContext {
+                        engine,
+                        node,
+                        router,
+                        network,
+                    },
+                    &mut rx,
+                    "main",
+                    args.to_vec(),
+                )
+                .await;
+                let report = match result {
+                    Ok(Value::Float(F64(value))) if (value + 3.0).abs() < 0.001 => Ok(()),
+                    Ok(value) => Err(format!("HB VM returned an unexpected quotient: {value:?}")),
+                    Err(error) => Err(error),
+                };
+                let _ = tx.send(report);
+                let _ = done_tx.send(());
+                Ok(())
+            }
+        });
+    }
+
+    drop(tx);
+    drop(done_tx);
+    install_driver(&mut sim, N_PARTIES, done_rx);
+    sim.run()
+        .expect("fixed-point turmoil simulation should complete");
+    collect_results(rx_done, N_PARTIES).expect("fixed-point results should agree at every party");
 }
 
 #[test]

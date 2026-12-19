@@ -68,7 +68,12 @@ DEFAULT_ALL_EXAMPLES_WAVE_SIZE = 16
 # How many `main.stfl` examples the catalog holds. `compile_catalog` refuses to
 # run against any other number, so this is the one place to raise when an
 # example is added.
-CANONICAL_EXAMPLE_COUNT = 191
+CANONICAL_EXAMPLE_COUNT = 192
+
+# Examples with secret comparisons or secret division. A standing reservoir
+# holds no material for those, and a standing node refuses to start with such a
+# program in its catalog, so this suite leaves them out.
+ONE_OFF_ONLY_EXAMPLES = frozenset({"mpc_secret_fixed_division"})
 
 
 # Examples that intentionally rely on a dedicated SDK/Compose harness rather
@@ -404,10 +409,21 @@ class AllExamplesHarness(Harness):
             raise AcceptanceFailure(
                 f"expected {CANONICAL_EXAMPLE_COUNT} canonical examples, found {len(sources)}"
             )
+        by_name = {
+            path.parent.relative_to(self.examples_dir).as_posix(): path for path in sources
+        }
+        stale = ONE_OFF_ONLY_EXAMPLES - set(by_name)
+        if stale:
+            raise AcceptanceFailure(f"no such one-off examples: {', '.join(sorted(stale))}")
+        sources = [
+            path for name, path in by_name.items() if name not in ONE_OFF_ONLY_EXAMPLES
+        ]
         if self.selected_examples is not None:
-            by_name = {
-                path.parent.relative_to(self.examples_dir).as_posix(): path for path in sources
-            }
+            refused = self.selected_examples & ONE_OFF_ONLY_EXAMPLES
+            if refused:
+                raise AcceptanceFailure(
+                    f"standing nodes do not run these examples: {', '.join(sorted(refused))}"
+                )
             unknown = self.selected_examples - set(by_name)
             if unknown:
                 raise AcceptanceFailure(
@@ -456,7 +472,7 @@ class AllExamplesHarness(Harness):
                 raise AcceptanceFailure(f"compile failed for {name}:\n{result.stdout}")
             report = json.loads(
                 self.command(
-                    [str(inspector), "--print-program-manifest", str(artifact)],
+                    [str(inspector), "run-node", "--print-program-manifest", str(artifact)],
                     capture=True,
                 ).stdout.strip()
             )

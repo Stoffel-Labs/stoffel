@@ -5,9 +5,11 @@
 use super::backend::MpcBackendKind;
 use super::protocol_ids::derive_protocol_instance_id_u32;
 use serde::{Deserialize, Serialize};
+use stoffel_vm_types::compiled_binary::{SecretOpCount, SecretOpKind};
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_FRACTIONAL_BITS;
 use stoffel_vm_types::core_types::DEFAULT_FIXED_POINT_TOTAL_BITS;
 use stoffelmpc_mpc::common::types::fixed::FixedPointPrecision;
+use stoffelmpc_mpc::honeybadger::preprocessing::PreprocDemand;
 use stoffelmpc_mpc::honeybadger::{HoneyBadgerMPCNodeOpts, MIN_STATISTICAL_SECURITY};
 const DEFAULT_MIN_PARTIES: usize = 5;
 const DEFAULT_THRESHOLD: usize = 1;
@@ -100,19 +102,55 @@ pub fn honeybadger_node_opts_with_truncation(
         DEFAULT_FIXED_POINT_FRACTIONAL_BITS,
     );
 
-    HoneyBadgerMPCNodeOpts::new(
+    let mut opts = HoneyBadgerMPCNodeOpts::new(
         n_parties,
         threshold,
-        n_triples,
-        n_random_shares,
         honeybadger_protocol_instance_id(instance_id),
-        n_randbit,
-        n_prandint,
         precision,
         MIN_STATISTICAL_SECURITY,
         honeybadger_protocol_timeout(),
     )
-    .map_err(|e| format!("Failed to create HoneyBadger node options: {:?}", e))
+    .map_err(|e| format!("Failed to create HoneyBadger node options: {:?}", e))?;
+
+    // The VM sizes pools explicitly rather than declaring an operation
+    // workload, so the counts go into `extra_demand`, which
+    // `run_preprocessing` tops up to as absolute targets. RandBit's MulPub
+    // squaring consumes one degree-2t zero share per bit.
+    opts.extra_demand = PreprocDemand {
+        triples: n_triples,
+        random_shares: n_random_shares,
+        randbit: n_randbit,
+        prandint: n_prandint,
+        zero_shares: n_randbit,
+        ..PreprocDemand::default()
+    };
+    Ok(opts)
+}
+
+/// Declare a program's width-specific secret operations (comparisons,
+/// equality tests, secret divisions) on HoneyBadger node options, so
+/// `run_preprocessing` generates their material - PreMulC bundles at each
+/// width, inverse pairs, random bits and integers - in the preprocessing phase.
+/// Without this, the first such operation generates its material in the middle
+/// of execution.
+pub fn declare_secret_op_demand(
+    opts: &mut HoneyBadgerMPCNodeOpts,
+    ops: &[SecretOpCount],
+) -> Result<(), String> {
+    for op in ops {
+        let bit_len = usize::try_from(op.bit_len)
+            .map_err(|_| format!("secret op width {} does not fit usize", op.bit_len))?;
+        let frac_bits = usize::try_from(op.frac_bits)
+            .map_err(|_| format!("secret op precision {} does not fit usize", op.frac_bits))?;
+        let count = usize::try_from(op.count)
+            .map_err(|_| format!("secret op count {} does not fit usize", op.count))?;
+        match op.kind {
+            SecretOpKind::Ltz => opts.add_ltz_ops(bit_len, count),
+            SecretOpKind::Eqz => opts.add_eqz_ops(bit_len, count),
+            SecretOpKind::FpDiv => opts.add_fpdiv_ops(bit_len, frac_bits, count),
+        }
+    }
+    Ok(())
 }
 
 fn validate_honeybadger_topology(n_parties: usize, threshold: usize) -> Result<(), String> {
@@ -194,7 +232,7 @@ mod tests {
         assert_eq!(opts.precision.k(), DEFAULT_FIXED_POINT_TOTAL_BITS);
         assert_eq!(opts.precision.f(), DEFAULT_FIXED_POINT_FRACTIONAL_BITS);
         assert_eq!(opts.statistical_security, MIN_STATISTICAL_SECURITY);
-        assert_eq!(opts.n_zero_shares, opts.n_randbit);
+        assert_eq!(opts.extra_demand.zero_shares, opts.extra_demand.randbit);
         assert_eq!(
             opts.mask_bits(),
             2 * DEFAULT_FIXED_POINT_TOTAL_BITS - DEFAULT_FIXED_POINT_FRACTIONAL_BITS
