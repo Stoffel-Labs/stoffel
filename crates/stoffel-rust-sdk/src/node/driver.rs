@@ -4131,13 +4131,17 @@ where
 
 /// What a party tells a party-direct client once the parties agreed on who takes part:
 /// `DIRECT_CLIENT_SLOT_V1 || pool || slot (u32 LE)`, the pool byte being
-/// [`DIRECT_CLIENT_REQUIRED`], [`DIRECT_CLIENT_OPTIONAL`] or [`DIRECT_CLIENT_LEFT_OUT`], the slot
-/// numbered within its pool. A pre-registered client learns its slot this way.
+/// [`DIRECT_CLIENT_REQUIRED`], [`DIRECT_CLIENT_OPTIONAL`], [`DIRECT_CLIENT_LEFT_OUT`] or
+/// [`DIRECT_CLIENT_ABORTED`], the slot numbered within its pool. A pre-registered client learns
+/// its slot this way.
 pub(crate) const DIRECT_CLIENT_SLOT_V1: &[u8] = b"STOFFEL_DIRECT_CLIENT_SLOT_V1";
 pub(crate) const DIRECT_CLIENT_REQUIRED: u8 = 0;
 pub(crate) const DIRECT_CLIENT_OPTIONAL: u8 = 1;
 /// The client reached too few parties in time and takes no part.
 pub(crate) const DIRECT_CLIENT_LEFT_OUT: u8 = 2;
+/// A required client did not reach every party in time, so the execution is aborted and no
+/// client takes part.
+pub(crate) const DIRECT_CLIENT_ABORTED: u8 = 3;
 
 /// What a party tells a party-direct client once it has stored the client's inputs. The client
 /// leaves once `t + 1` parties said so: one of them is honest, and the broadcast that carried
@@ -4174,7 +4178,7 @@ pub(crate) fn decode_direct_client_slot(message: &[u8]) -> Option<(u8, u32)> {
     let rest = message.strip_prefix(DIRECT_CLIENT_SLOT_V1)?;
     let (&pool, slot) = rest.split_first()?;
     let slot = u32::from_le_bytes(slot.try_into().ok()?);
-    (pool <= DIRECT_CLIENT_LEFT_OUT).then_some((pool, slot))
+    (pool <= DIRECT_CLIENT_ABORTED).then_some((pool, slot))
 }
 
 /// The clients of a party-direct execution that reached every party, and the execution with
@@ -7809,10 +7813,17 @@ impl StandingRunnerExecutionHandler {
             Some(first) if slot >= first => (DIRECT_CLIENT_OPTIONAL, slot - first),
             _ => (DIRECT_CLIENT_REQUIRED, slot),
         };
-        // Tell every client that reached this party what became of it.
+        let missing_required = wanted
+            .iter()
+            .find(|(route, required)| **required && !present(**route))
+            .map(|(&route, _)| route);
+        // Tell every client that reached this party what became of it, the abort included:
+        // a client told its slot would otherwise wait for an input round that never comes.
         for &route in &seen {
             let slot = admission.clients[route].manifest_slot;
-            let (pool, pool_slot) = if present(route) {
+            let (pool, pool_slot) = if missing_required.is_some() {
+                (DIRECT_CLIENT_ABORTED, 0)
+            } else if present(route) {
                 pool_slot(slot)
             } else {
                 (DIRECT_CLIENT_LEFT_OUT, 0)
@@ -7825,10 +7836,7 @@ impl StandingRunnerExecutionHandler {
                 );
             }
         }
-        if let Some((&route, _)) = wanted
-            .iter()
-            .find(|(route, required)| **required && !present(**route))
-        {
+        if let Some(route) = missing_required {
             return Err(format!(
                 "the required client in slot {} did not reach every party within {}s",
                 admission.clients[route].manifest_slot,

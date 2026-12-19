@@ -202,6 +202,13 @@ where
     let pool = match pool {
         DIRECT_CLIENT_REQUIRED => ClientPool::Required,
         DIRECT_CLIENT_OPTIONAL => ClientPool::Optional,
+        DIRECT_CLIENT_ABORTED => {
+            return Err(
+                "the parties aborted the execution: a required client did not reach every party \
+                 in time"
+                    .to_owned(),
+            )
+        }
         _ => {
             return Err(
                 "the parties left this client out: it did not reach every party in time".to_owned(),
@@ -712,6 +719,18 @@ mod tests {
         payload.extend_from_slice(&id.to_le_bytes());
         payload.push(index);
         payload
+    }
+
+    #[test]
+    fn an_aborted_execution_is_a_slot_answer_the_client_understands() {
+        let message = encode_direct_client_slot(DIRECT_CLIENT_ABORTED, 0);
+        assert_eq!(
+            decode_direct_client_slot(&message),
+            Some((DIRECT_CLIENT_ABORTED, 0))
+        );
+        // Unknown pools are still not slot answers.
+        let unknown = encode_direct_client_slot(DIRECT_CLIENT_ABORTED + 1, 0);
+        assert_eq!(decode_direct_client_slot(&unknown), None);
     }
 
     #[test]

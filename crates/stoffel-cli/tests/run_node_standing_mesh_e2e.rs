@@ -667,6 +667,104 @@ async fn party_direct_inputs_reach_the_parties_without_passing_the_coordinator()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts a real standing mesh of stoffel run-node processes"]
+async fn a_party_direct_client_learns_that_a_missing_required_client_aborted_the_execution() {
+    let temporary = tempfile::tempdir().unwrap();
+    let layout = StandingMeshLayout::new(temporary.path());
+    let compiled = compile(SUM_OF_TWO, MpcBackend::HoneyBadger);
+    let sum = layout.install_program(&compiled).unwrap();
+    let sum_path = temporary.path().join("sum.stflb");
+    std::fs::write(&sum_path, &compiled).unwrap();
+
+    let mut mesh = StandingMesh::start(config(&layout))
+        .await
+        .expect("start the standing mesh");
+    let info = mesh.info().clone();
+    let identity = |slot: u64| {
+        SpkiDer::from_certificate_der(&std::fs::read(layout.client_cert_path(slot)).unwrap())
+            .unwrap()
+            .client_identity()
+    };
+    let (execution_id, _) = info
+        .admitter()
+        .admit(
+            ExecutionRequest {
+                direct_inputs: Some(DirectInputs {
+                    grace_period_seconds: NonZeroU32::new(5).unwrap(),
+                }),
+                storage: None,
+                optional_clients: None,
+                program_hash: sum,
+                entry: "main".to_owned(),
+                client_slots: ClientSlotTable::new(vec![
+                    ClientSlotSpec {
+                        input_count: 1,
+                        output_count: 0,
+                    };
+                    2
+                ]),
+                admission: AdmissionPolicy::PreRegistered {
+                    clients: (0..2)
+                        .map(|slot| PreRegisteredClient {
+                            pool: Default::default(),
+                            identity: identity(slot),
+                            client_slot: ClientIndex(slot as u32),
+                        })
+                        .collect(),
+                },
+                deadlines: None,
+            },
+            StandingRunTimeouts::default().admission,
+        )
+        .await
+        .expect("admit a pre-registered party-direct execution");
+    let servers = info
+        .node_rpc
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // Only the client of slot 0 shows up; slot 1's never does.
+    let mut client = std::process::Command::new(env!("CARGO_BIN_EXE_stoffel"))
+        .args(["run-node", "--client", "--program"])
+        .arg(&sum_path)
+        .args(["--servers", &servers])
+        .args(["--client-transport-servers", &client_listeners(&info)])
+        .args(["--n-parties", &PARTIES.to_string()])
+        .args(["--threshold", &THRESHOLD.to_string()])
+        .args(["--execution-id", &execution_id.to_string()])
+        .arg("--cert")
+        .arg(layout.client_cert_path(0))
+        .arg("--key")
+        .arg(layout.client_key_path(0))
+        .args(["--inputs", "20"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run stoffel run-node");
+    let waiting_until = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = client.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > waiting_until {
+            client.kill().ok();
+            panic!("the client kept waiting after the parties aborted the execution");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut client.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(!status.success(), "the client succeeded: {stderr}");
+    assert!(
+        stderr.contains("the parties aborted the execution"),
+        "the client said why it stopped: {stderr}"
+    );
+    mesh.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real standing mesh of stoffel run-node processes"]
 async fn pre_registered_clients_take_part_with_optional_ones() {
     let temporary = tempfile::tempdir().unwrap();
     let layout = StandingMeshLayout::new(temporary.path());
