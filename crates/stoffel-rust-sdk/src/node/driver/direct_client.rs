@@ -247,7 +247,7 @@ where
     }
 
     let (instance_id, client_index, pending) =
-        await_client_instance(&control, &mut messages, pending).await?;
+        await_client_instance(&mut messages, pending, args.n, args.t).await?;
     let (replay_tx, replay) = mpsc::channel::<DirectClientInboundMessage>(1024);
     tokio::spawn(async move {
         for message in pending {
@@ -406,39 +406,88 @@ async fn await_direct_client_slot(
     }
 }
 
-/// Wait for a party's `INST || instance_id (u64 LE) || client protocol index`.
+/// Parses `INST || instance_id (u64 LE) || client protocol index`.
+fn decode_client_instance(payload: &[u8]) -> Option<(u64, u8)> {
+    (payload.len() == 13 && payload.starts_with(b"INST")).then(|| {
+        (
+            u64::from_le_bytes(payload[4..12].try_into().expect("8 bytes")),
+            payload[12],
+        )
+    })
+}
+
+/// Records `party`'s `INST` and returns the instance more than `t` parties of `0..n` sent.
+///
+/// Every honest party sends the client the same instance ID and client protocol index, so
+/// t + 1 agreeing parties include an honest one. Each party counts once, with the first INST it
+/// sent: a party sending a second, different one cannot move its vote.
+fn record_client_instance(
+    votes: &mut BTreeMap<usize, (u64, u8)>,
+    party: usize,
+    instance: (u64, u8),
+    n: usize,
+    t: usize,
+) -> Option<(u64, u8)> {
+    if party >= n {
+        return None;
+    }
+    votes.entry(party).or_insert(instance);
+    let mut counts = BTreeMap::new();
+    for vote in votes.values() {
+        *counts.entry(*vote).or_insert(0usize) += 1;
+    }
+    counts
+        .into_iter()
+        .find(|(_, count)| *count > t)
+        .map(|(instance, _)| instance)
+}
+
+/// Wait until more than `t` parties sent the same `INST`, so no single party can hand the
+/// client a wrong instance or protocol index.
 async fn await_client_instance(
-    control: &ScopedClientNetworkAdapter,
     messages: &mut mpsc::Receiver<DirectClientInboundMessage>,
-    mut pending: Vec<DirectClientInboundMessage>,
+    buffered: Vec<DirectClientInboundMessage>,
+    n: usize,
+    t: usize,
 ) -> Result<(u64, u8, Vec<DirectClientInboundMessage>), String> {
-    let _ = control;
-    let instance = |payload: &[u8]| {
-        (payload.len() == 13 && payload.starts_with(b"INST")).then(|| {
-            (
-                u64::from_le_bytes(payload[4..12].try_into().expect("8 bytes")),
-                payload[12],
-            )
-        })
-    };
-    if let Some(at) = pending
-        .iter()
-        .position(|message| instance(&message.message.payload).is_some())
-    {
-        let message = pending.remove(at);
-        let (id, index) = instance(&message.message.payload).expect("checked above");
+    let mut votes = BTreeMap::new();
+    let mut pending = Vec::with_capacity(buffered.len());
+    let mut agreed = None;
+    for message in buffered {
+        match decode_client_instance(&message.message.payload) {
+            Some(instance) => {
+                if let Some(instance) =
+                    record_client_instance(&mut votes, message.sender_id, instance, n, t)
+                {
+                    agreed.get_or_insert(instance);
+                }
+            }
+            None => pending.push(message),
+        }
+    }
+    if let Some((id, index)) = agreed {
         return Ok((id, index, pending));
     }
     let deadline = tokio::time::Instant::now() + honeybadger_protocol_timeout();
     loop {
         let message = tokio::time::timeout_at(deadline, messages.recv())
             .await
-            .map_err(|_| "the parties started no input protocol with this client".to_owned())?
+            .map_err(|_| {
+                format!(
+                    "{} of {n} parties started an input protocol with this client, and no {} \
+                     of them agreed on it",
+                    votes.len(),
+                    t + 1
+                )
+            })?
             .ok_or("the parties' connections closed")?;
-        if let Some((id, index)) = instance(&message.message.payload) {
-            return Ok((id, index, pending));
-        }
-        if decode_direct_client_slot(&message.message.payload).is_none() {
+        if let Some(instance) = decode_client_instance(&message.message.payload) {
+            if let Some((id, index)) =
+                record_client_instance(&mut votes, message.sender_id, instance, n, t)
+            {
+                return Ok((id, index, pending));
+            }
+        } else if decode_direct_client_slot(&message.message.payload).is_none() {
             pending.push(message);
         }
     }
@@ -651,5 +700,54 @@ impl Network for ScopedClientNetworkAdapter {
 
     fn verified_ordering(&self) -> Option<stoffelnet::network_utils::VerifiedOrdering> {
         self.inner.verified_ordering()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(id: u64, index: u8) -> Vec<u8> {
+        let mut payload = b"INST".to_vec();
+        payload.extend_from_slice(&id.to_le_bytes());
+        payload.push(index);
+        payload
+    }
+
+    #[test]
+    fn an_instance_needs_more_than_t_agreeing_parties() {
+        let (n, t) = (5, 1);
+        let honest = decode_client_instance(&inst(7, 5)).unwrap();
+        let forged = decode_client_instance(&inst(7, 6)).unwrap();
+        let mut votes = BTreeMap::new();
+        // A Byzantine party that is first does not decide the instance.
+        assert_eq!(record_client_instance(&mut votes, 4, forged, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 0, honest, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 1, honest, n, t), Some(honest));
+    }
+
+    #[test]
+    fn a_party_votes_once_and_parties_outside_the_roster_not_at_all() {
+        let (n, t) = (5, 1);
+        let honest = decode_client_instance(&inst(9, 0)).unwrap();
+        let forged = decode_client_instance(&inst(9, 3)).unwrap();
+        let mut votes = BTreeMap::new();
+        // Repeating its INST does not give one party a quorum.
+        assert_eq!(record_client_instance(&mut votes, 2, forged, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 2, forged, n, t), None);
+        // Neither does an out-of-roster sender, and a party cannot change its vote.
+        assert_eq!(record_client_instance(&mut votes, 5, forged, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 0, honest, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 0, forged, n, t), None);
+        assert_eq!(record_client_instance(&mut votes, 1, honest, n, t), Some(honest));
+    }
+
+    #[test]
+    fn malformed_instances_are_not_instances() {
+        assert_eq!(decode_client_instance(b"INST"), None);
+        let mut long = inst(1, 1);
+        long.push(0);
+        assert_eq!(decode_client_instance(&long), None);
+        assert_eq!(decode_client_instance(&inst(1, 2)), Some((1, 2)));
     }
 }
