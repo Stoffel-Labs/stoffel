@@ -9170,19 +9170,22 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             }
             "--client-transport-servers" => {
                 if let Some(v) = args_iter.next() {
+                    // Host names are resolved here, as the parties' client listeners are
+                    // usually known by name (party0:9100 on a compose network).
                     client_transport_addrs = v
                         .split(',')
-                        .filter_map(|s| {
+                        .map(|s| {
                             let s = s.trim();
-                            s.parse::<SocketAddr>().ok().or_else(|| {
-                                eprintln!(
-                                    "Warning: Invalid client transport address '{}', skipping",
-                                    s
-                                );
-                                None
-                            })
+                            std::net::ToSocketAddrs::to_socket_addrs(s)
+                                .ok()
+                                .and_then(|mut addrs| addrs.next())
+                                .ok_or_else(|| format!("cannot resolve client listener '{s}'"))
                         })
-                        .collect();
+                        .collect::<Result<_, _>>()
+                        .unwrap_or_else(|error| {
+                            eprintln!("Error: --client-transport-servers: {error}");
+                            exit(2);
+                        });
                 }
             }
             "--mpc-backend" => {
