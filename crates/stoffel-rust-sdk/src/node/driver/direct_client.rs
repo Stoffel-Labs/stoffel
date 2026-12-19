@@ -723,7 +723,10 @@ mod tests {
         // A Byzantine party that is first does not decide the instance.
         assert_eq!(record_client_instance(&mut votes, 4, forged, n, t), None);
         assert_eq!(record_client_instance(&mut votes, 0, honest, n, t), None);
-        assert_eq!(record_client_instance(&mut votes, 1, honest, n, t), Some(honest));
+        assert_eq!(
+            record_client_instance(&mut votes, 1, honest, n, t),
+            Some(honest)
+        );
     }
 
     #[test]
@@ -739,7 +742,10 @@ mod tests {
         assert_eq!(record_client_instance(&mut votes, 5, forged, n, t), None);
         assert_eq!(record_client_instance(&mut votes, 0, honest, n, t), None);
         assert_eq!(record_client_instance(&mut votes, 0, forged, n, t), None);
-        assert_eq!(record_client_instance(&mut votes, 1, honest, n, t), Some(honest));
+        assert_eq!(
+            record_client_instance(&mut votes, 1, honest, n, t),
+            Some(honest)
+        );
     }
 
     #[test]
