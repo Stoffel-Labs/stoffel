@@ -3567,7 +3567,13 @@ fn validate_client_run(
     outputs_only: bool,
     has_inputs: bool,
     has_slot: bool,
+    direct_inputs: bool,
 ) -> Result<(), String> {
+    if submit_only && direct_inputs {
+        return Err(
+            "--submit-only does nothing with --client-transport-servers: a party-direct client always leaves once the parties have its inputs; fetch the outputs later with --outputs-only".to_owned(),
+        );
+    }
     if submit_only && outputs_only {
         return Err(
             "--submit-only and --outputs-only exclude each other; leave both out to submit the inputs and wait for the outputs".to_owned(),
@@ -9412,6 +9418,7 @@ pub async fn run_node(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             outputs_only,
             client_inputs.is_some(),
             client_slots.is_some(),
+            !client_transport_addrs.is_empty(),
         ));
         let mut client_run = if outputs_only {
             ClientRun::FetchOutputs
@@ -10982,7 +10989,9 @@ Flags:
                           inputs and receive no outputs
   --submit-only           Leave once the inputs are submitted, without waiting for the
                           outputs (client mode). Submitting waits until all clients of
-                          the execution have joined
+                          the execution have joined. Not with --client-transport-servers:
+                          a party-direct client always leaves once the parties have its
+                          inputs
   --outputs-only          Fetch the outputs for the slot this certificate already has,
                           without --inputs and --client-slot (client mode). Waits for
                           the program to finish; the coordinator keeps outputs for a
@@ -10996,8 +11005,10 @@ Flags:
   --servers <addrs>       Exactly one comma-separated host:port per MPC party. With
                           --cohort-ca-root, hosts are DNS names, not IP addresses
   --client-transport-servers <addrs>
-                          Deprecated and ignored: output-only coordinator clients
-                          receive outputs through the coordinator
+                          The parties' client listeners, one comma-separated host:port
+                          per party, for an execution that takes its inputs at the
+                          parties (party-direct inputs). The client sends its inputs
+                          there and leaves; it fetches outputs later with --outputs-only
   --wait-for-clients <n>
                           Number of client inputs to collect before starting computation
                           (HoneyBadger only; ALPN handles routing, this controls coordination)
@@ -11160,7 +11171,9 @@ mod tests {
 
     #[test]
     fn a_client_run_submits_fetches_or_does_both() {
-        let check = super::validate_client_run;
+        let check = |submit, fetch, inputs, slot| {
+            super::validate_client_run(submit, fetch, inputs, slot, false)
+        };
         assert!(check(false, false, true, true).is_ok());
         assert!(check(false, false, false, true).is_ok());
         assert!(check(true, false, true, true).is_ok());
@@ -11169,6 +11182,16 @@ mod tests {
         assert!(check(true, false, false, true).is_err());
         assert!(check(false, true, true, false).is_err());
         assert!(check(false, true, false, true).is_err());
+    }
+
+    #[test]
+    fn a_party_direct_client_takes_no_submit_only() {
+        let check = super::validate_client_run;
+        // It always leaves once the parties have its inputs.
+        assert!(check(false, false, true, false, true).is_ok());
+        assert!(check(true, false, true, false, true).is_err());
+        // Fetching the outputs later goes through the coordinator as usual.
+        assert!(check(false, true, false, false, true).is_ok());
     }
 
     #[test]
