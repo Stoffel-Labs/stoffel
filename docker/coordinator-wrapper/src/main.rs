@@ -306,6 +306,8 @@ async fn main() {
         let registered = state
             .register_execution(ExecutionRequest {
                 storage: None,
+                optional_clients: None,
+                direct_inputs: None,
                 program_hash,
                 entry: args.entry.clone(),
                 client_slots: ClientSlotTable::new(
