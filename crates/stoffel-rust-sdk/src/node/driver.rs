@@ -5174,7 +5174,13 @@ where
         mpc_node, // moved, not cloned
         deployment_mode,
     )?;
-    if let Some(identities) = expected_client_reservation_identities {
+    // Only a standing engine grants masks from its reservation registry, by this roster. An
+    // execution that makes its own preprocessing (one with optional clients or party-direct
+    // inputs) runs a one-shot engine, which takes its masks from that material and knows its
+    // clients by their connections, as a one-off run does.
+    if let Some(identities) =
+        expected_client_reservation_identities.filter(|_| engine.is_standing())
+    {
         engine
             .install_standing_client_identities(identities.as_ref().clone())
             .await?;

@@ -10,7 +10,7 @@ use stoffel::node::{
 
 use stoffel_mpc_coordinator_off_chain::{DirectInputs, ExecutionRequest, OptionalClients};
 use stoffel_mpc_coordinator_shared::{
-    self_signed_certs, AdmissionPolicy, ClientIndex, ClientSlotSpec, ClientSlotTable,
+    self_signed_certs, AdmissionPolicy, ClientIndex, ClientPool, ClientSlotSpec, ClientSlotTable,
     ExecutionDeadlines, PreRegisteredClient, SpkiDer, UnixSeconds,
 };
 use stoffel_vm_types::compiled_binary::MpcBackend;
@@ -62,6 +62,16 @@ def main() -> int64:
   var a: secret int64 = ClientStore.take_share(0, 0)
   var b: secret int64 = ClientStore.take_share(1, 0)
   return Share.open(Share.retag(a + b, 64))
+"#;
+
+/// Two required clients and the optional clients that connected in time, one input each.
+const SUM_OF_REQUIRED_AND_OPTIONAL: &str = r#"
+def main() -> int64:
+  var sum: secret int64 = ClientStore.take_share(0, 0) + ClientStore.take_share(1, 0)
+  for i in 0..OptionalClientStore.get_number_clients():
+    var value: secret int64 = OptionalClientStore.take_share(i, 0)
+    sum = sum + value
+  return Share.open(Share.retag(sum, 64))
 "#;
 
 /// A client that only receives.
@@ -652,5 +662,109 @@ async fn party_direct_inputs_reach_the_parties_without_passing_the_coordinator()
     assert_eq!(some, "60");
     let avss = sum_optional_clients(&info, &layout, avss, &avss_path, "avss", &[7, 8], true).await;
     assert_eq!(avss, "15");
+    mesh.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real standing mesh of stoffel run-node processes"]
+async fn pre_registered_clients_take_part_with_optional_ones() {
+    let temporary = tempfile::tempdir().unwrap();
+    let layout = StandingMeshLayout::new(temporary.path());
+    let compiled = compile(SUM_OF_REQUIRED_AND_OPTIONAL, MpcBackend::HoneyBadger);
+    let program = layout.install_program(&compiled).unwrap();
+    let program_path = temporary.path().join("required-and-optional.stflb");
+    std::fs::write(&program_path, &compiled).unwrap();
+
+    let mut config = config(&layout);
+    // Two required clients and two registered optional ones.
+    config.min_clients = 4;
+    let mut mesh = StandingMesh::start(config)
+        .await
+        .expect("start the standing mesh");
+    let info = mesh.info().clone();
+    let identity = |certificate: u64| {
+        SpkiDer::from_certificate_der(&std::fs::read(layout.client_cert_path(certificate)).unwrap())
+            .unwrap()
+            .client_identity()
+    };
+    let registered = |certificate: u64, pool: ClientPool, slot: u32| PreRegisteredClient {
+        identity: identity(certificate),
+        client_slot: ClientIndex(slot),
+        pool,
+    };
+    let deadline = UnixSeconds(UnixSeconds::now().0 + 300);
+    let (execution_id, _) = info
+        .admitter()
+        .admit(
+            ExecutionRequest {
+                direct_inputs: None,
+                storage: None,
+                optional_clients: Some(OptionalClients {
+                    count: NonZeroU32::new(2).unwrap(),
+                    input_count: NonZeroU32::new(1).unwrap(),
+                    window_seconds: NonZeroU32::new(10).unwrap(),
+                }),
+                program_hash: program,
+                entry: "main".to_owned(),
+                client_slots: ClientSlotTable::new(vec![
+                    ClientSlotSpec {
+                        input_count: 1,
+                        output_count: 0,
+                    };
+                    2
+                ]),
+                admission: AdmissionPolicy::PreRegistered {
+                    clients: vec![
+                        registered(0, ClientPool::Required, 0),
+                        registered(1, ClientPool::Required, 1),
+                        registered(2, ClientPool::Optional, 0),
+                        registered(3, ClientPool::Optional, 1),
+                    ],
+                },
+                deadlines: Some(ExecutionDeadlines {
+                    association: deadline,
+                    input: deadline,
+                }),
+            },
+            StandingRunTimeouts::default().admission,
+        )
+        .await
+        .expect("admit pre-registered required and optional clients");
+
+    let servers = info
+        .node_rpc
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // Both required clients and one of the two optional ones; the other never connects.
+    let clients = [(0u64, 1), (1, 2), (2, 30)].map(|(certificate, value)| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stoffel"));
+        command
+            .args(["run-node", "--client", "--program"])
+            .arg(&program_path)
+            .args(["--servers", &servers])
+            .args(["--n-parties", &PARTIES.to_string()])
+            .args(["--threshold", &THRESHOLD.to_string()])
+            .args(["--off-chain-coord", &info.coordinator.to_string()])
+            .arg("--coord-cert")
+            .arg(layout.coordinator_cert_path())
+            .args(["--execution-id", &execution_id.to_string()])
+            .arg("--cert")
+            .arg(layout.client_cert_path(certificate))
+            .arg("--key")
+            .arg(layout.client_key_path(certificate))
+            .args(["--inputs", &value.to_string()]);
+        tokio::task::spawn_blocking(move || command.output().expect("run stoffel run-node"))
+    });
+    for client in clients {
+        let output = client.await.unwrap();
+        assert!(
+            output.status.success(),
+            "client failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(party_result(&layout, &execution_id.to_string()).await, "33");
     mesh.shutdown().await;
 }
