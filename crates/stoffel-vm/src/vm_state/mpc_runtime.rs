@@ -75,6 +75,12 @@ impl MpcRuntimeState {
         cloned
             .client_store
             .set_client_roster(self.client_store.snapshot_client_roster());
+        if let Some(slots) = self.client_store.snapshot_client_slots() {
+            cloned
+                .client_store
+                .set_client_slots(slots)
+                .expect("slot table was validated when it was installed");
+        }
         cloned
     }
 
@@ -169,6 +175,43 @@ impl MpcRuntimeState {
         I: IntoIterator<Item = ClientId>,
     {
         self.client_store.set_client_roster(clients);
+    }
+
+    pub(super) fn set_client_slots<I>(&self, slots: I) -> VmResult<()>
+    where
+        I: IntoIterator<Item = (usize, ClientId)>,
+    {
+        Ok(self.client_store.set_client_slots(slots)?)
+    }
+
+    pub(super) fn set_optional_clients(&self, clients: Vec<ClientId>) -> VmResult<()> {
+        Ok(self.client_store.set_optional_clients(clients)?)
+    }
+
+    pub(super) fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        self.client_store.optional_client_id(index)
+    }
+
+    pub(super) fn optional_client_count(&self) -> usize {
+        self.client_store.optional_client_count()
+    }
+
+    pub(super) fn optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        request: ClientShareRequest,
+    ) -> VmResult<Value> {
+        let client_id = self
+            .client_store
+            .optional_client_id(client_index)
+            .ok_or_else(|| {
+                format!(
+                    "No optional client {client_index}: {} took part",
+                    self.client_store.optional_client_count()
+                )
+            })?;
+        self.client_share_as(client_id, share_index, request)
     }
 
     pub(super) fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId> {

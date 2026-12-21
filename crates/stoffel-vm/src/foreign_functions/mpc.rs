@@ -22,6 +22,24 @@ impl<'a> ForeignFunctionContext<'a> {
         self.services.client_id_at_index(index)
     }
 
+    pub(crate) fn optional_client_count(&self) -> usize {
+        self.services.optional_client_count()
+    }
+
+    pub(crate) fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        self.services.optional_client_id(index)
+    }
+
+    pub(crate) fn load_optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        share_type: ShareType,
+    ) -> VmResult<Value> {
+        self.services
+            .load_optional_client_share_as(client_index, share_index, share_type)
+    }
+
     pub(crate) fn load_client_share(
         &self,
         client_id: ClientId,

@@ -107,40 +107,7 @@ async fn test_vm_mpc_multiplication_integration() {
     // Step 3b: Spawn receive-loop tasks for the message dispatch channel.
     info!("Step 3b: Spawning receive-loop tasks...");
     for (i, server) in servers.iter().enumerate() {
-        let mut node = server.node.clone();
-        let network: std::sync::Arc<RoutedNetwork> = server
-            .routed_network
-            .clone()
-            .expect("routed_network should be set after connect_to_peers()");
-        let open_message_router = server.open_message_router.clone();
-        let mut rx = recv.remove(0);
-        tokio::spawn(async move {
-            while let Some((sender_id, raw_msg)) = rx.recv().await {
-                match open_message_router
-                    .handle_wire_message(sender_id, &raw_msg)
-                    .await
-                {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                match open_message_router.try_handle_hb_open_exp_wire_message(sender_id, &raw_msg) {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                    tracing::error!("Node {i} failed to process message: {e:?}");
-                }
-            }
-            tracing::info!("Receiver task for node {i} ended");
-        });
+        server.spawn_party_dispatch(i, None, recv.remove(0));
     }
 
     // Step 4: Run preprocessing

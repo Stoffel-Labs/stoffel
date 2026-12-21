@@ -4,30 +4,27 @@ set -eu
 # Single-host development launcher: build the shared contract, start the coordinator
 # and MPC nodes as separate processes, then wait for protocol readiness. The
 # participant client remains separate; see README.md for the integration sequence.
-if [ -n "${STOFFEL_RUN_BIN:-}" ]; then
-  runner=$STOFFEL_RUN_BIN
-elif command -v stoffel-run >/dev/null 2>&1; then
-  runner=$(command -v stoffel-run)
-else
-  printf '%s\n' \
-    "Missing stoffel-run, which runs the development MPC node processes." \
-    "Install the matching runner once:" \
-    "  cargo install stoffel-vm-runner --version 0.2.0-alpha.1 --locked" \
-    "Then rerun this script. You can also set STOFFEL_RUN_BIN to an existing stoffel-run binary." >&2
-  exit 1
-fi
-if [ ! -x "$runner" ]; then
-  printf '%s\n' "STOFFEL_RUN_BIN is not executable: $runner" >&2
-  exit 1
-fi
-export STOFFEL_RUN_BIN="$runner"
-
+# The `stoffel` CLI compiles the program and, as `stoffel run-node`, runs each
+# development MPC node. Set STOFFEL_BIN to use one that is not on your PATH.
 stoffel_bin=${STOFFEL_BIN:-stoffel}
+if ! stoffel_path=$(command -v "$stoffel_bin"); then
+  printf '%s\n' \
+    "Missing the stoffel CLI, which runs the development MPC node processes: $stoffel_bin" \
+    "Install it once:" \
+    "  cargo install stoffel-cli --version 0.2.0 --locked" \
+    "Then rerun this script. You can also set STOFFEL_BIN to an existing stoffel binary." >&2
+  exit 1
+fi
+export STOFFEL_RUN_BIN="${STOFFEL_RUN_BIN:-$stoffel_path}"
+if [ ! -x "$STOFFEL_RUN_BIN" ]; then
+  printf '%s\n' "STOFFEL_RUN_BIN is not executable: $STOFFEL_RUN_BIN" >&2
+  exit 1
+fi
+
 # Keep source, bytecode, generated Rust types, and service binaries in sync.
 "$stoffel_bin" check
 "$stoffel_bin" build --output artifacts/program.stflb
 cargo build --bins
-export STOFFEL_AUTH_TOKEN="${STOFFEL_AUTH_TOKEN:-stoffel-local-example}"
 export STOFFEL_AUTO_ADDRESSES=1
 target_dir=${CARGO_TARGET_DIR:-target}
 

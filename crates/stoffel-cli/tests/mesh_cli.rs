@@ -136,7 +136,7 @@ fn start_mesh_validates_its_arguments_before_starting_anything() {
 }
 
 #[test]
-#[ignore = "starts a real standing mesh; needs stoffel-run built (cargo build -p stoffel-vm-runner)"]
+#[ignore = "starts a real standing mesh"]
 fn parallel_runs_share_a_detached_mesh_until_it_is_stopped() {
     let temp = TempDir::new().unwrap();
     let project = project_with_programs(&temp);

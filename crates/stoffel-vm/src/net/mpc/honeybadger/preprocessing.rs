@@ -1,8 +1,9 @@
-use super::HoneyBadgerMpcEngine;
+use super::{HoneyBadgerMpcEngine, HoneyBadgerNodeLease};
 use crate::net::curve::SupportedMpcField;
 use crate::storage::preproc::{
     self, agree_standing_preproc_plan_for_party, apply_standing_preproc_plan,
-    standing_preproc_snapshot, OwnedPreprocBundle, PoolAvailability, PreprocKeyScope, TakenPreproc,
+    standing_preproc_snapshot, OwnedPreprocBundle, PoolAvailability, PreprocKey, PreprocKeyScope,
+    TakenPreproc,
 };
 pub use crate::storage::preproc::{
     agree_standing_preproc_plan, StandingPreprocAction, StandingPreprocPlan,
@@ -221,26 +222,29 @@ where
         Ok(())
     }
 
-    pub(super) async fn preproc_scope(
+    /// The store and key scope this engine's preprocessing material lives
+    /// under, or `None` when no store is attached.
+    ///
+    /// This is the only place a store handle and a [`PreprocKeyScope`] are
+    /// paired, so every path that can reach the preprocessing store — the
+    /// standing reservoir lifecycle, the one-shot commit and the one-shot
+    /// draw alike — passes the refusal below. A standing *execution* owns its
+    /// material in memory and must never persist it; building the scope
+    /// inline, as the commit path used to, bypassed that.
+    pub(super) async fn preproc_home(
         &self,
     ) -> Result<
-        (
+        Option<(
             Arc<dyn crate::storage::preproc::PreprocStore>,
             [u8; 32],
             PreprocKeyScope,
-        ),
+        )>,
         String,
     > {
         let store = self.preproc_store.read().await.clone();
         let hash = *self.program_hash.read().await;
-        let (store, hash) = match (store, hash) {
-            (Some(s), Some(h)) => (s, h),
-            _ => {
-                return Err(
-                    "standing preprocessing requires configured preproc store and program hash"
-                        .to_owned(),
-                );
-            }
+        let (Some(store), Some(hash)) = (store, hash) else {
+            return Ok(None);
         };
         if self.is_standing()
             && !self
@@ -258,15 +262,32 @@ where
             self.topology.threshold(),
             self.persistent_identity(),
         );
-        Ok((store, hash, scope))
+        Ok(Some((store, hash, scope)))
     }
 
-    /// Exact preprocessing counts configured for this standing engine.
+    /// [`Self::preproc_home`] for the callers that cannot proceed without a
+    /// store: the standing reservoir lifecycle.
+    pub(super) async fn preproc_scope(
+        &self,
+    ) -> Result<
+        (
+            Arc<dyn crate::storage::preproc::PreprocStore>,
+            [u8; 32],
+            PreprocKeyScope,
+        ),
+        String,
+    > {
+        self.preproc_home().await?.ok_or_else(|| {
+            "standing preprocessing requires configured preproc store and program hash".to_owned()
+        })
+    }
+
+    /// Exact preprocessing counts configured for this engine.
     ///
-    /// Callers include these targets in the authenticated party proposal so
-    /// mismatched configurations are rejected before an interactive
-    /// preprocessing protocol starts.
-    pub async fn standing_preproc_targets(&self) -> Result<PoolAvailability, String> {
+    /// The standing lifecycle includes these targets in the authenticated
+    /// party proposal, so mismatched configurations are rejected before an
+    /// interactive preprocessing protocol starts.
+    pub async fn preproc_targets(&self) -> Result<PoolAvailability, String> {
         let node = self.clone_node().await;
         Ok(PoolAvailability {
             beaver: preproc::u32_index(node.params.n_triples as u64, "HB beaver target")?,
@@ -294,14 +315,21 @@ where
                 "a program reservoir engine cannot be activated as an execution".to_owned(),
             );
         }
-        let targets = self.standing_preproc_targets().await?;
+        let targets = self.preproc_targets().await?;
         let availability = bundle.availability();
         if availability != targets {
             return Err(format!(
                 "preallocated HB bundle does not match target: available={availability:?}, target={targets:?}"
             ));
         }
-        self.activate_preproc_bundle(bundle).await
+        self.activate_preproc_bundle(bundle).await?;
+        // A preallocated bundle equals the targets, checked just above, so
+        // activating it is this execution's whole preprocessing. A partial
+        // bundle from the store is not, and `is_ready` gates client input and
+        // every share operation, so it must not be set until `preprocess` has
+        // provisioned the declared targets.
+        self.ready.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn activate_preproc_bundle(&self, bundle: OwnedPreprocBundle) -> Result<(), String> {
@@ -394,7 +422,7 @@ where
         let plan = agree_standing_preproc_plan_for_party(
             store.as_ref(),
             scope,
-            self.standing_preproc_targets().await?,
+            self.preproc_targets().await?,
             &snapshots,
             self.topology.party_id(),
             self.topology.n_parties(),
@@ -406,7 +434,7 @@ where
     }
 
     async fn preprocess_standing(&self) -> Result<(), String> {
-        let targets = self.standing_preproc_targets().await?;
+        let targets = self.preproc_targets().await?;
         let plan = if self.topology.n_parties() == 1 {
             agree_standing_preproc_plan(
                 targets,
@@ -434,7 +462,7 @@ where
             return Ok(());
         }
         let (store, _hash, scope) = self.preproc_scope().await?;
-        let mut node = self.clone_node().await;
+        let mut node = self.lease_node_with_emptied_pool_for_top_up().await;
         let chunks = standing_top_up_chunks(needed, self.topology.threshold());
         for (chunk_index, chunk) in chunks.iter().copied().enumerate() {
             // RandBit consumes one random share and one degree-2t zero share
@@ -470,50 +498,8 @@ where
             // one. This bounds memory and leaves an inspectable partial store if
             // a later chunk fails, while the generation marker remains pending
             // until `apply_standing_preproc_plan` commits the complete plan.
-            let mut to_append = Vec::new();
-            {
-                let mut prep = node.preprocessing_material.lock().await;
-                if chunk.beaver > 0 {
-                    let items = prep
-                        .take_beaver_triples(chunk.beaver as usize)
-                        .map_err(|e| format!("{e:?}"))?;
-                    let (data, item_size) = preproc::serialize_beaver_triples::<F>(&items)?;
-                    let added = preproc::u32_index(items.len() as u64, "generated beaver")?;
-                    to_append.push((scope.beaver_triple(), item_size, added, data));
-                }
-                if chunk.random > 0 {
-                    let items = prep
-                        .take_random_shares(chunk.random as usize)
-                        .map_err(|e| format!("{e:?}"))?;
-                    let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
-                    let added = preproc::u32_index(items.len() as u64, "generated random")?;
-                    to_append.push((scope.random_share(), item_size, added, data));
-                }
-                if chunk.prand_bit > 0 {
-                    let items = prep
-                        .take_randbit_shares(chunk.prand_bit as usize)
-                        .map_err(|e| format!("{e:?}"))?;
-                    let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
-                    let added = preproc::u32_index(items.len() as u64, "generated randbit")?;
-                    to_append.push((scope.rand_bit(), item_size, added, data));
-                }
-                if chunk.prand_int > 0 {
-                    let items = prep
-                        .take_prandint_shares(chunk.prand_int as usize)
-                        .map_err(|e| format!("{e:?}"))?;
-                    let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
-                    let added = preproc::u32_index(items.len() as u64, "generated prandint")?;
-                    to_append.push((scope.prand_int(), item_size, added, data));
-                }
-                // Protocol batch sizes can overproduce a few items. The
-                // persistent agreement is exact, so do not carry those extras
-                // into the next chunk or commit them to the reservoir.
-                *prep = HoneyBadgerMPCNodePreprocMaterial::empty();
-            }
-
-            for (key, item_size, added, data) in to_append {
-                store.append_items(&key, item_size, added, &data).await?;
-            }
+            self.commit_generated_chunk(store.as_ref(), &scope, chunk)
+                .await?;
         }
 
         Ok(())
@@ -523,11 +509,124 @@ where
     /// entire allocation before making any correlated material available in RAM.
     /// A subsequent process must refill consumed material rather than reuse it.
     async fn preprocess_persistent_execution(&self) -> Result<(), String> {
+        let targets = self.preproc_targets().await?;
+        let (store, hash, scope) = self.preproc_scope().await?;
+        let held = store.scope_availability(&scope).await?;
         self.preprocess_standing().await?;
-        let targets = self.standing_preproc_targets().await?;
-        let (store, _, scope) = self.preproc_scope().await?;
+        if !held.covers(targets) {
+            self.log_preproc_store(&format!(
+                "The store {} (held={held:?}, target={targets:?}); committed the refilled {}",
+                preproc::PREPROC_PARTIAL_LOAD_LOG_MARKER,
+                preproc::PREPROC_COMMIT_LOG_MARKER,
+            ));
+        }
         let bundle = store.take_bundle_from_reservoir(&scope, targets).await?;
-        self.activate_preproc_bundle(bundle).await
+        let loaded = bundle.availability();
+        self.activate_preproc_bundle(bundle).await?;
+        self.log_preproc_store(&format!(
+            "Loaded HoneyBadger {} for program {} ({loaded:?})",
+            preproc::PREPROC_LOAD_LOG_MARKER,
+            hex::encode(hash),
+        ));
+        Ok(())
+    }
+
+    /// Printed as well as traced: the docker suites assert on these lines, and
+    /// must not be silenced by an operator's `RUST_LOG`.
+    fn log_preproc_store(&self, message: &str) {
+        eprintln!("[party {}] {message}", self.topology.party_id());
+        tracing::info!("{message}");
+    }
+
+    /// Lease this node for a standing top-up, emptying its live pool first.
+    ///
+    /// [`Self::commit_generated_chunk`] commits everything it drains,
+    /// so a top-up that began with material already in the pool would bank that
+    /// material — and material already in the pool is material this engine may
+    /// have served. Until now nothing inside the top-up prevented that; three
+    /// facts outside it did (the `preprocess` ordering, `preproc_home`'s refusal
+    /// to persist a standing *execution*'s pool, and the runner building a
+    /// throwaway engine to warm a reservoir). Emptying the pool here makes the
+    /// guarantee local: whatever this engine held before the round is destroyed
+    /// rather than persisted, so what the top-up banks is material the round it
+    /// is about to run produced.
+    ///
+    /// One clear before the chunk loop covers every chunk, because
+    /// [`Self::commit_generated_chunk`] re-empties the pool at the end of
+    /// each commit, which re-establishes the precondition for the
+    /// next chunk's round.
+    ///
+    /// Destroying preprocessing material is a liveness cost, never a privacy
+    /// one: the worst case is a round that has to generate what it could have
+    /// reused. That asymmetry is why this is the safe direction to fail in.
+    async fn lease_node_with_emptied_pool_for_top_up(&self) -> HoneyBadgerNodeLease<F> {
+        let node = self.clone_node().await;
+        *node.preprocessing_material.lock().await = HoneyBadgerMPCNodePreprocMaterial::empty();
+        node
+    }
+
+    /// Commit exactly the party-agreed chunk of a finished generation round to
+    /// the store and leave the live pool empty.
+    ///
+    /// The store must never hold material this engine keeps: everything it
+    /// holds is later handed to an execution, and an item two executions use is
+    /// a privacy break. Protocol batch sizes can overproduce, and the agreement
+    /// is exact (unequal per-party snapshots force a Rebuild), so the extras
+    /// reach neither the reservoir nor the next chunk.
+    ///
+    /// Returns what was committed. Needs no network, so a test can seed the
+    /// pool and check it directly.
+    async fn commit_generated_chunk(
+        &self,
+        store: &dyn preproc::PreprocStore,
+        scope: &PreprocKeyScope,
+        chunk: PoolAvailability,
+    ) -> Result<PoolAvailability, String> {
+        let mut to_append: Vec<(PreprocKey, u32, u32, Vec<u8>)> = Vec::new();
+        let mut committed = PoolAvailability::default();
+        {
+            let node = self.clone_node().await;
+            let mut prep = node.preprocessing_material.lock().await;
+            if chunk.beaver > 0 {
+                let items = prep
+                    .take_beaver_triples(chunk.beaver as usize)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (data, item_size) = preproc::serialize_beaver_triples::<F>(&items)?;
+                committed.beaver = preproc::u32_index(items.len() as u64, "committed beaver")?;
+                to_append.push((scope.beaver_triple(), item_size, committed.beaver, data));
+            }
+            if chunk.random > 0 {
+                let items = prep
+                    .take_random_shares(chunk.random as usize)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
+                committed.random = preproc::u32_index(items.len() as u64, "committed random")?;
+                to_append.push((scope.random_share(), item_size, committed.random, data));
+            }
+            if chunk.prand_bit > 0 {
+                let items = prep
+                    .take_randbit_shares(chunk.prand_bit as usize)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
+                committed.prand_bit = preproc::u32_index(items.len() as u64, "committed randbit")?;
+                to_append.push((scope.rand_bit(), item_size, committed.prand_bit, data));
+            }
+            if chunk.prand_int > 0 {
+                let items = prep
+                    .take_prandint_shares(chunk.prand_int as usize)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (data, item_size) = preproc::serialize_robust_shares::<F>(&items)?;
+                committed.prand_int = preproc::u32_index(items.len() as u64, "committed prandint")?;
+                to_append.push((scope.prand_int(), item_size, committed.prand_int, data));
+            }
+            *prep = HoneyBadgerMPCNodePreprocMaterial::empty();
+        }
+
+        for (key, item_size, added, data) in to_append {
+            store.append_items(&key, item_size, added, &data).await?;
+        }
+
+        Ok(committed)
     }
 
     async fn fill_random_share_cache(
@@ -972,5 +1071,605 @@ mod standing_agreement_tests {
         )
         .unwrap();
         assert_eq!(peer_plan, plan, "all parties must install the same plan");
+    }
+}
+
+/// Item-level evidence for "no preprocessing item ever serves two executions"
+/// (design doc §9.1 stage V-0, §C.9 part 4, finding S12), driven through the
+/// engine rather than through the store alone.
+///
+/// The store-level tests in `storage/preproc.rs` can only show that a STORED
+/// item is not served twice. The open question V-0 names is upstream of that:
+/// whether material one execution has already USED can reach the store and be
+/// drawn later by a different execution. Answering it needs the real
+/// `persist_preproc`, the real `try_load_preproc` and the real draw calls, so
+/// these tests live beside them, where those private methods are visible.
+///
+/// Approximation, stated plainly: `run_preprocessing` is a protocol round that
+/// needs a live network, so each test seeds the engine's in-memory pool with
+/// distinguishable material instead of generating it. Everything after that
+/// point — persistence, the store, the load, the draws — is production code,
+/// called in production order. The seeding stands in for the protocol's
+/// output, not for any part of the mechanism under test.
+#[cfg(test)]
+mod persisted_item_identity_tests {
+    use super::*;
+    use crate::net::mpc::honeybadger::{HoneyBadgerEngineConfig, HoneyBadgerPreprocessingConfig};
+    use crate::net::mpc::session_config::{DeploymentMode, MpcSessionConfig};
+    use crate::net::mpc_engine::MpcEngine;
+    use crate::net::open_registry::OpenMessageRouter;
+    use crate::storage::preproc::{LmdbPreprocStore, PreprocBlob, PreprocStore};
+    use ark_bls12_381::{Fr, G1Projective};
+    use std::sync::atomic::AtomicU64;
+    use stoffelnet::transports::quic::QuicNetworkManager;
+
+    type TestEngine = HoneyBadgerMpcEngine<Fr, G1Projective>;
+
+    fn next_instance_id() -> u64 {
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(7_100_000);
+        NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// One engine is one execution: a fresh instance id each time, with the
+    /// node identity and topology that key the preprocessing store held fixed,
+    /// because that is the configuration V-0 is about.
+    fn engine(
+        party_id: usize,
+        n: usize,
+        t: usize,
+        mode: DeploymentMode,
+        targets: (usize, usize),
+    ) -> Arc<TestEngine> {
+        let session = MpcSessionConfig::try_new(
+            next_instance_id(),
+            party_id,
+            n,
+            t,
+            Arc::new(QuicNetworkManager::new()),
+        )
+        .expect("test topology should be valid")
+        .with_open_message_router(Arc::new(OpenMessageRouter::new()));
+        let config = HoneyBadgerEngineConfig::new(
+            session,
+            HoneyBadgerPreprocessingConfig::new(targets.0, targets.1),
+        )
+        .with_deployment_mode(mode);
+        TestEngine::from_config(config).expect("engine construction should succeed")
+    }
+
+    fn labelled_triple(index: u64) -> ShamirBeaverTriple<Fr> {
+        ShamirBeaverTriple::new(
+            RobustShare::new(Fr::from(3 * index + 1), 1, 2),
+            RobustShare::new(Fr::from(3 * index + 2), 1, 2),
+            RobustShare::new(Fr::from(3 * index + 3), 1, 2),
+        )
+    }
+
+    fn labelled_share(index: u64) -> RobustShare<Fr> {
+        RobustShare::new(Fr::from(1_000 + index), 1, 2)
+    }
+
+    fn share_content(share: &RobustShare<Fr>) -> (Fr, usize, usize) {
+        (share.share[0], share.id, share.degree)
+    }
+
+    type TripleContent = ((Fr, usize, usize), (Fr, usize, usize), (Fr, usize, usize));
+
+    fn triple_content(triple: &ShamirBeaverTriple<Fr>) -> TripleContent {
+        (
+            share_content(&triple.a),
+            share_content(&triple.b),
+            share_content(&triple.mult),
+        )
+    }
+
+    /// The item size the store recorded for one key, so a committed blob can
+    /// be decoded back into items.
+    async fn scope_item_size(store: &LmdbPreprocStore, key: &preproc::PreprocKey) -> u32 {
+        store
+            .meta(key)
+            .await
+            .expect("read the committed metadata")
+            .expect("the key was committed")
+            .item_size
+    }
+
+    async fn seed_pool(
+        engine: &Arc<TestEngine>,
+        triples: Vec<ShamirBeaverTriple<Fr>>,
+        shares: Vec<RobustShare<Fr>>,
+    ) {
+        engine
+            .clone_node()
+            .await
+            .preprocessing_material
+            .lock()
+            .await
+            .add(Some(triples), Some(shares), None, None);
+    }
+
+    /// `assert_ne!` over every pair, reporting the colliding secret rather than
+    /// an index, so a failure names the material that served two executions.
+    fn assert_no_shared_share(used: &[RobustShare<Fr>], received: &[RobustShare<Fr>]) {
+        for (i, mine) in used.iter().enumerate() {
+            for (j, theirs) in received.iter().enumerate() {
+                assert_ne!(
+                    share_content(mine),
+                    share_content(theirs),
+                    "execution 2's random share {j} is the SAME material execution 1 \
+                     already used as its share {i}: {:?}",
+                    share_content(mine)
+                );
+            }
+        }
+    }
+
+    fn assert_no_shared_triple(
+        used: &[ShamirBeaverTriple<Fr>],
+        received: &[ShamirBeaverTriple<Fr>],
+    ) {
+        for (i, mine) in used.iter().enumerate() {
+            for (j, theirs) in received.iter().enumerate() {
+                assert_ne!(
+                    triple_content(mine),
+                    triple_content(theirs),
+                    "execution 2's Beaver triple {j} is the SAME material execution 1 \
+                     already used as its triple {i}: {:?}",
+                    triple_content(mine)
+                );
+            }
+        }
+    }
+
+    /// A standing execution cannot persist, and cannot be made to by the
+    /// commit path.
+    ///
+    /// This is the refusal in [`Self::preproc_home`]: a standing engine that
+    /// has not opted into the program reservoir
+    /// (`use_program_preproc_reservoir`) owns its material in memory, so
+    /// pairing a store handle with a [`PreprocKeyScope`] for it is an error.
+    ///
+    /// It is pinned because the fix made it load-bearing on a second path.
+    /// `persist_preproc` used to build its own `PreprocKeyScope` inline and so
+    /// never consulted this refusal at all; it now goes through
+    /// `preproc_home`, which is what makes "a standing execution's material is
+    /// never committed" structural rather than a side effect of
+    /// `preprocess()`'s early return. One edit to that early return used to
+    /// turn this into a live defect. Deleting the refusal from both engines
+    /// leaves every other test in the crate green.
+    ///
+    /// Both directions are asserted: refused while the engine owns its
+    /// material in memory, permitted once it opts in, because the standing
+    /// reservoir lifecycle depends on exactly that pairing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_execution_is_refused_the_store_until_it_opts_into_the_reservoir() {
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store = Arc::new(LmdbPreprocStore::open(dir.path()).expect("open store"));
+        let engine = engine(0, 5, 1, DeploymentMode::Standing, (4, 4));
+        assert!(engine.is_standing());
+        engine
+            .preproc_persistence_ops()
+            .expect("HB supports preprocessing persistence")
+            .set_preproc_store(store.clone(), [0x3d; 32])
+            .expect("attach the store");
+
+        // Seed the pool, so a commit that was wrongly allowed would have
+        // material to write and the emptiness check below could not pass by
+        // accident.
+        let triples: Vec<_> = (0..4).map(labelled_triple).collect();
+        let shares: Vec<_> = (0..4).map(labelled_share).collect();
+        seed_pool(&engine, triples, shares).await;
+
+        let error = engine
+            .preproc_home()
+            .await
+            .map(|_| ())
+            .expect_err("a standing engine that owns its material in memory must be refused");
+        assert!(error.contains("owned in memory, not persisted"), "{error}");
+
+        // Opting in is what the standing reservoir lifecycle does, and it is
+        // the only thing that may pair a store with a scope here. Taking the
+        // scope from production code rather than rebuilding it keeps this
+        // test honest about which keys the refused commit would have written.
+        engine.use_program_preproc_reservoir();
+        let (_store, _hash, scope) = engine
+            .preproc_home()
+            .await
+            .expect("the reservoir lifecycle may pair a store with a scope")
+            .expect("the store is attached");
+        assert_eq!(
+            store
+                .scope_availability(&scope)
+                .await
+                .expect("read the scope"),
+            PoolAvailability::default(),
+            "nothing a standing execution holds may reach the store"
+        );
+    }
+
+    /// The standing half of the same division, and the only coverage of the
+    /// guard that keeps generated material from existing in two places at
+    /// once.
+    ///
+    /// `top_up_exact` commits exactly the party-agreed chunk and then clears
+    /// the live pool, discarding the protocol's over-production: the agreement
+    /// is exact, so extras must reach neither the reservoir (where unequal
+    /// per-party snapshots force a Rebuild) nor the next chunk. That clear
+    /// used to be unreachable from a unit test, because `top_up_exact` runs an
+    /// interactive round first; the commit is now a separate function, so both
+    /// its halves can be asserted with no network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_commit_keeps_nothing_and_banks_no_overproduction() {
+        const PRODUCED: u64 = 5;
+        const AGREED: u32 = 3;
+
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store = Arc::new(LmdbPreprocStore::open(dir.path()).expect("open store"));
+        let program_hash = [0x7b; 32];
+        let engine = engine(0, 5, 1, DeploymentMode::OneShot, (1, 1));
+        engine
+            .preproc_persistence_ops()
+            .expect("HB supports preprocessing persistence")
+            .set_preproc_store(store.clone(), program_hash)
+            .expect("attach the store");
+
+        let generated_triples: Vec<_> = (0..PRODUCED).map(labelled_triple).collect();
+        let generated_shares: Vec<_> = (0..PRODUCED).map(labelled_share).collect();
+        seed_pool(&engine, generated_triples, generated_shares).await;
+
+        let (_store, _hash, scope) = engine
+            .preproc_home()
+            .await
+            .expect("the store is attached")
+            .expect("the store is attached");
+        let agreed = PoolAvailability {
+            beaver: AGREED,
+            random: AGREED,
+            prand_bit: 0,
+            prand_int: 0,
+        };
+        let committed = engine
+            .commit_generated_chunk(store.as_ref(), &scope, agreed)
+            .await
+            .expect("commit the agreed chunk");
+
+        assert_eq!(
+            committed, agreed,
+            "a standing commit writes exactly what the parties agreed"
+        );
+        assert_eq!(
+            store.scope_availability(&scope).await.unwrap(),
+            agreed,
+            "the reservoir holds the agreed chunk and not the {} items of \
+             over-production",
+            PRODUCED - u64::from(AGREED)
+        );
+
+        let held = engine
+            .clone_node()
+            .await
+            .preprocessing_material
+            .lock()
+            .await
+            .length();
+        assert_eq!(
+            (
+                held.beaver_triples,
+                held.random_shr,
+                held.randbit,
+                held.prandint
+            ),
+            (0, 0, 0, 0),
+            "a standing commit must leave this engine holding nothing: every \
+             item it wrote belongs to a future execution's bundle, and the \
+             over-production belongs to nobody"
+        );
+    }
+
+    /// A standing top-up destroys what it inherited before it generates
+    /// anything, so a round that never finishes cannot bank it.
+    ///
+    /// the commit commits everything it drains. If a top-up began with
+    /// material already in the pool — and material in a live engine's pool is
+    /// material it may have served — that material would be written to the
+    /// reservoir for a later execution to draw. Nothing inside the top-up used
+    /// to prevent it; three facts outside it did, and inherited safety is the
+    /// kind that breaks when one of those three moves.
+    ///
+    /// This drives the real `top_up_exact`, and the hazard it pins is live
+    /// rather than theoretical. Measured by deleting the clear: the top-up then
+    /// returns `Ok(())` *immediately*, because `run_preprocessing` finds the
+    /// pool already holding the counts it was asked for and does nothing, and
+    /// the commit that follows drains the inherited items from the front of
+    /// that pool and banks them in the reservoir — the store assertion below
+    /// fails with the inherited counts present. With the clear, the round has
+    /// an empty pool and no peers, so it never returns and the test abandons it
+    /// at the timeout. Either way the two assertions are the subject: nothing
+    /// this engine was holding is in the pool or the store afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_top_up_destroys_the_pool_it_inherited_before_generating() {
+        const INHERITED: u64 = 4;
+
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store = Arc::new(LmdbPreprocStore::open(dir.path()).expect("open store"));
+        let program_hash = [0x9c; 32];
+        let engine = engine(0, 5, 1, DeploymentMode::OneShot, (1, 1));
+        engine
+            .preproc_persistence_ops()
+            .expect("HB supports preprocessing persistence")
+            .set_preproc_store(store.clone(), program_hash)
+            .expect("attach the store");
+
+        // Stand-in for a pool this engine was still holding: labelled, so a
+        // leak into the store would be reported as the colliding secrets.
+        let inherited_triples: Vec<_> = (0..INHERITED).map(labelled_triple).collect();
+        let inherited_shares: Vec<_> = (0..INHERITED).map(labelled_share).collect();
+        seed_pool(&engine, inherited_triples, inherited_shares).await;
+
+        let needed = PoolAvailability {
+            beaver: 2,
+            random: 2,
+            prand_bit: 0,
+            prand_int: 0,
+        };
+        // Abandoned at the timeout once the pool is empty, because an
+        // interactive round with no peers never returns. What the engine and
+        // the store hold afterwards is the subject, not how this resolves.
+        let _ = tokio::time::timeout(Duration::from_millis(750), engine.top_up_exact(needed)).await;
+
+        let held = engine
+            .clone_node()
+            .await
+            .preprocessing_material
+            .lock()
+            .await
+            .length();
+        assert_eq!(
+            (
+                held.beaver_triples,
+                held.random_shr,
+                held.randbit,
+                held.prandint
+            ),
+            (0, 0, 0, 0),
+            "a top-up must not carry an inherited pool into the round it is \
+             about to commit from"
+        );
+
+        let (_store, _hash, scope) = engine
+            .preproc_home()
+            .await
+            .expect("the store is attached")
+            .expect("the store is attached");
+        assert_eq!(
+            store.scope_availability(&scope).await.unwrap(),
+            PoolAvailability::default(),
+            "no material this engine was holding before the top-up may reach \
+             the reservoir, where a later execution would draw it"
+        );
+    }
+
+    /// The consequence of that clear, at item-content level in the store.
+    ///
+    /// The test above pins the ORDER: the pool is emptied before the round
+    /// runs. This one pins what the order buys, through the two production
+    /// functions a top-up is made of, with the interactive round stood in for
+    /// because it needs a network. An engine holding material, a clear, a round
+    /// that produces different material, a commit — and the assertion is that
+    /// every item the reservoir now holds came from the round, and that no item
+    /// the engine was holding beforehand is in it. Without the clear the commit
+    /// drains the inherited items first, because the commit takes from the
+    /// front of the pool, and banks them for a later execution to draw.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_top_up_banks_the_round_it_ran_and_never_what_it_inherited() {
+        const INHERITED: u64 = 4;
+        const GENERATED: u64 = 4;
+        const AGREED: u32 = 3;
+
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store = Arc::new(LmdbPreprocStore::open(dir.path()).expect("open store"));
+        let program_hash = [0x9d; 32];
+        let engine = engine(0, 5, 1, DeploymentMode::OneShot, (1, 1));
+        engine
+            .preproc_persistence_ops()
+            .expect("HB supports preprocessing persistence")
+            .set_preproc_store(store.clone(), program_hash)
+            .expect("attach the store");
+
+        // What this engine was holding when the top-up began.
+        let inherited_triples: Vec<_> = (0..INHERITED).map(labelled_triple).collect();
+        let inherited_shares: Vec<_> = (0..INHERITED).map(labelled_share).collect();
+        seed_pool(&engine, inherited_triples.clone(), inherited_shares.clone()).await;
+
+        // Step 1 of the real `top_up_exact`.
+        drop(engine.lease_node_with_emptied_pool_for_top_up().await);
+
+        // Step 2 stands in for `run_preprocessing`: labels disjoint from the
+        // inherited ones, so the store's contents name their origin.
+        let generated_triples: Vec<_> = (100..100 + GENERATED).map(labelled_triple).collect();
+        let generated_shares: Vec<_> = (100..100 + GENERATED).map(labelled_share).collect();
+        seed_pool(&engine, generated_triples.clone(), generated_shares.clone()).await;
+
+        // Step 3, unchanged production code.
+        let (_store, _hash, scope) = engine
+            .preproc_home()
+            .await
+            .expect("the store is attached")
+            .expect("the store is attached");
+        let agreed = PoolAvailability {
+            beaver: AGREED,
+            random: AGREED,
+            prand_bit: 0,
+            prand_int: 0,
+        };
+        engine
+            .commit_generated_chunk(store.as_ref(), &scope, agreed)
+            .await
+            .expect("commit the agreed chunk");
+
+        let banked_triples = preproc::deserialize_beaver_triples::<Fr>(
+            &store
+                .load(&scope.beaver_triple())
+                .await
+                .unwrap()
+                .expect("triples were banked")
+                .data,
+            scope_item_size(&store, &scope.beaver_triple()).await,
+            0,
+        )
+        .expect("decode the banked triples");
+        let banked_shares = preproc::deserialize_robust_shares::<Fr>(
+            &store
+                .load(&scope.random_share())
+                .await
+                .unwrap()
+                .expect("shares were banked")
+                .data,
+            scope_item_size(&store, &scope.random_share()).await,
+            0,
+        )
+        .expect("decode the banked shares");
+
+        assert_no_shared_triple(&inherited_triples, &banked_triples);
+        assert_no_shared_share(&inherited_shares, &banked_shares);
+        assert_eq!(
+            banked_triples
+                .iter()
+                .map(triple_content)
+                .collect::<Vec<_>>(),
+            generated_triples[..AGREED as usize]
+                .iter()
+                .map(triple_content)
+                .collect::<Vec<_>>(),
+            "the reservoir must hold the front of the round's own output"
+        );
+        assert_eq!(
+            banked_shares.iter().map(share_content).collect::<Vec<_>>(),
+            generated_shares[..AGREED as usize]
+                .iter()
+                .map(share_content)
+                .collect::<Vec<_>>(),
+            "the reservoir must hold the front of the round's own output"
+        );
+    }
+
+    /// The standing path's item-level property, through the production draw.
+    ///
+    /// A standing node keeps one reservoir per (program, node) and every
+    /// execution allocates out of it with `take_bundle_from_reservoir` followed
+    /// by `activate_preallocated_standing`. This drives both, twice, against
+    /// one reservoir, and compares the secrets the two executions go on to use
+    /// rather than the cursor ranges they were given.
+    ///
+    /// Covers at engine level what no test covered before: the standing draw is
+    /// the only route by which a stored item reaches a running execution, so it
+    /// is the draw whose disjointness carries the property.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standing_reservoir_never_hands_two_executions_the_same_item() {
+        const PER_EXECUTION: u32 = 3;
+        const RESERVOIR: u64 = 6;
+
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store = Arc::new(LmdbPreprocStore::open(dir.path()).expect("open store"));
+        let program_hash = [0x80; 32];
+        let (party_id, n, t) = (0usize, 5usize, 1usize);
+        let scope = PreprocKeyScope::new(
+            program_hash,
+            <Fr as SupportedMpcField>::field_kind(),
+            n,
+            t,
+            crate::net::mpc_engine::DurableIdentityDigest::from_legacy_party_id(party_id),
+        );
+
+        // The reservoir as a standing top-up leaves it: material in the store
+        // and in nobody's live pool.
+        let triples: Vec<_> = (0..RESERVOIR).map(labelled_triple).collect();
+        let shares: Vec<_> = (0..RESERVOIR).map(labelled_share).collect();
+        let (triple_data, triple_item_size) =
+            preproc::serialize_beaver_triples::<Fr>(&triples).unwrap();
+        store
+            .seed_items(
+                &scope.beaver_triple(),
+                &PreprocBlob::try_new(triple_data, triple_item_size, triples.len()).unwrap(),
+            )
+            .await
+            .expect("seed the reservoir's triples");
+        let (share_data, share_item_size) =
+            preproc::serialize_robust_shares::<Fr>(&shares).unwrap();
+        store
+            .seed_items(
+                &scope.random_share(),
+                &PreprocBlob::try_new(share_data, share_item_size, shares.len()).unwrap(),
+            )
+            .await
+            .expect("seed the reservoir's random shares");
+
+        let request = PoolAvailability {
+            beaver: PER_EXECUTION,
+            random: PER_EXECUTION,
+            prand_bit: 0,
+            prand_int: 0,
+        };
+
+        async fn allocate_and_draw(
+            engine: &Arc<TestEngine>,
+            store: &Arc<LmdbPreprocStore>,
+            scope: &PreprocKeyScope,
+            request: PoolAvailability,
+        ) -> (Vec<RobustShare<Fr>>, Vec<ShamirBeaverTriple<Fr>>) {
+            let bundle = store
+                .take_bundle_from_reservoir(scope, request)
+                .await
+                .expect("the execution allocates its bundle");
+            engine
+                .activate_preallocated_standing(bundle)
+                .await
+                .expect("the execution installs its bundle");
+            let shares = engine
+                .reserve_random_shares(request.random as usize)
+                .await
+                .expect("the execution draws its masks");
+            let triples = engine
+                .reserve_beaver_triples(request.beaver as usize)
+                .await
+                .expect("the execution draws its triples");
+            (shares, triples)
+        }
+
+        let targets = (PER_EXECUTION as usize, PER_EXECUTION as usize);
+        let first = engine(party_id, n, t, DeploymentMode::Standing, targets);
+        let second = engine(party_id, n, t, DeploymentMode::Standing, targets);
+        assert!(first.is_standing() && second.is_standing());
+
+        let (first_shares, first_triples) =
+            allocate_and_draw(&first, &store, &scope, request).await;
+        let (second_shares, second_triples) =
+            allocate_and_draw(&second, &store, &scope, request).await;
+
+        // Non-vacuity: both executions drew the full width, from the material
+        // that was actually in the reservoir.
+        assert_eq!(first_shares.len() as u32, PER_EXECUTION);
+        assert_eq!(second_shares.len() as u32, PER_EXECUTION);
+        assert_eq!(first_triples.len() as u32, PER_EXECUTION);
+        assert_eq!(second_triples.len() as u32, PER_EXECUTION);
+        let seeded: Vec<_> = shares.iter().map(share_content).collect();
+        for share in first_shares.iter().chain(second_shares.iter()) {
+            assert!(
+                seeded.contains(&share_content(share)),
+                "an execution drew a share that was never in the reservoir: {:?}",
+                share_content(share)
+            );
+        }
+
+        assert_no_shared_share(&first_shares, &second_shares);
+        assert_no_shared_triple(&first_triples, &second_triples);
+
+        // The reservoir held exactly two executions' worth, and both were
+        // served by physical removal, so nothing is left to serve a third.
+        assert_eq!(
+            store.scope_availability(&scope).await.unwrap(),
+            PoolAvailability::default(),
+            "a standing draw must remove what it serves"
+        );
     }
 }

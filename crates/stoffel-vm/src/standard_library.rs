@@ -46,6 +46,10 @@ pub(crate) const FUNCTION_NAMES: &[&str] = &[
     "ClientStore.sum_shares",
     "ClientStore.sum_shares_bool",
     "ClientStore.sum_shares_fixed",
+    "OptionalClientStore.get_number_clients",
+    "OptionalClientStore.take_share",
+    "OptionalClientStore.take_share_bool",
+    "OptionalClientStore.take_share_fixed",
     "LocalStorage.store",
     "LocalStorage.load",
     "LocalStorage.retrieve",
@@ -643,6 +647,43 @@ pub(crate) fn register(vm: &mut VirtualMachine) -> VirtualMachineResult<()> {
             ShareType::default_secret_fixed_point(),
         )?)
     });
+
+    register_standard_builtin!("OptionalClientStore.get_number_clients", |ctx| {
+        let count = ctx.optional_client_count();
+        Ok(Value::I64(usize_to_vm_i64(count, "optional client count")?))
+    });
+
+    macro_rules! register_optional_client_share {
+        ($name:literal, $share_type:expr) => {
+            register_standard_builtin!($name, |ctx| {
+                let args = ctx.named_args($name);
+                args.require_exact(2, "2 arguments: client_index, share_index")?;
+                let client_index = ClientInputIndex::new(args.usize(0, "client_index")?);
+                let share_index = ClientShareIndex::new(args.usize(1, "share_index")?);
+                Ok(ctx.load_optional_client_share_as(client_index, share_index, $share_type)?)
+            });
+        };
+    }
+
+    // Like `ClientStore.take_share`, the share keeps the type the client submitted it with.
+    register_standard_builtin!("OptionalClientStore.take_share", |ctx| {
+        let args = ctx.named_args("OptionalClientStore.take_share");
+        args.require_exact(2, "2 arguments: client_index, share_index")?;
+        let client_index = ClientInputIndex::new(args.usize(0, "client_index")?);
+        let share_index = ClientShareIndex::new(args.usize(1, "share_index")?);
+        let client_id = ctx.optional_client_id(client_index).ok_or_else(|| {
+            format!(
+                "No optional client {client_index}: {} took part",
+                ctx.optional_client_count()
+            )
+        })?;
+        Ok(ctx.load_client_share(client_id, share_index)?)
+    });
+    register_optional_client_share!("OptionalClientStore.take_share_bool", ShareType::boolean());
+    register_optional_client_share!(
+        "OptionalClientStore.take_share_fixed",
+        ShareType::default_secret_fixed_point()
+    );
 
     macro_rules! register_client_share_sum {
         ($name:literal, $fallback_type:expr) => {

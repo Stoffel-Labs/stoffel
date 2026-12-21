@@ -63,9 +63,43 @@ fn checked_retained_batch_bytes(
     })
 }
 
+/// Who is adding shares to the batch registry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchContributor {
+    /// This party's own open (`insert_batch_next`).
+    Local,
+    /// A share received from another party.
+    Remote,
+}
+
+/// Checks a contribution against the per-sender budgets and, for a remote
+/// contribution, the registry's aggregate budgets.
+///
+/// This party's own opens are bounded by its per-sender budgets only. The
+/// aggregate budgets bound what the other parties can make this party retain;
+/// if they applied to local opens too, enough Byzantine senders could fill
+/// them with entries for keys this party never opens and so block every open
+/// it starts (VERIA-349). An honest party's share for a key that this party
+/// has not opened yet is refused with a retryable capacity error while the
+/// aggregate is full, and admitted once this party's own open has created the
+/// entry: joining an existing entry is not limited by the aggregate entry
+/// budget.
 fn enforce_batch_retention_budget(
     registry: &HashMap<BatchKey, BatchOpenAccumulator>,
     sender_party_id: usize,
+    batch_size: usize,
+    shares: &[Vec<u8>],
+    creates_entry: bool,
+    contributor: BatchContributor,
+) -> Result<(), String> {
+    if contributor == BatchContributor::Remote {
+        enforce_batch_aggregate_budget(registry, batch_size, shares, creates_entry)?;
+    }
+    enforce_batch_sender_budget(registry, sender_party_id, batch_size, shares)
+}
+
+fn enforce_batch_aggregate_budget(
+    registry: &HashMap<BatchKey, BatchOpenAccumulator>,
     batch_size: usize,
     shares: &[Vec<u8>],
     creates_entry: bool,
@@ -97,6 +131,38 @@ fn enforce_batch_retention_budget(
         ));
     }
 
+    let incoming = checked_batch_payload_bytes(shares)?;
+    let aggregate_retained = registry.values().try_fold(0usize, |entry_total, entry| {
+        if entry.results.is_some() {
+            return Ok(entry_total);
+        }
+        entry
+            .shares_per_position
+            .iter()
+            .flat_map(|position| position.iter())
+            .try_fold(entry_total, |total, share| {
+                total.checked_add(share.len()).ok_or_else(|| {
+                    "batch_open_shares aggregate retained byte count overflowed".to_string()
+                })
+            })
+    })?;
+    let aggregate_total = aggregate_retained
+        .checked_add(incoming)
+        .ok_or_else(|| "batch_open_shares aggregate retained byte count overflowed".to_string())?;
+    if aggregate_total > MAX_PENDING_BATCH_BYTES {
+        return Err(format!(
+            "batch_open_shares aggregate retained byte budget exceeded: {aggregate_total} (max {MAX_PENDING_BATCH_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_batch_sender_budget(
+    registry: &HashMap<BatchKey, BatchOpenAccumulator>,
+    sender_party_id: usize,
+    batch_size: usize,
+    shares: &[Vec<u8>],
+) -> Result<(), String> {
     let sender_entries = registry
         .values()
         .filter(|entry| entry.results.is_none() && entry.party_ids.contains(&sender_party_id))
@@ -128,28 +194,6 @@ fn enforce_batch_retention_budget(
     if total > MAX_PENDING_BATCH_BYTES_PER_SENDER {
         return Err(format!(
             "batch_open_shares sender {sender_party_id} retained byte budget exceeded: {total} (max {MAX_PENDING_BATCH_BYTES_PER_SENDER})"
-        ));
-    }
-    let aggregate_retained = registry.values().try_fold(0usize, |entry_total, entry| {
-        if entry.results.is_some() {
-            return Ok(entry_total);
-        }
-        entry
-            .shares_per_position
-            .iter()
-            .flat_map(|position| position.iter())
-            .try_fold(entry_total, |total, share| {
-                total.checked_add(share.len()).ok_or_else(|| {
-                    "batch_open_shares aggregate retained byte count overflowed".to_string()
-                })
-            })
-    })?;
-    let aggregate_total = aggregate_retained
-        .checked_add(incoming)
-        .ok_or_else(|| "batch_open_shares aggregate retained byte count overflowed".to_string())?;
-    if aggregate_total > MAX_PENDING_BATCH_BYTES {
-        return Err(format!(
-            "batch_open_shares aggregate retained byte budget exceeded: {aggregate_total} (max {MAX_PENDING_BATCH_BYTES})"
         ));
     }
     Ok(())
@@ -1218,6 +1262,7 @@ impl InstanceRegistry {
                 batch_size,
                 &shares,
                 creates_entry,
+                BatchContributor::Remote,
             )?;
         }
         let entry = reg
@@ -1265,7 +1310,14 @@ impl InstanceRegistry {
         let seq = self.allocate_batch_sequence(sender_party_id, &type_key, batch_size)?;
         let key = (seq, type_key, batch_size);
         let creates_entry = !reg.contains_key(&key);
-        enforce_batch_retention_budget(&reg, sender_party_id, batch_size, &shares, creates_entry)?;
+        enforce_batch_retention_budget(
+            &reg,
+            sender_party_id,
+            batch_size,
+            &shares,
+            creates_entry,
+            BatchContributor::Local,
+        )?;
         let entry = reg
             .entry(key)
             .or_insert_with(|| BatchOpenAccumulator::new(batch_size));
@@ -1423,6 +1475,7 @@ impl InstanceRegistry {
                             batch_size,
                             shares,
                             creates_entry,
+                            BatchContributor::Local,
                         )?;
                     }
                     let entry = reg
@@ -1627,6 +1680,7 @@ impl InstanceRegistry {
                         batch_size,
                         shares,
                         creates_entry,
+                        BatchContributor::Local,
                     )?;
                 }
                 let entry = reg

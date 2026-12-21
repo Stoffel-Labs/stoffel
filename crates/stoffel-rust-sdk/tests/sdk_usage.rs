@@ -6,6 +6,11 @@ use std::time::Duration;
 
 use stoffel::prelude::*;
 use stoffel_bindgen::{generate_bindings, BindingsConfig};
+use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
+    HoneyBadgerCoordinatorConnection, HoneyBadgerCoordinatorRPCServerSharedBase,
+};
+use stoffel_mpc_coordinator_shared::rpc::RpcServerLimits;
+use stoffel_mpc_coordinator_shared::{self_signed_certs, NodeCertificateDer, NodeRoster, SpkiDer};
 use stoffel_vm_types::compiled_binary::{ClientIoManifest, ClientIoSchema, CompiledBinary};
 use stoffel_vm_types::core_types::ShareType;
 use tempfile::tempdir;
@@ -21,8 +26,13 @@ def main(a: int64, b: int64) -> int64:
   return a + b
 "#;
 
+/// Every off-chain client pins the coordinator's certificate, so the shared
+/// builder carries one; `offchain_client_config_requires_a_coordinator_pin`
+/// is what covers leaving it out.
 fn offchain_config_builder() -> OffChainClientConfigBuilder {
-    OffChainClientConfig::builder().execution_id(ExecutionId::from_bytes([0x51; 32]))
+    OffChainClientConfig::builder()
+        .execution_id(ExecutionId::from_bytes([0x51; 32]))
+        .coordinator_cert_der(vec![0xc0, 0x0d])
 }
 
 mod federated_average_bindings {
@@ -1764,7 +1774,7 @@ def main() -> int64:
 #[test]
 fn runtime_preserves_local_runner_path_override() -> stoffel::Result<()> {
     let dir = tempdir()?;
-    let runner_path = dir.path().join("stoffel-run");
+    let runner_path = dir.path().join("stoffel");
 
     let runtime = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
@@ -1777,7 +1787,7 @@ fn runtime_preserves_local_runner_path_override() -> stoffel::Result<()> {
         Some(runner_path.as_path())
     );
 
-    let other_path = dir.path().join("other-stoffel-run");
+    let other_path = dir.path().join("other-stoffel");
     let runtime = runtime.local_runner_path(&other_path);
     assert_eq!(
         runtime.local_runner_binary_path(),
@@ -1789,7 +1799,7 @@ fn runtime_preserves_local_runner_path_override() -> stoffel::Result<()> {
 #[tokio::test]
 async fn local_runner_path_override_is_validated_before_spawning() -> stoffel::Result<()> {
     let dir = tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
 
     let err = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
@@ -1810,7 +1820,7 @@ async fn local_runner_path_override_is_validated_before_spawning() -> stoffel::R
 #[tokio::test]
 async fn local_network_builder_runner_path_is_validated_before_spawning() -> stoffel::Result<()> {
     let dir = tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
     let runtime = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
         .threshold(1)
@@ -2218,63 +2228,6 @@ fn network_config_validation_is_backend_aware() -> stoffel::Result<()> {
 }
 
 #[test]
-fn offchain_client_config_validation_is_backend_aware() -> stoffel::Result<()> {
-    fn avss_config(parties: usize, threshold: usize) -> stoffel::Result<OffChainClientConfig> {
-        // `build()` runs `OffChainClientConfig::validate` internally.
-        offchain_config_builder()
-            .coordinator("127.0.0.1", 19000)
-            .timestamp(1)
-            .parties(parties)
-            .threshold(threshold)
-            .avss(Curve::Bls12_381)
-            .node_rpc_address("127.0.0.1:19100")
-            .identity_der(vec![1], vec![2])
-            .build()
-    }
-
-    // STO-1019: AVSS (n=4, t=1) and (n=7, t=2) validate through OffChainClientConfig.
-    avss_config(4, 1)?.validate()?;
-    avss_config(7, 2)?.validate()?;
-
-    // AVSS below 3t + 1 is rejected with a backend-named formula.
-    for (parties, threshold) in [(3_usize, 1_usize), (6, 2)] {
-        let err = avss_config(parties, threshold).unwrap_err();
-        assert!(matches!(
-            err,
-            stoffel::Error::Configuration(message)
-                if message.contains("avss requires parties (N) >= 3 * threshold (T) + 1")
-        ));
-    }
-
-    // HoneyBadger accepts n = 4t + 1 and rejects below it.
-    offchain_config_builder()
-        .coordinator("127.0.0.1", 19000)
-        .timestamp(1)
-        .parties(5)
-        .threshold(1)
-        .honeybadger()
-        .node_rpc_address("127.0.0.1:19100")
-        .identity_der(vec![1], vec![2])
-        .build()?;
-    let hb_err = offchain_config_builder()
-        .coordinator("127.0.0.1", 19000)
-        .timestamp(1)
-        .parties(4)
-        .threshold(1)
-        .honeybadger()
-        .node_rpc_address("127.0.0.1:19100")
-        .identity_der(vec![1], vec![2])
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        hb_err,
-        stoffel::Error::Configuration(message)
-            if message.contains("honeybadger requires parties (N) >= 4 * threshold (T) + 1")
-    ));
-    Ok(())
-}
-
-#[test]
 fn backend_trait_exposes_protocol_identity_without_protocol_logic() {
     fn backend_names(backend: &dyn Backend) -> (&'static str, MpcBackend) {
         (backend.name(), backend.kind())
@@ -2383,18 +2336,20 @@ fn network_config_server_addresses_require_all_parties() -> stoffel::Result<()> 
 #[test]
 fn server_builder_captures_operational_configuration() -> stoffel::Result<()> {
     let dir = tempdir()?;
-    let runner_path = dir.path().join("stoffel-run");
+    let runner_path = dir.path().join("stoffel");
     let party_cert = dir.path().join("party.pem");
     let party_key = dir.path().join("party.key");
     let client_zero_cert = dir.path().join("client-0.pem");
     let client_one_cert = dir.path().join("client-1.pem");
+    let coord_cert = dir.path().join("coordinator.pem");
     std::fs::write(&party_cert, "party cert")?;
     std::fs::write(&party_key, "party key")?;
     std::fs::write(&client_zero_cert, "client zero cert")?;
     std::fs::write(&client_one_cert, "client one cert")?;
+    std::fs::write(&coord_cert, "coordinator cert")?;
     let offchain_coordinator = OffChainServerConfig::builder()
-        .execution_id(stoffel::ExecutionId::from_bytes([0x5a; 32]))
         .coordinator("127.0.0.1:19300")
+        .coordinator_cert(&coord_cert)
         .rpc_bind("127.0.0.1:19310")
         .identity_files(&party_cert, &party_key)
         .timestamp(42)
@@ -2421,7 +2376,6 @@ fn server_builder_captures_operational_configuration() -> stoffel::Result<()> {
         .consensus_timeout(Duration::from_secs(5))
         .runner_path(&runner_path)
         .entry("main")
-        .bootstrap("127.0.0.1:19000")
         .offchain_coordinator(offchain_coordinator.clone());
 
     assert_eq!(builder.configured_party_id(), 0);
@@ -2446,7 +2400,6 @@ fn server_builder_captures_operational_configuration() -> stoffel::Result<()> {
         Some(runner_path.as_path())
     );
     assert_eq!(builder.configured_entry(), "main");
-    assert_eq!(builder.configured_bootstrap(), Some("127.0.0.1:19000"));
     assert_eq!(
         builder.configured_offchain_coordinator(),
         Some(&offchain_coordinator)
@@ -2492,7 +2445,6 @@ fn server_builder_captures_operational_configuration() -> stoffel::Result<()> {
     assert!(server.program().is_some());
     assert_eq!(server.runner_path(), Some(runner_path.as_path()));
     assert_eq!(server.entry(), "main");
-    assert_eq!(server.bootstrap_addr(), Some("127.0.0.1:19000"));
     assert_eq!(server.offchain_coordinator(), Some(&offchain_coordinator));
     assert_eq!(
         server.mpc_config().expect("server mpc config"),
@@ -2603,49 +2555,19 @@ fn stoffel_direct_participant_builders_do_not_require_compilation() -> stoffel::
     Ok(())
 }
 
+/// A client config no longer carries `n` and `t`: both come from the node
+/// roster the coordinator serves over the pinned connection, so there is no
+/// configured topology left to default or to self-check. What the builder still
+/// defaults is the backend.
 #[test]
-fn offchain_client_config_defaults_to_five_party_topology() -> stoffel::Result<()> {
+fn offchain_client_config_defaults_to_the_honeybadger_backend() -> stoffel::Result<()> {
     let config = offchain_config_builder()
         .coordinator("127.0.0.1", 19000)
         .timestamp(1)
         .node_rpc_addresses(["127.0.0.1:19100"])
         .identity_der(vec![1], vec![2])
         .build()?;
-    assert_eq!(config.parties, 5);
-    assert_eq!(config.threshold, 1);
     assert_eq!(config.backend, MpcBackend::HoneyBadger);
-
-    // HoneyBadger deploys at 4t + 1, so 4 parties are rejected and the error
-    // names the selected backend and its formula.
-    let invalid_topology = offchain_config_builder()
-        .coordinator("127.0.0.1", 19000)
-        .timestamp(1)
-        .parties(4)
-        .threshold(1)
-        .honeybadger()
-        .node_rpc_addresses(["127.0.0.1:19100"])
-        .identity_der(vec![1], vec![2])
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        invalid_topology,
-        stoffel::Error::Configuration(message)
-            if message.contains("honeybadger requires parties (N) >= 4 * threshold (T) + 1")
-    ));
-
-    let zero_threshold = offchain_config_builder()
-        .coordinator("127.0.0.1", 19000)
-        .timestamp(1)
-        .threshold(0)
-        .node_rpc_addresses(["127.0.0.1:19100"])
-        .identity_der(vec![1], vec![2])
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        zero_threshold,
-        stoffel::Error::Configuration(message)
-            if message.contains("threshold must be greater than zero")
-    ));
     Ok(())
 }
 
@@ -2717,23 +2639,6 @@ fn offchain_client_config_reports_actionable_validation_errors() {
         }
     );
 
-    // HoneyBadger t = 2 needs 9 parties; 5 is rejected with a backend-named formula.
-    let invalid_threshold = offchain_config_builder()
-        .coordinator("127.0.0.1", 19000)
-        .timestamp(1)
-        .parties(5)
-        .threshold(2)
-        .honeybadger()
-        .node_rpc_address("127.0.0.1:19100")
-        .identity_der(vec![1], vec![2])
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        invalid_threshold,
-        stoffel::Error::Configuration(message)
-            if message.contains("honeybadger requires parties (N) >= 4 * threshold (T) + 1")
-    ));
-
     let missing_rpc = offchain_config_builder()
         .coordinator("127.0.0.1", 19000)
         .timestamp(1)
@@ -2768,6 +2673,45 @@ fn offchain_client_config_reports_actionable_validation_errors() {
     ));
 }
 
+/// §9.A: a client that does not pin the coordinator accepts whoever answers at
+/// its address, and that server decides this client's admission, its rounds and
+/// the node roster it reconstructs outputs against. The config refuses to build.
+#[test]
+fn offchain_client_config_requires_a_coordinator_pin() {
+    let unpinned = OffChainClientConfig::builder()
+        .execution_id(ExecutionId::from_bytes([0x51; 32]))
+        .coordinator("127.0.0.1", 19000)
+        .timestamp(1)
+        .node_rpc_address("127.0.0.1:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &unpinned,
+            stoffel::Error::Configuration(message)
+                if message.contains("coordinator certificate DER is required")
+        ),
+        "expected the missing-pin refusal, got: {unpinned}"
+    );
+
+    let empty_pin = offchain_config_builder()
+        .coordinator_cert_der(Vec::new())
+        .coordinator("127.0.0.1", 19000)
+        .timestamp(1)
+        .node_rpc_address("127.0.0.1:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &empty_pin,
+            stoffel::Error::Configuration(message) if message.contains("accepts any server")
+        ),
+        "an empty pin is not a pin, got: {empty_pin}"
+    );
+}
+
 #[test]
 fn offchain_client_config_accepts_every_avss_curve() {
     let curves = [
@@ -2792,6 +2736,160 @@ fn offchain_client_config_accepts_every_avss_curve() {
     }
 }
 
+fn remote_offchain_config_builder() -> OffChainClientConfigBuilder {
+    offchain_config_builder()
+        .coordinator("10.0.0.5", 19000)
+        .timestamp(1)
+        .node_rpc_address("10.0.0.6:19100")
+        .identity_der(vec![1], vec![2])
+}
+
+/// A remote deployment addressed by DNS name, as a pinned cohort root requires. The names need
+/// not resolve: building a config does no DNS lookups.
+fn dns_offchain_config_builder() -> OffChainClientConfigBuilder {
+    offchain_config_builder()
+        .coordinator("coordinator.cohort.invalid", 19000)
+        .timestamp(1)
+        .node_rpc_addresses([
+            "party-0.cohort.invalid:19100",
+            "party-1.cohort.invalid:19101",
+        ])
+        .identity_der(vec![1], vec![2])
+}
+
+#[test]
+fn offchain_client_config_requires_server_identity_for_remote_endpoints() {
+    let error = remote_offchain_config_builder().build().unwrap_err();
+    assert!(
+        matches!(&error, stoffel::Error::Configuration(message) if message.contains("10.0.0.5")),
+        "{error}"
+    );
+
+    // A remote node RPC endpoint alone is enough to require an explicit choice.
+    let error = offchain_config_builder()
+        .coordinator("127.0.0.1", 19000)
+        .timestamp(1)
+        .node_rpc_address("10.0.0.6:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("10.0.0.6"), "{error}");
+
+    // Loopback-only deployments keep working without configuration.
+    let local = offchain_config_builder()
+        .coordinator("localhost", 19000)
+        .timestamp(1)
+        .node_rpc_address("127.0.0.1:19100")
+        .identity_der(vec![1], vec![2])
+        .build()
+        .unwrap();
+    assert_eq!(local.server_identity, None);
+}
+
+#[test]
+fn offchain_client_config_accepts_explicit_server_identity() -> stoffel::Result<()> {
+    let dev = remote_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+    assert_eq!(
+        dev.server_identity,
+        Some(CohortServerIdentity::DevSelfSigned)
+    );
+
+    let dir = tempdir()?;
+    let pem_path = dir.path().join("cohort-root.pem");
+    std::fs::write(
+        &pem_path,
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+    )?;
+    let der_path = dir.path().join("cohort-root.der");
+    std::fs::write(&der_path, [1_u8, 2, 3])?;
+    for path in [&pem_path, &der_path] {
+        let pinned = dns_offchain_config_builder()
+            .cohort_ca_root_file(path)
+            .build()?;
+        assert_eq!(
+            pinned.server_identity,
+            Some(CohortServerIdentity::PinnedRoot {
+                ca_root_der: vec![1, 2, 3]
+            })
+        );
+        let reparsed: OffChainClientConfig = toml::from_str(&toml::to_string(&pinned)?)?;
+        reparsed.validate()?;
+        assert_eq!(reparsed, pinned);
+    }
+
+    let conflicting = dns_offchain_config_builder()
+        .cohort_ca_root_der(vec![1, 2, 3])
+        .allow_self_signed_cohort()
+        .build()
+        .unwrap_err();
+    assert!(conflicting.to_string().contains("mutually exclusive"));
+
+    let missing = dns_offchain_config_builder()
+        .cohort_ca_root_file(dir.path().join("missing.pem"))
+        .build()
+        .unwrap_err();
+    assert!(missing.to_string().contains("missing.pem"), "{missing}");
+
+    let empty = dns_offchain_config_builder()
+        .cohort_ca_root_der(Vec::new())
+        .build()
+        .unwrap_err();
+    assert!(empty.to_string().contains("must not be empty"), "{empty}");
+    Ok(())
+}
+
+#[test]
+fn offchain_client_pinned_root_requires_dns_names() -> stoffel::Result<()> {
+    // IP addresses for the coordinator or any node are refused with a pinned root...
+    for builder in [
+        remote_offchain_config_builder(),
+        dns_offchain_config_builder().coordinator("127.0.0.1", 19000),
+        dns_offchain_config_builder().node_rpc_address("10.0.0.7:19102"),
+        dns_offchain_config_builder().node_rpc_address("[::1]:19102"),
+    ] {
+        let error = builder
+            .cohort_ca_root_der(vec![1, 2, 3])
+            .build()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("allow_self_signed_cohort"),
+            "{error}"
+        );
+    }
+    // ...but allowed when self-signed servers are.
+    remote_offchain_config_builder()
+        .node_rpc_address("[::1]:19102")
+        .allow_self_signed_cohort()
+        .build()?;
+    // DNS names are accepted either way, without resolving them.
+    dns_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+
+    let invalid = dns_offchain_config_builder()
+        .node_rpc_address("bad host:19102")
+        .allow_self_signed_cohort()
+        .build()
+        .unwrap_err();
+    assert!(invalid.to_string().contains("bad host"), "{invalid}");
+    Ok(())
+}
+
+#[test]
+fn offchain_client_toml_without_server_identity_rejects_remote_endpoints() -> stoffel::Result<()> {
+    let mut config = remote_offchain_config_builder()
+        .allow_self_signed_cohort()
+        .build()?;
+    config.server_identity = None;
+    let serialized = toml::to_string(&config)?;
+    assert!(!serialized.contains("server_identity"));
+    let reparsed: OffChainClientConfig = toml::from_str(&serialized)?;
+    assert!(reparsed.validate().is_err());
+    Ok(())
+}
+
 #[test]
 fn offchain_client_config_round_trips_toml_and_identity_files() -> stoffel::Result<()> {
     let dir = tempdir()?;
@@ -2803,8 +2901,6 @@ fn offchain_client_config_round_trips_toml_and_identity_files() -> stoffel::Resu
     let config = offchain_config_builder()
         .coordinator("localhost", 19000)
         .timestamp(42)
-        .parties(5)
-        .threshold(1)
         .backend(MpcBackend::HoneyBadger)
         .node_rpc_addresses(["127.0.0.1:19100", "127.0.0.1:19101"])
         .identity_files(&cert_path, &key_path)
@@ -2904,6 +3000,7 @@ def main() -> int64:
         .offchain_client_config(0)?
         .execution_id(ExecutionId::from_bytes([0x52; 32]))
         .coordinator("127.0.0.1", 9)
+        .coordinator_cert_der(vec![0xc0, 0x0d])
         .timestamp(1)
         .node_rpc_addresses(["127.0.0.1:19100"])
         .identity_der(vec![1], vec![2])
@@ -2942,12 +3039,11 @@ def main() -> int64:
         .offchain_client_config(0)?
         .execution_id(ExecutionId::from_bytes([0x53; 32]))
         .coordinator("127.0.0.1", 19000)
+        .coordinator_cert_der(vec![0xc0, 0x0d])
         .timestamp(1)
         .node_rpc_addresses(["127.0.0.1:19100"])
         .identity_der(vec![1], vec![2])
         .build()?;
-    assert_eq!(config.parties, 5);
-    assert_eq!(config.threshold, 1);
     assert_eq!(
         config.backend,
         MpcBackend::Avss {
@@ -3471,7 +3567,7 @@ random_shares = 6
 #[tokio::test]
 async fn loaded_bytecode_named_inputs_are_adapted_before_runner_lookup() -> stoffel::Result<()> {
     let dir = tempfile::tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
     let bytecode = Stoffel::compile(ADD_SOURCE)?
         .build()?
         .program()
@@ -3485,13 +3581,13 @@ async fn loaded_bytecode_named_inputs_are_adapted_before_runner_lookup() -> stof
 
     assert!(matches!(
         err,
-        stoffel::Error::Unsupported(message) if message.contains("stoffel-run")
+        stoffel::Error::Unsupported(message) if message.contains("stoffel run-node")
     ));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a real localhost coordinator and MPC party mesh; requires stoffel-run"]
+#[ignore = "starts a real localhost coordinator and MPC party mesh; requires the stoffel binary"]
 async fn execute_local_uses_real_local_coordinator_runner() -> stoffel::Result<()> {
     let result = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
@@ -3504,12 +3600,12 @@ async fn execute_local_uses_real_local_coordinator_runner() -> stoffel::Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a real localhost coordinator and MPC party mesh; requires target/debug/stoffel-run"]
+#[ignore = "starts a real localhost coordinator and MPC party mesh; requires target/debug/stoffel"]
 async fn execute_local_accepts_workspace_relative_runner_path() -> stoffel::Result<()> {
     let result = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
         .threshold(1)
-        .local_runner_path("target/debug/stoffel-run")
+        .local_runner_path("target/debug/stoffel")
         .execute_local()
         .await?;
 
@@ -3518,14 +3614,14 @@ async fn execute_local_accepts_workspace_relative_runner_path() -> stoffel::Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a real localhost coordinator and AVSS MPC party mesh; requires target/debug/stoffel-run"]
+#[ignore = "starts a real localhost coordinator and AVSS MPC party mesh; requires target/debug/stoffel"]
 async fn execute_local_uses_real_local_avss_coordinator_runner_for_no_input_program(
 ) -> stoffel::Result<()> {
     let result = Stoffel::compile("def main() -> int64:\n  return 7")?
         .parties(5)
         .threshold(1)
         .avss(Curve::Bls12_381)
-        .local_runner_path("target/debug/stoffel-run")
+        .local_runner_path("target/debug/stoffel")
         .execute_local()
         .await?;
 
@@ -3534,7 +3630,7 @@ async fn execute_local_uses_real_local_avss_coordinator_runner_for_no_input_prog
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a real localhost coordinator and AVSS MPC party mesh; requires target/debug/stoffel-run"]
+#[ignore = "starts a real localhost coordinator and AVSS MPC party mesh; requires target/debug/stoffel"]
 async fn execute_local_preserves_party_local_opaque_return_shares() -> stoffel::Result<()> {
     let result = Stoffel::compile(
         "def main() -> secret int64:\n  var share: secret int64 = Share.random()\n  return share",
@@ -3542,7 +3638,7 @@ async fn execute_local_preserves_party_local_opaque_return_shares() -> stoffel::
     .parties(5)
     .threshold(1)
     .avss(Curve::Bls12_381)
-    .local_runner_path("target/debug/stoffel-run")
+    .local_runner_path("target/debug/stoffel")
     .execute_local_returning_party_shares()
     .await?;
 
@@ -3578,7 +3674,7 @@ def main() -> int64:
     .threshold(1)
     .avss(Curve::Bls12_381)
     .with_client_input(0, &[42_i64])
-    .local_runner_path("target/debug/stoffel-run")
+    .local_runner_path("target/debug/stoffel")
     .execute_local()
     .await?;
 
@@ -3602,7 +3698,7 @@ def main() -> int64:
     .threshold(1)
     .avss(Curve::Bn254)
     .with_client_input(0, &[42_i64])
-    .local_runner_path("target/debug/stoffel-run")
+    .local_runner_path("target/debug/stoffel")
     .execute_local()
     .await?;
 
@@ -3613,7 +3709,7 @@ def main() -> int64:
 #[tokio::test]
 async fn secret_parameter_named_inputs_are_adapted_before_runner_lookup() -> stoffel::Result<()> {
     let dir = tempfile::tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
 
     let err = Stoffel::compile(ADD_SOURCE)?
         .parties(5)
@@ -3627,7 +3723,7 @@ async fn secret_parameter_named_inputs_are_adapted_before_runner_lookup() -> sto
     assert!(
         matches!(
         err,
-            stoffel::Error::Unsupported(ref message) if message.contains("stoffel-run")
+            stoffel::Error::Unsupported(ref message) if message.contains("stoffel run-node")
         ),
         "unexpected error: {err:?}"
     );
@@ -3637,7 +3733,7 @@ async fn secret_parameter_named_inputs_are_adapted_before_runner_lookup() -> sto
 #[tokio::test]
 async fn secret_list_named_inputs_are_adapted_before_runner_lookup() -> stoffel::Result<()> {
     let dir = tempfile::tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
 
     let err = Stoffel::compile(
         r#"
@@ -3656,7 +3752,7 @@ def main(values: list[Share]) -> int64:
     assert!(
         matches!(
         err,
-            stoffel::Error::Unsupported(ref message) if message.contains("stoffel-run")
+            stoffel::Error::Unsupported(ref message) if message.contains("stoffel run-node")
         ),
         "unexpected error: {err:?}"
     );
@@ -3667,7 +3763,7 @@ def main(values: list[Share]) -> int64:
 async fn mixed_clear_and_secret_list_named_inputs_are_adapted_before_runner_lookup(
 ) -> stoffel::Result<()> {
     let dir = tempfile::tempdir()?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
 
     let err = Stoffel::compile(
         r#"
@@ -3687,7 +3783,7 @@ def main(n: int64, values: list[Share]) -> int64:
     assert!(
         matches!(
         err,
-            stoffel::Error::Unsupported(ref message) if message.contains("stoffel-run")
+            stoffel::Error::Unsupported(ref message) if message.contains("stoffel run-node")
         ),
         "unexpected error: {err:?}"
     );
@@ -3700,7 +3796,7 @@ async fn file_secret_parameter_named_inputs_are_adapted_before_runner_lookup() -
     let dir = tempfile::tempdir()?;
     let source_path = dir.path().join("private_add.stfl");
     std::fs::write(&source_path, ADD_SOURCE)?;
-    let runner_path = dir.path().join("missing-stoffel-run");
+    let runner_path = dir.path().join("missing-stoffel");
 
     let err = Stoffel::compile_file(&source_path)?
         .parties(5)
@@ -3714,7 +3810,7 @@ async fn file_secret_parameter_named_inputs_are_adapted_before_runner_lookup() -
     assert!(
         matches!(
         err,
-            stoffel::Error::Unsupported(ref message) if message.contains("stoffel-run")
+            stoffel::Error::Unsupported(ref message) if message.contains("stoffel run-node")
         ),
         "unexpected error: {err:?}"
     );
@@ -3844,7 +3940,7 @@ def reveal_client_value() -> int64:
     let result = runtime
         .local_network()
         .entry("reveal_client_value")
-        .runner_path("target/debug/stoffel-run")
+        .runner_path("target/debug/stoffel")
         .timeout(Duration::from_secs(180))
         .run()
         .await?;
@@ -3874,6 +3970,32 @@ def main() -> int64:
     .await?;
 
     assert_eq!(result, vec![Value::I64(47)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a real localhost coordinator, MPC party mesh, and two coordinator clients"]
+async fn execute_local_reads_sparse_client_slots_by_slot() -> stoffel::Result<()> {
+    // Slots 0 and 2 only: the VM must read slot 2 as slot 2, not as the
+    // client at position 2 of the sorted slot list (which does not exist).
+    let result = Stoffel::compile(
+        r#"
+def main() -> int64:
+  var first_share = ClientStore.take_share(0, 0)
+  var third_share = ClientStore.take_share(2, 0)
+  var first: int64 = first_share.open()
+  var third: int64 = third_share.open()
+  return first * 100 + third
+"#,
+    )?
+    .parties(5)
+    .threshold(1)
+    .with_client_input(0, &[4_i64])
+    .with_client_input(2, &[7_i64])
+    .execute_local()
+    .await?;
+
+    assert_eq!(result, vec![Value::I64(407)]);
     Ok(())
 }
 
@@ -4319,8 +4441,19 @@ async fn client_and_server_lifecycle_validate_real_network_configuration() -> st
         stoffel::Error::Configuration(_)
     ));
 
-    let connect_err = StoffelClient::connect(&[" "]).await.unwrap_err();
-    assert!(matches!(connect_err, stoffel::Error::Configuration(_)));
+    // A client reaches its nodes only through its coordinator, so a client with
+    // no off-chain IO configuration has no node identity to pin and connecting
+    // is refused rather than dialling the configured addresses on trust.
+    let no_coordinator_err = StoffelClient::builder()
+        .server("127.0.0.1:19500")
+        .connect()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        no_coordinator_err,
+        stoffel::Error::Configuration(message)
+            if message.contains("off-chain client IO configuration")
+    ));
 
     let zero_timeout_err = StoffelClient::builder()
         .server("127.0.0.1:19500")
@@ -4330,13 +4463,27 @@ async fn client_and_server_lifecycle_validate_real_network_configuration() -> st
         .unwrap_err();
     assert!(matches!(zero_timeout_err, stoffel::Error::Configuration(_)));
 
-    let client_err = StoffelClient::builder()
+    // The coordinator pin has to be a certificate a key can be derived from.
+    // A placeholder DER is refused before any connection is opened, because an
+    // unpinned coordinator connection would accept whatever answered.
+    let unusable_pin_err = StoffelClient::builder()
         .server("127.0.0.1:19500")
-        .connection_timeout(Duration::from_millis(50))
+        .offchain_io(
+            offchain_config_builder()
+                .coordinator("127.0.0.1", 9)
+                .timestamp(1)
+                .node_rpc_addresses(["127.0.0.1:19100"])
+                .identity_der(vec![1], vec![2])
+                .timeout(Duration::from_millis(1))
+                .build()?,
+        )
         .connect()
         .await
         .unwrap_err();
-    assert!(matches!(client_err, stoffel::Error::NetworkConnection(_)));
+    assert!(matches!(
+        unusable_pin_err,
+        stoffel::Error::Configuration(message) if message.contains("DER X.509")
+    ));
 
     let runtime = Stoffel::compile(CLEAR_ADD_SOURCE)?.build()?;
     let client_builder = runtime
@@ -4418,6 +4565,16 @@ async fn client_and_server_lifecycle_validate_real_network_configuration() -> st
         .unwrap()
         .contains("not started by a live networking backend"));
 
+    // Every party now requires a coordinator — it is the authority for the
+    // roster the mesh is formed from — so reaching the runner-resolution check
+    // means configuring one.
+    let runner_identity_dir = tempdir()?;
+    let runner_party_cert = runner_identity_dir.path().join("party.pem");
+    let runner_party_key = runner_identity_dir.path().join("party.key");
+    let runner_coord_cert = runner_identity_dir.path().join("coordinator.pem");
+    std::fs::write(&runner_party_cert, "party cert")?;
+    std::fs::write(&runner_party_key, "party key")?;
+    std::fs::write(&runner_coord_cert, "coordinator cert")?;
     let missing_runner = runtime
         .server(0)
         .bind("127.0.0.1:19500")
@@ -4425,12 +4582,21 @@ async fn client_and_server_lifecycle_validate_real_network_configuration() -> st
         .peer(2, "127.0.0.1:19502")
         .peer(3, "127.0.0.1:19503")
         .peer(4, "127.0.0.1:19504")
-        .runner_path(tempdir()?.path().join("missing-stoffel-run"))
+        .offchain_coordinator(
+            OffChainServerConfig::builder()
+                .coordinator("127.0.0.1:19730")
+                .coordinator_cert(&runner_coord_cert)
+                .rpc_bind("127.0.0.1:19731")
+                .identity_files(&runner_party_cert, &runner_party_key)
+                .timestamp(9)
+                .build()?,
+        )
+        .runner_path(tempdir()?.path().join("missing-stoffel"))
         .build()?;
     let start_err = missing_runner.start().await.unwrap_err();
     assert!(matches!(
         start_err,
-        stoffel::Error::Unsupported(message) if message.contains("stoffel-run")
+        stoffel::Error::Unsupported(message) if message.contains("stoffel run-node")
     ));
 
     let client_io_runtime = Stoffel::compile(
@@ -4462,12 +4628,14 @@ def main() -> int64:
     let party_cert = identity_dir.path().join("party.pem");
     let party_key = identity_dir.path().join("party.key");
     let client_cert = identity_dir.path().join("client.pem");
+    let coord_cert = identity_dir.path().join("coordinator.pem");
     std::fs::write(&party_cert, "party cert")?;
     std::fs::write(&party_key, "party key")?;
     std::fs::write(&client_cert, "client cert")?;
+    std::fs::write(&coord_cert, "coordinator cert")?;
     let offchain_server = OffChainServerConfig::builder()
-        .execution_id(stoffel::ExecutionId::from_bytes([0x5a; 32]))
         .coordinator("127.0.0.1:19700")
+        .coordinator_cert(&coord_cert)
         .rpc_bind("127.0.0.1:19710")
         .identity_files(&party_cert, &party_key)
         .timestamp(7)
@@ -4481,13 +4649,13 @@ def main() -> int64:
         .peer(3, "127.0.0.1:19613")
         .peer(4, "127.0.0.1:19614")
         .expected_clients(1)
-        .runner_path(identity_dir.path().join("missing-stoffel-run"))
-        .offchain_coordinator(offchain_server)
+        .runner_path(identity_dir.path().join("missing-stoffel"))
+        .offchain_coordinator(offchain_server.clone())
         .build()?;
     let start_err = client_io_with_coordinator.start().await.unwrap_err();
     assert!(matches!(
         start_err,
-        stoffel::Error::Unsupported(message) if message.contains("stoffel-run")
+        stoffel::Error::Unsupported(message) if message.contains("stoffel run-node")
     ));
 
     let mismatch = client_io_runtime
@@ -4500,8 +4668,8 @@ def main() -> int64:
         .expected_clients(2)
         .offchain_coordinator(
             OffChainServerConfig::builder()
-                .execution_id(stoffel::ExecutionId::from_bytes([0x5a; 32]))
                 .coordinator("127.0.0.1:19720")
+                .coordinator_cert(&coord_cert)
                 .rpc_bind("127.0.0.1:19721")
                 .identity_files(&party_cert, &party_key)
                 .timestamp(8)
@@ -4515,7 +4683,12 @@ def main() -> int64:
         stoffel::Error::Configuration(message) if message.contains("expected_clients")
     ));
 
-    let follower_without_bootstrap = runtime
+    // A party forms the mesh its coordinator's roster defines, so a server
+    // with peers but no coordinator has no membership to form it from. The
+    // refusal this replaces was about a follower with no bootstrap address;
+    // there is no bootstrap address any more, and `--peers` is what makes a
+    // process a party.
+    let party_without_coordinator = runtime
         .server(1)
         .bind("127.0.0.1:19501")
         .peer(0, "127.0.0.1:19500")
@@ -4523,11 +4696,33 @@ def main() -> int64:
         .peer(3, "127.0.0.1:19503")
         .peer(4, "127.0.0.1:19504")
         .build()?;
-    let start_err = follower_without_bootstrap.start().await.unwrap_err();
-    assert!(matches!(
-        start_err,
-        stoffel::Error::Configuration(message) if message.contains("bootstrap")
-    ));
+    let start_err = party_without_coordinator.start().await.unwrap_err();
+    assert!(
+        matches!(
+            &start_err,
+            stoffel::Error::Configuration(message) if message.contains("off-chain coordinator")
+        ),
+        "{start_err:?}"
+    );
+
+    // And a party is refused a short seed list at build time: each pair is
+    // dialed from one end only, in an order derived from the certificates, so
+    // a missing address can leave an edge undialed from both ends.
+    let party_with_a_short_seed_list = runtime
+        .server(1)
+        .bind("127.0.0.1:19502")
+        .peer(0, "127.0.0.1:19500")
+        .peer(2, "127.0.0.1:19503")
+        .offchain_coordinator(offchain_server.clone())
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &party_with_a_short_seed_list,
+            stoffel::Error::Configuration(message) if message.contains("missing peer address")
+        ),
+        "{party_with_a_short_seed_list:?}"
+    );
 
     let health = HealthStatus::Unhealthy {
         reason: "server has been shut down".to_owned(),
@@ -4551,42 +4746,234 @@ def main() -> int64:
     Ok(())
 }
 
+/// Connecting a client is reaching its *coordinator*, and nothing else. The
+/// node listener below is given to the client as both a `--servers` address and
+/// a node RPC address, and it must still never be dialled: until the
+/// coordinator has served the roster, the client has no certificate to pin
+/// those addresses to, so it has nothing it may safely talk to.
 #[tokio::test]
-async fn client_connect_uses_real_quic_transport() -> stoffel::Result<()> {
-    // The server-side QUIC listener runs before StoffelClient::connect (which
+async fn client_connect_dials_its_coordinator_and_no_node() -> stoffel::Result<()> {
+    // The node-side QUIC listener runs before the connect attempt (which
     // installs the ring provider); under --all-features both rustls providers
     // are compiled in, so rustls cannot auto-select one and panics without an
     // explicit install.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let address: SocketAddr = listener.local_addr()?;
+    let node_address: SocketAddr = listener.local_addr()?;
+    drop(listener);
+    // A port nothing serves: the coordinator is unreachable on purpose, so the
+    // only question this test asks is who the client tried to talk to.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let coordinator_address: SocketAddr = listener.local_addr()?;
     drop(listener);
 
-    let mut server_network = QuicNetworkManager::new();
-    server_network
-        .listen(address)
+    let mut node_network = QuicNetworkManager::new();
+    node_network
+        .listen(node_address)
         .await
         .map_err(stoffel::Error::NetworkConnection)?;
-    let accept_task = tokio::spawn(async move {
-        server_network
-            .accept()
-            .await
-            .map(|_| ())
-            .map_err(stoffel::Error::NetworkConnection)
-    });
+    let mut acceptor = node_network.clone();
+    let accept_task = tokio::spawn(async move { acceptor.accept().await.map(|_| ()) });
 
-    let address = address.to_string();
-    let client = StoffelClient::connect(&[address.as_str()]).await?;
+    let identity = self_signed_certs::client_cert();
+    let coordinator_identity = self_signed_certs::server_cert();
+    let error = StoffelClient::builder()
+        .server(node_address.to_string())
+        .connection_timeout(Duration::from_secs(1))
+        .offchain_io(
+            OffChainClientConfig::builder()
+                .execution_id(ExecutionId::from_bytes([0x61; 32]))
+                .coordinator(
+                    coordinator_address.ip().to_string(),
+                    coordinator_address.port(),
+                )
+                .coordinator_cert_der(coordinator_identity.cert.der().to_vec())
+                .timestamp(1)
+                .node_rpc_addresses([node_address.to_string()])
+                .identity_der(
+                    identity.cert.der().to_vec(),
+                    identity.signing_key.serialize_der(),
+                )
+                .timeout(Duration::from_secs(1))
+                .build()?,
+        )
+        .connect()
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(error, stoffel::Error::Configuration(_)),
+        "the failure must be the unreachable coordinator, not configuration: {error:?}"
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), accept_task)
+            .await
+            .is_err(),
+        "a client must not open a connection to a node before its coordinator served the \
+         roster those nodes are pinned to"
+    );
+    Ok(())
+}
+
+/// Stands up a coordinator on loopback serving `node_roster` under its own
+/// certificate, and returns the port plus the certificate DER a client must pin
+/// to reach it.
+///
+/// Mirrors `local_runner`'s coordinator bring-up: the coordinator is the roster
+/// authority, so the roster is minted here and served from the state the
+/// listener is built with. No execution is registered because connecting a
+/// client reads the roster and nothing else.
+async fn serve_node_roster(
+    node_roster: NodeRoster,
+) -> (
+    u16,
+    Vec<u8>,
+    OffChainCoordinatorServer<HoneyBadgerCoordinatorConnection>,
+) {
+    let certificate = self_signed_certs::server_cert();
+    let cert_der = certificate.cert.der().to_vec();
+    let spki = SpkiDer::from_certificate_der(&cert_der).expect("derive the coordinator pin");
+
+    let reservation = TcpListener::bind("127.0.0.1:0").expect("reserve a coordinator port");
+    let port = reservation
+        .local_addr()
+        .expect("read the reserved coordinator port")
+        .port();
+    drop(reservation);
+
+    let coordinator = OffChainCoordinatorServer::<HoneyBadgerCoordinatorConnection>::start_coord(
+        HoneyBadgerCoordinatorRPCServerSharedBase::new(node_roster, spki),
+        "127.0.0.1",
+        port,
+        cert_der.clone(),
+        certificate.signing_key.serialize_der(),
+        RpcServerLimits::default(),
+    )
+    .await
+    .expect("the coordinator binds its loopback listener");
+
+    (port, cert_der, coordinator)
+}
+
+/// Three distinct node certificates with `t = 1`, which is the smallest roster
+/// `NodeRoster` accepts (`n >= 2t + 1`).
+fn minted_node_roster() -> NodeRoster {
+    let certificates = (0..3)
+        .map(|_| NodeCertificateDer::from_der(self_signed_certs::client_cert().cert.der().to_vec()))
+        .collect();
+    NodeRoster::new(1, certificates).expect("mint a node roster")
+}
+
+/// The success path of a coordinator-mediated connect: against a coordinator
+/// that answers, `connect` reaches `Connected` and keeps the roster it served.
+///
+/// This is the other half of `client_connect_dials_its_coordinator_and_no_node`,
+/// which only pins who a client talks to when the coordinator is unreachable. A
+/// suite in which every `connect` ends in `unwrap_err` cannot tell a working
+/// client from one that never connects, and `pinned_node_count`/`node_roster`
+/// — which `is_connected` now depends on — would be asserted nowhere.
+///
+/// The recomputed §9.B digest is the load-bearing assertion: the client does not
+/// take the coordinator's word for the digest, it recomputes it over the served
+/// certificates (`client_node_roster`), so a roster that passes here is one
+/// whose certificates produce the digest the coordinator published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_connect_opens_a_pinned_coordinator_link() -> stoffel::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let served = minted_node_roster();
+    let served_digest = *served.digest().as_bytes();
+    let (port, coordinator_cert_der, _coordinator) = serve_node_roster(served.clone()).await;
+
+    let identity = self_signed_certs::client_cert();
+    // `--servers` and the node RPC addresses are never dialled by `connect` —
+    // the coordinator is what a client connects to — so these are addresses
+    // nothing serves, which is also what makes a stray node dial observable.
+    let client = StoffelClient::builder()
+        .server("127.0.0.1:19700")
+        .connection_timeout(Duration::from_secs(10))
+        .offchain_io(
+            OffChainClientConfig::builder()
+                .execution_id(ExecutionId::from_bytes([0x71; 32]))
+                .coordinator("127.0.0.1".to_string(), port)
+                .coordinator_cert_der(coordinator_cert_der.clone())
+                .timestamp(1)
+                .node_rpc_addresses(["127.0.0.1:19700".to_string()])
+                .identity_der(
+                    identity.cert.der().to_vec(),
+                    identity.signing_key.serialize_der(),
+                )
+                .timeout(Duration::from_secs(10))
+                .build()?,
+        )
+        .connect()
+        .await?;
+
     assert_eq!(client.state(), ClientState::Connected);
     assert!(client.is_connected());
-    assert!(client.network_manager().is_some());
-    assert!(client.transport_client_id().is_some());
-    assert_eq!(client.summary().server_count, 1);
-    assert!(client.summary().connected);
+    assert_eq!(client.pinned_node_count(), Some(served.n() as usize));
 
-    accept_task
+    let roster = client
+        .node_roster()
+        .expect("a connected client holds the roster its coordinator served");
+    assert_eq!(
+        roster.digest(),
+        served_digest,
+        "the roster the client pinned must be the one the coordinator served, \
+         digest recomputed over the served certificates"
+    );
+    assert_eq!(roster.n(), served.n() as usize);
+    assert_eq!(roster.t(), served.t() as usize);
+
+    let summary = client.summary();
+    assert!(summary.connected);
+    assert_eq!(summary.state, ClientState::Connected);
+    assert_eq!(summary.pinned_node_count, Some(served.n() as usize));
+    assert_eq!(summary.server_count, 1);
+    assert!(summary.has_offchain_io);
+    Ok(())
+}
+
+/// The pin is what makes the roster trustworthy, so a client configured with
+/// the wrong coordinator certificate must not connect at all — it must not fall
+/// back to whatever answered the coordinator's address and pin the nodes that
+/// server names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_connect_refuses_a_coordinator_that_is_not_the_pinned_one() -> stoffel::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let (port, coordinator_cert_der, _coordinator) = serve_node_roster(minted_node_roster()).await;
+    // A well-formed certificate for a key the coordinator does not hold: the
+    // configuration is valid, so the only thing that can refuse this is the pin.
+    let impostor_cert_der = self_signed_certs::server_cert().cert.der().to_vec();
+    assert_ne!(impostor_cert_der, coordinator_cert_der);
+
+    let identity = self_signed_certs::client_cert();
+    let error = StoffelClient::builder()
+        .server("127.0.0.1:19700")
+        .connection_timeout(Duration::from_secs(10))
+        .offchain_io(
+            OffChainClientConfig::builder()
+                .execution_id(ExecutionId::from_bytes([0x72; 32]))
+                .coordinator("127.0.0.1".to_string(), port)
+                .coordinator_cert_der(impostor_cert_der)
+                .timestamp(1)
+                .node_rpc_addresses(["127.0.0.1:19700".to_string()])
+                .identity_der(
+                    identity.cert.der().to_vec(),
+                    identity.signing_key.serialize_der(),
+                )
+                .timeout(Duration::from_secs(10))
+                .build()?,
+        )
+        .connect()
         .await
-        .map_err(|error| stoffel::Error::NetworkConnection(error.to_string()))??;
+        .unwrap_err();
+    assert!(
+        matches!(error, stoffel::Error::Coordinator(_)),
+        "a coordinator that cannot prove the pinned key must be refused by the \
+         pinned link, not by configuration or a timeout: {error:?}"
+    );
     Ok(())
 }
 

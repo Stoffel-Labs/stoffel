@@ -6,8 +6,9 @@ pub use crate::backend::{
     Backend, MpcBackend,
 };
 pub use crate::client::{
-    ClientBuilder, ClientState, ClientSummary, ComputationHandle, ComputationStatus,
-    ComputationSummary, OffChainClientConfig, OffChainClientConfigBuilder, StoffelClient,
+    ClientBuilder, ClientState, ClientSummary, CohortServerIdentity, ComputationHandle,
+    ComputationStatus, ComputationSummary, OffChainClientConfig, OffChainClientConfigBuilder,
+    StoffelClient,
 };
 pub use crate::compiler::CompilationOptions;
 pub use crate::config::{

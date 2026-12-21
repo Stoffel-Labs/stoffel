@@ -1,7 +1,7 @@
 [package]
 name = "stoffel-vm"
 authors = ["Gabriel Arrouye"]
-version = "0.2.0-alpha.1"
+version = "0.2.0"
 edition = "2021"
 description = "Register-based virtual machine runtime and MPC execution engine for Stoffel programs"
 license = "Apache-2.0"
@@ -19,7 +19,7 @@ crate-type = ["rlib", "cdylib"]
 libc = "=0.2.186"
 stoffelmpc-mpc = { package = "stoffelcrypto", version = "=0.1.2", features = ["statistics"] }
 stoffelnet = "=0.1.1"
-stoffel-vm-types = { version = "=0.2.0-alpha.1", path = "../stoffel-vm-types" }
+stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
 alloy = "=1.8.3"
 alloy-primitives = "=1.6.0"
 x509-parser = "=0.18.1"
@@ -61,7 +61,6 @@ thiserror = "=2.0.12"
 blake3 = "=1.8.5"
 heed = "=0.20.5"
 hex = "=0.4.3"
-dirs = "=5.0.1"
 dashmap = "=5.5.3"
 tokio-util = { version = "=0.7.15", features = ["rt"] }
 bitflags = "=2.13.0"
@@ -73,18 +72,27 @@ curve25519-dalek = { version = "=4.1.3", features = ["alloc"] }
 default = []
 hb_itest = []
 avss_itest = []
-nat = []
 statistics = []
 
 [dev-dependencies]
 criterion = { version = "=0.6.0", features = ["html_reports"] }
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 p256 = { version = "=0.13.2", features = ["ecdsa"] }
-stoffellang = { version = "=0.2.0-alpha.1", path = "../stoffel-lang" }
+stoffellang = { version = "=0.2.0", path = "../stoffel-lang" }
 tempfile = "=3.27.0"
 turmoil = "=0.7.1"
 
 [[bench]]
 name = "vm_benchmarks"
 path = "../benches/vm_benchmarks.rs"
+harness = false
+
+# A test that needs two OS processes, not two threads: one preprocessing volume
+# belongs to one standing pool, and across processes that rests on LMDB's own
+# writer lock rather than on anything this crate holds. `harness = false`
+# because the parent re-execs this same binary as its own children, selecting a
+# role from the environment.
+[[test]]
+name = "preproc_volume_two_processes"
+path = "tests/preproc_volume_two_processes.rs"
 harness = false

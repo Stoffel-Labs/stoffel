@@ -1206,6 +1206,7 @@ impl<'a> Planner<'a> {
             | "to_string"
             | "assert"
             | "ClientStore.get_number_clients"
+            | "OptionalClientStore.get_number_clients"
             | "Mpc.has_capability"
             | "MpcOutput.send_to_client"
             | "Share.send_to_client" => AbstractValue::clear(),
@@ -1249,8 +1250,12 @@ impl<'a> Planner<'a> {
             "ClientStore.take_share"
             | "ClientStore.take_share_bool"
             | "ClientStore.sum_shares"
-            | "ClientStore.sum_shares_bool" => AbstractValue::secret(),
-            "ClientStore.take_share_fixed" | "ClientStore.sum_shares_fixed" => AbstractValue {
+            | "ClientStore.sum_shares_bool"
+            | "OptionalClientStore.take_share"
+            | "OptionalClientStore.take_share_bool" => AbstractValue::secret(),
+            "ClientStore.take_share_fixed"
+            | "ClientStore.sum_shares_fixed"
+            | "OptionalClientStore.take_share_fixed" => AbstractValue {
                 frac_bits: Some(DEFAULT_FIXED_POINT_FRACTIONAL_BITS),
                 ..AbstractValue::secret()
             },

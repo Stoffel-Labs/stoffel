@@ -2,12 +2,13 @@ mod mesh;
 mod project;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, ExitCode};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -96,9 +97,29 @@ enum Command {
     /// Check or update the CLI and project dependencies.
     #[command(visible_alias = "upgrade")]
     Update(UpdateArgs),
+    /// Run one MPC party (used by stoffel run --local and by node operators).
+    #[command(disable_help_flag = true)]
+    RunNode(RawArgs),
+    /// Tell an off-chain coordinator what to run: submit or abort an execution.
+    #[command(disable_help_flag = true)]
+    CoordCtl(RawArgs),
     /// Preserve planned and unknown commands for targeted diagnostics.
     #[command(external_subcommand)]
     External(Vec<String>),
+}
+
+/// Raw arguments for `stoffel run-node` and `stoffel coord-ctl`. They are
+/// forwarded untouched to [`stoffel::node::run_node`] and
+/// [`stoffel::node::coord_ctl::run`], which own their parsing, `--help` included.
+#[derive(Debug, Args)]
+struct RawArgs {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        num_args = 0..
+    )]
+    args: Vec<OsString>,
 }
 
 #[derive(Debug, Args)]
@@ -354,7 +375,8 @@ struct RunArgs {
         allow_hyphen_values = true
     )]
     connect_timeout_ms: u64,
-    /// Path to the stoffel-run helper binary. Only used with --local.
+    /// Path to the stoffel binary whose `run-node` subcommand runs each local
+    /// party. Defaults to this stoffel executable. Only used with --local.
     #[arg(long)]
     runner: Option<PathBuf>,
     /// Timeout for local MPC execution, in seconds.
@@ -479,7 +501,8 @@ struct DevArgs {
     /// Load local ClientStore inputs from a .json, .csv, or .txt file.
     #[arg(long = "client-input-file", value_name = "FILE")]
     client_input_files: Vec<PathBuf>,
-    /// Path to the stoffel-run helper binary. Only used with --local.
+    /// Path to the stoffel binary whose `run-node` subcommand runs each local
+    /// party. Defaults to this stoffel executable. Only used with --local.
     #[arg(long)]
     runner: Option<PathBuf>,
     /// Override [mpc].parties from Stoffel.toml for each dev run.
@@ -538,7 +561,8 @@ struct TestArgs {
     /// Print each selected test and its result.
     #[arg(long, short)]
     verbose: bool,
-    /// Path to the stoffel-run helper binary. Only used with --local.
+    /// Path to the stoffel binary whose `run-node` subcommand runs each local
+    /// party. Defaults to this stoffel executable. Only used with --local.
     #[arg(long)]
     runner: Option<PathBuf>,
     /// Catch run-command input mistakes so we can explain the test/run split.
@@ -694,8 +718,18 @@ fn comma_separated_assignment_name(value: &str) -> Option<&str> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    // `run-node` and `coord-ctl` are process entry points: they exit the
+    // process themselves on errors.
     match Cli::parse().command {
+        Command::RunNode(args) => Ok(stoffel::node::run_node(args.args).await),
+        Command::CoordCtl(args) => Ok(stoffel::node::coord_ctl::run(args.args).await),
+        command => dispatch(command).await.map(|()| ExitCode::SUCCESS),
+    }
+}
+
+async fn dispatch(command: Command) -> Result<()> {
+    match command {
         Command::Init(args) => init(args),
         Command::Check(args) => check(args),
         Command::Doc(args) => doc::doc(args),
@@ -710,6 +744,9 @@ async fn main() -> Result<()> {
         Command::Clean(args) => clean(args),
         Command::Update(args) => update(args),
         Command::External(args) => external_command(args),
+        Command::RunNode(_) | Command::CoordCtl(_) => {
+            unreachable!("process entry points are dispatched by main")
+        }
     }
 }
 
@@ -758,6 +795,8 @@ fn closest_cli_command(command: &str) -> Option<&'static str> {
         "upgrade",
         "doc",
         "docs",
+        "run-node",
+        "coord-ctl",
     ];
     COMMANDS
         .iter()
@@ -966,7 +1005,7 @@ async fn run(args: RunArgs) -> Result<()> {
         )
         .await;
     }
-    if let Some(path) = args.runner {
+    if let Some(path) = local_runner_path(args.runner.as_deref()) {
         builder = builder.local_runner_path(path);
     }
     let result = builder
@@ -1024,46 +1063,27 @@ async fn run_network(args: RunArgs, inputs: Vec<InputArg>) -> Result<()> {
         .map(|input| input.value.clone())
         .collect::<Vec<_>>();
 
-    match read_run_network_config(&config_path)? {
-        RunNetworkConfig::OffChain(config) => {
-            let client_id = client_id_from_u64(args.client_id.unwrap_or(config.client_slot))?;
-            let client = runtime
-                .client()
-                .client_id(client_id)
-                .offchain_io(config)
-                .build()
-                .map_err(|error| {
-                    anyhow::anyhow!(clean_repeated_invalid_config_prefix(&error.to_string()))
-                })?;
-            println!("Connected to off-chain MPC coordinator configuration");
-            let result = client.run_function(&args.entry, &inputs).await?;
-            print_values(&result);
-        }
-        RunNetworkConfig::Network(config) => {
-            let summary = config.summary().map_err(|error| {
-                anyhow::anyhow!(clean_repeated_invalid_config_prefix(&error.to_string()))
-            })?;
-            let client_id = client_id_from_u64(args.client_id.unwrap_or(0))?;
-            let client = runtime
-                .client()
-                .client_id(client_id)
-                .network_config(&config)
-                .connection_timeout(Duration::from_millis(args.connect_timeout_ms))
-                .connect()
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!(clean_repeated_invalid_config_prefix(&error.to_string()))
-                })?;
-            let client_summary = client.summary();
-            println!(
-                "Connected to MPC network ({} servers, backend {}, threshold {})",
-                client_summary.server_count, summary.backend, summary.threshold
-            );
-            anyhow::bail!(
-                "network config establishes transport connectivity, but computation submission requires an off-chain client config with coordinator/node RPC and client identity"
-            );
-        }
+    let config = read_run_network_config(&config_path)?;
+    let client_id = client_id_from_u64(args.client_id.unwrap_or(config.client_slot))?;
+    // Connecting is reaching the coordinator and taking the node roster it
+    // serves: that roster is what every later node RPC leg is pinned to, so a
+    // client that cannot reach its coordinator has nothing it may talk to.
+    let client = runtime
+        .client()
+        .client_id(client_id)
+        .offchain_io(config)
+        .connection_timeout(Duration::from_millis(args.connect_timeout_ms))
+        .connect()
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(clean_repeated_invalid_config_prefix(&error.to_string()))
+        })?;
+    match client.pinned_node_count() {
+        Some(nodes) => println!("Connected to the off-chain MPC coordinator ({nodes} nodes)"),
+        None => println!("Connected to the off-chain MPC coordinator"),
     }
+    let result = client.run_function(&args.entry, &inputs).await?;
+    print_values(&result);
     Ok(())
 }
 
@@ -1170,38 +1190,48 @@ fn validate_dev_args(args: &DevArgs) -> Result<()> {
     Ok(())
 }
 
+/// The stoffel binary that local parties run as `<binary> run-node ...`: the
+/// explicit `--runner`, else this very executable (which has `run-node`), so
+/// the CLI never needs binary discovery. `None` only if the OS cannot report
+/// the current executable, in which case the SDK's resolver takes over.
+fn local_runner_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok())
+}
+
 fn validate_runner_path(path: &Path) -> Result<()> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             anyhow::bail!(
-                "--runner path {} does not exist. Pass the built stoffel-run executable path, or remove --runner to use the default local simulator runner.",
+                "--runner path {} does not exist. Pass the path to a built stoffel executable (it runs each party as `stoffel run-node`), or remove --runner to use this stoffel executable.",
                 path.display()
             );
         }
         Err(error) => {
             anyhow::bail!(
-                "could not read --runner path {}: {error}. Pass the built stoffel-run executable path, or remove --runner to use the default local simulator runner.",
+                "could not read --runner path {}: {error}. Pass the path to a built stoffel executable (it runs each party as `stoffel run-node`), or remove --runner to use this stoffel executable.",
                 path.display()
             );
         }
     };
     if metadata.is_dir() {
         anyhow::bail!(
-            "--runner path {} is a directory. Pass the stoffel-run executable file, not its parent directory.",
+            "--runner path {} is a directory. Pass the stoffel executable file, not its parent directory.",
             path.display()
         );
     }
     if !metadata.is_file() {
         anyhow::bail!(
-            "--runner path {} is not a regular executable file. Pass the built stoffel-run executable path.",
+            "--runner path {} is not a regular executable file. Pass the path to a built stoffel executable.",
             path.display()
         );
     }
     #[cfg(unix)]
     if metadata.permissions().mode() & 0o111 == 0 {
         anyhow::bail!(
-            "--runner path {} is not executable. Run `chmod +x {}` or pass the built stoffel-run executable path.",
+            "--runner path {} is not executable. Run `chmod +x {}` or pass the path to a built stoffel executable.",
             path.display(),
             path.display()
         );
@@ -1346,7 +1376,7 @@ fn prepare_dev_run(args: &DevArgs) -> Result<Stoffel> {
         &inputs,
         &client_inputs,
     )?;
-    if let Some(path) = &args.runner {
+    if let Some(path) = local_runner_path(args.runner.as_deref()) {
         builder = builder.local_runner_path(path);
     }
     let runtime = builder
@@ -1366,7 +1396,7 @@ fn prepare_dev_run(args: &DevArgs) -> Result<Stoffel> {
         &inputs,
         &client_inputs,
     )?;
-    if let Some(path) = &args.runner {
+    if let Some(path) = local_runner_path(args.runner.as_deref()) {
         builder = builder.local_runner_path(path);
     }
     Ok(builder)
@@ -1428,7 +1458,7 @@ async fn test(args: TestArgs) -> Result<()> {
         let mut runtime = builder.build()?;
         validate_test_entry_has_no_parameters(runtime.program(), entry, file)?;
         let result = if args.local {
-            if let Some(path) = &args.runner {
+            if let Some(path) = local_runner_path(args.runner.as_deref()) {
                 runtime = runtime.local_runner_path(path);
             }
             runtime.execute_local_function(entry).await
@@ -2273,17 +2303,17 @@ fn validate_disassemble_args(args: &BuildArgs) -> Result<()> {
     Ok(())
 }
 
-enum RunNetworkConfig {
-    OffChain(OffChainClientConfig),
-    Network(NetworkConfig),
-}
-
-fn read_run_network_config(path: &Path) -> Result<RunNetworkConfig> {
+/// `stoffel run --network` takes one shape of configuration: an off-chain
+/// client config. A client reaches its nodes only through the coordinator that
+/// serves it the roster those nodes are pinned to, so a node deployment
+/// descriptor — which names bind addresses and peers but no coordinator and no
+/// client identity — is not a configuration a client can run from.
+fn read_run_network_config(path: &Path) -> Result<OffChainClientConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     if looks_like_project_config(&raw) {
         anyhow::bail!(
-            "--config expects an MPC network/off-chain client config, but {} looks like a Stoffel project config; pass the project path as PATH instead",
+            "--config expects an MPC off-chain client config, but {} looks like a Stoffel project config; pass the project path as PATH instead",
             path.display()
         );
     }
@@ -2291,17 +2321,18 @@ fn read_run_network_config(path: &Path) -> Result<RunNetworkConfig> {
         config.validate().map_err(|error| {
             anyhow::anyhow!(clean_repeated_invalid_config_prefix(&error.to_string()))
         })?;
-        return Ok(RunNetworkConfig::OffChain(config));
+        return Ok(config);
     }
-    NetworkConfig::from_toml_str(&raw)
-        .map(RunNetworkConfig::Network)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "failed to parse {} as off-chain or network config: {}",
-                path.display(),
-                clean_repeated_invalid_config_prefix(&error.to_string())
-            )
-        })
+    if NetworkConfig::from_toml_str(&raw).is_ok() {
+        anyhow::bail!(
+            "{} is a node deployment config. `stoffel run --network --config` takes an off-chain client config: the coordinator's address and certificate, the execution id the coordinator minted, the node RPC addresses and a client identity",
+            path.display()
+        );
+    }
+    Err(anyhow::anyhow!(
+        "failed to parse {} as an off-chain client config",
+        path.display()
+    ))
 }
 
 fn clean_repeated_invalid_config_prefix(error: &str) -> String {

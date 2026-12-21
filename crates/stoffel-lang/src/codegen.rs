@@ -43,10 +43,16 @@ fn infer_single_share_type(node: &AstNode) -> Option<ShareType> {
             {
                 Some(ShareType::SecretField)
             }
-            AstNode::Identifier(name, _) if name == "ClientStore.take_share_fixed" => {
+            AstNode::Identifier(name, _)
+                if name == "ClientStore.take_share_fixed"
+                    || name == "OptionalClientStore.take_share_fixed" =>
+            {
                 Some(ShareType::default_secret_fixed_point())
             }
-            AstNode::Identifier(name, _) if name == "ClientStore.take_share_bool" => {
+            AstNode::Identifier(name, _)
+                if name == "ClientStore.take_share_bool"
+                    || name == "OptionalClientStore.take_share_bool" =>
+            {
                 Some(ShareType::boolean())
             }
             AstNode::Identifier(name, _) if name == "ClientStore.sum_shares_fixed" => {
@@ -58,7 +64,9 @@ fn infer_single_share_type(node: &AstNode) -> Option<ShareType> {
             AstNode::Identifier(name, _) if name == "ClientStore.sum_shares" => {
                 Some(ShareType::default_secret_int())
             }
-            AstNode::Identifier(name, _) if name == "ClientStore.take_share" => {
+            AstNode::Identifier(name, _)
+                if name == "ClientStore.take_share" || name == "OptionalClientStore.take_share" =>
+            {
                 Some(ShareType::default_secret_int())
             }
             AstNode::Identifier(name, _) if name.ends_with("from_clear_fixed") => {
@@ -1836,6 +1844,7 @@ impl CodeGenerator {
             // manifest in `generate_bytecode`; leave it at the default here.
             preprocessing_demand: PreprocessingDemand::default(),
             dynamic_client_inputs: Vec::new(),
+            optional_client_inputs: None,
         }
     }
 

@@ -20,23 +20,58 @@ struct Pending {
 /// Bounded raw-message backlog. Existing sessions always remain processable;
 /// future multiplication sessions wait for the local VM to catch up instead of
 /// hitting upstream admission limits and silently losing reliable messages.
-#[derive(Default)]
+///
+/// The backlog is split into one quota per sender, sized so that every sender
+/// at its quota still fits in the shared limit. A sender that floods the queue
+/// therefore only ever has its own messages refused: it cannot use up the room
+/// another party's messages need, including those for the session the local VM
+/// is running.
 pub struct HoneyBadgerInboundQueue {
     pending: VecDeque<Pending>,
     bytes: usize,
     peers: HashMap<usize, (usize, usize)>,
+    peer_max_messages: usize,
+    peer_max_bytes: usize,
+}
+
+/// Sized for up to four senders, as for `for_parties(4)`.
+impl Default for HoneyBadgerInboundQueue {
+    fn default() -> Self {
+        Self::for_parties(4)
+    }
 }
 
 impl HoneyBadgerInboundQueue {
+    /// A queue for a party in a mesh of `n_parties`, with each sender's quota
+    /// a `1 / n_parties` share of the shared limit (at most a quarter of it).
+    pub fn for_parties(n_parties: usize) -> Self {
+        let shares = n_parties.max(4);
+        Self {
+            pending: VecDeque::new(),
+            bytes: 0,
+            peers: HashMap::new(),
+            peer_max_messages: MAX_PENDING_MESSAGES / shares,
+            peer_max_bytes: MAX_PENDING_BYTES / shares,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
     pub fn push(&mut self, sender: usize, payload: Vec<u8>) -> Result<(), String> {
         let (peer_messages, peer_bytes) = self.peers.get(&sender).copied().unwrap_or_default();
-        if peer_messages >= MAX_PENDING_MESSAGES / 4
-            || payload.len() > (MAX_PENDING_BYTES / 4).saturating_sub(peer_bytes)
-            || self.pending.len() >= MAX_PENDING_MESSAGES
+        if peer_messages >= self.peer_max_messages
+            || payload.len() > self.peer_max_bytes.saturating_sub(peer_bytes)
+        {
+            return Err(format!(
+                "HoneyBadger inbound backlog limit exceeded for sender {sender}"
+            ));
+        }
+        // Unreachable while senders are distinct parties: the quotas sum to at
+        // most the shared limit. Kept so a sender id outside the mesh cannot
+        // grow the queue past it.
+        if self.pending.len() >= MAX_PENDING_MESSAGES
             || payload.len() > MAX_PENDING_BYTES.saturating_sub(self.bytes)
         {
             return Err("HoneyBadger inbound backlog limit exceeded".into());
@@ -231,5 +266,45 @@ mod tests {
         assert_eq!(queue.pop_ready(&node).await, Some((1, future)));
         assert_eq!(queue.bytes, 0);
         assert!(queue.pop_ready(&node).await.is_none());
+    }
+
+    /// Veria #343: four parties of a 17-party mesh flood the queue until it
+    /// refuses them. Another party's message must still be admitted, and so
+    /// must every other sender's full quota.
+    #[test]
+    fn flooding_senders_cannot_use_up_another_senders_room() {
+        let n_parties = 17;
+        let mut queue = HoneyBadgerInboundQueue::for_parties(n_parties);
+        for flooder in 1..=4 {
+            let mut accepted = 0;
+            while queue.push(flooder, vec![0; 64]).is_ok() {
+                accepted += 1;
+            }
+            assert_eq!(accepted, queue.peer_max_messages);
+            assert!(queue
+                .push(flooder, vec![0; 64])
+                .unwrap_err()
+                .contains(&format!("sender {flooder}")));
+        }
+
+        queue
+            .push(0, vec![1])
+            .expect("an honest sender keeps its own room");
+        for sender in 5..n_parties {
+            for _ in 0..queue.peer_max_messages {
+                queue
+                    .push(sender, vec![0; 64])
+                    .expect("every sender fits at its full quota");
+            }
+        }
+    }
+
+    #[test]
+    fn one_sender_is_limited_by_bytes_as_well_as_messages() {
+        let mut queue = HoneyBadgerInboundQueue::for_parties(8);
+        let big = vec![0; queue.peer_max_bytes / 2 + 1];
+        queue.push(3, big.clone()).unwrap();
+        assert!(queue.push(3, big.clone()).is_err());
+        queue.push(4, big).unwrap();
     }
 }

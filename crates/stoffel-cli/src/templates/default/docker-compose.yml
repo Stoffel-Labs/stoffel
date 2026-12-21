@@ -8,9 +8,14 @@ x-node: &node
   volumes:
     - ../deploy/local:/app/deploy/local:ro
   environment: &node-env
-    STOFFEL_AUTH_TOKEN: ${STOFFEL_AUTH_TOKEN:-stoffel-local-example}
     STOFFEL_COORDINATOR_ADDRESS: coordinator:19300
-    STOFFEL_RUN_BIN: /usr/local/bin/stoffel-run
+    STOFFEL_RUN_BIN: /usr/local/bin/stoffel
+    # The development identities are self-signed. A deployment whose certificates come from
+    # a CA uses `cohort_ca_root` in src/server.rs instead.
+    STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
+    # Every party's mesh address, in party order. Only addresses: which keys the
+    # nodes accept comes from the coordinator's roster.
+    STOFFEL_PEER_ADDRESSES: node-0:19200,node-1:19202,node-2:19204,node-3:19206,node-4:19208
   healthcheck:
     test: ["CMD-SHELL", "nc -z 127.0.0.1 $${STOFFEL_RPC_BIND_ADDRESS##*:}"]
     interval: 2s
@@ -27,7 +32,8 @@ services:
     environment:
       STOFFEL_COORDINATOR_BIND: 0.0.0.0
     volumes:
-      - ../deploy/local:/app/deploy/local:ro
+      # Writable: the coordinator publishes the execution identity it mints here.
+      - ../deploy/local:/app/deploy/local
     ports:
       - "19300:19300"
     healthcheck:
@@ -45,10 +51,8 @@ services:
     environment:
       <<: *node-env
       # Each node binds its MPC listener to its own service address, resolved
-      # at startup, because the bootnode hands that address to the other
-      # parties. Binding 0.0.0.0 would make every peer dial itself. node-0
-      # serves the bootnode on this port and its party mesh on the bind port
-      # + 1000 (20200).
+      # at startup, because it tells the other parties that address. Binding
+      # 0.0.0.0 would make every peer dial itself.
       STOFFEL_BIND_ADDRESS: node-0:19200
       STOFFEL_RPC_BIND_ADDRESS: 0.0.0.0:19400
     ports:
@@ -59,17 +63,10 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
-      node-0:
-        # Peers only need node-0's container to exist (so node-0:19200
-        # resolves) and its bootnode process listening. node-0's healthcheck
-        # probes its RPC port, which cannot come up until every party has
-        # joined the session, so a service_healthy gate here deadlocks startup.
-        condition: service_started
     environment:
       <<: *node-env
       STOFFEL_BIND_ADDRESS: node-1:19202
       STOFFEL_RPC_BIND_ADDRESS: 0.0.0.0:19401
-      STOFFEL_BOOTSTRAP_ADDRESS: node-0:19200
     ports:
       - "19401:19401"
 
@@ -79,17 +76,10 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
-      node-0:
-        # Peers only need node-0's container to exist (so node-0:19200
-        # resolves) and its bootnode process listening. node-0's healthcheck
-        # probes its RPC port, which cannot come up until every party has
-        # joined the session, so a service_healthy gate here deadlocks startup.
-        condition: service_started
     environment:
       <<: *node-env
       STOFFEL_BIND_ADDRESS: node-2:19204
       STOFFEL_RPC_BIND_ADDRESS: 0.0.0.0:19402
-      STOFFEL_BOOTSTRAP_ADDRESS: node-0:19200
     ports:
       - "19402:19402"
 
@@ -99,17 +89,10 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
-      node-0:
-        # Peers only need node-0's container to exist (so node-0:19200
-        # resolves) and its bootnode process listening. node-0's healthcheck
-        # probes its RPC port, which cannot come up until every party has
-        # joined the session, so a service_healthy gate here deadlocks startup.
-        condition: service_started
     environment:
       <<: *node-env
       STOFFEL_BIND_ADDRESS: node-3:19206
       STOFFEL_RPC_BIND_ADDRESS: 0.0.0.0:19403
-      STOFFEL_BOOTSTRAP_ADDRESS: node-0:19200
     ports:
       - "19403:19403"
 
@@ -119,17 +102,10 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
-      node-0:
-        # Peers only need node-0's container to exist (so node-0:19200
-        # resolves) and its bootnode process listening. node-0's healthcheck
-        # probes its RPC port, which cannot come up until every party has
-        # joined the session, so a service_healthy gate here deadlocks startup.
-        condition: service_started
     environment:
       <<: *node-env
       STOFFEL_BIND_ADDRESS: node-4:19208
       STOFFEL_RPC_BIND_ADDRESS: 0.0.0.0:19404
-      STOFFEL_BOOTSTRAP_ADDRESS: node-0:19200
     ports:
       - "19404:19404"
 

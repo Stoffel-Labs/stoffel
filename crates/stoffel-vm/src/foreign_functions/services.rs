@@ -285,6 +285,17 @@ pub(crate) trait ForeignMpcServices {
 
     fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId>;
 
+    fn optional_client_count(&self) -> usize;
+
+    fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId>;
+
+    fn load_optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        share_type: ShareType,
+    ) -> VmResult<Value>;
+
     fn load_client_share(
         &self,
         client_id: ClientId,
@@ -453,6 +464,23 @@ impl ForeignMpcServices for VMState {
 
     fn client_id_at_index(&self, index: ClientInputIndex) -> Option<ClientId> {
         VMState::client_id_at_index(self, index)
+    }
+
+    fn optional_client_count(&self) -> usize {
+        VMState::optional_client_count(self)
+    }
+
+    fn optional_client_id(&self, index: ClientInputIndex) -> Option<ClientId> {
+        VMState::optional_client_id(self, index)
+    }
+
+    fn load_optional_client_share_as(
+        &self,
+        client_index: ClientInputIndex,
+        share_index: ClientShareIndex,
+        share_type: ShareType,
+    ) -> VmResult<Value> {
+        VMState::load_optional_client_share_as(self, client_index, share_index, share_type)
     }
 
     fn load_client_share(

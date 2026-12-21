@@ -239,10 +239,11 @@ STOFFEL_PROGRAM_NAME=mpc_runtime_info.stflb \
 ```
 
 Docker examples default to git build contexts for the coordinator and
-networking repos:
+networking repos. A coordinator context must be at version 0.3.0, which the
+workspace requires:
 
 ```sh
-STOFFEL_COORDINATOR_CONTEXT='https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#21c89ea32e4852d7dcae2904e45897d7a9339af3'
+STOFFEL_COORDINATOR_CONTEXT='https://github.com/Stoffel-Labs/stoffel-mpc-coordinator.git#87235affe0db7395879cc2f4a05a778d359ccef2'
 STOFFEL_NETWORK_CONTEXT='https://github.com/Stoffel-Labs/stoffel-networking.git#v0.1.1'
 ```
 
