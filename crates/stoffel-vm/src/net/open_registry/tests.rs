@@ -4,7 +4,8 @@ use std::time::Duration;
 use stoffel_vm_types::core_types::ClearShareValue;
 
 use super::consensus::{
-    MAX_ORPHAN_ECHO_KEYS_PER_SENDER, MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER,
+    MAX_ORPHAN_ECHO_KEYS_PER_SENDER, MAX_PENDING_RBC_CANDIDATES,
+    MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER,
 };
 use super::instance::MAX_PENDING_BATCH_ENTRIES_PER_SENDER;
 use super::wire::{
@@ -522,49 +523,47 @@ fn rbc_owner(
     registry.rbc.lock().candidate_owners.get(&key).copied()
 }
 
-/// Leaves `relay` holding a candidate that a VAL vouches for but that stays charged to the
-/// relay, because broadcaster 9's window is already full. That slot can be neither
-/// reassigned nor evicted, so the relay's next new payload finds no room.
-fn pin_rbc_relay_slot(registry: &InstanceRegistry, relay: usize) {
-    for session_id in 0..MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64 {
+/// Fills the registry's aggregate candidate budget with valid VALs from broadcasters
+/// 100.., each within its own window, so the next new payload finds no room anywhere.
+fn fill_rbc_aggregate_budget(registry: &InstanceRegistry) {
+    let window = MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER;
+    for index in 0..MAX_PENDING_RBC_CANDIDATES {
+        let (broadcaster, session_id) = (100 + index / window, (index % window) as u64);
         registry
-            .insert_rbc_broadcast(session_id, 9, vec![session_id as u8])
+            .insert_rbc_broadcast(session_id, broadcaster, vec![index as u8, 0xfe])
             .unwrap();
     }
-    let session_id = MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64;
-    let payload = b"pinned".to_vec();
-    let digest = rbc_digest(&payload);
-    registry
-        .insert_rbc_relay(false, session_id, 9, relay, digest, Some(payload.clone()))
-        .unwrap();
-    registry
-        .insert_rbc_broadcast(session_id, 9, payload)
-        .unwrap();
-    assert_eq!(
-        rbc_owner(registry, (session_id, 9, digest)),
-        Some(RbcCandidateOwner::Relay(relay))
-    );
+}
+
+/// Frees one candidate of the aggregate budget, as delivering a broadcast does.
+fn release_one_rbc_candidate(registry: &InstanceRegistry) {
+    let mut state = registry.rbc.lock();
+    let key = *state.candidates.keys().find(|key| key.1 >= 100).unwrap();
+    state.candidates.remove(&key);
+    state.candidate_owners.remove(&key);
 }
 
 #[test]
 fn rbc_relay_quota_is_isolated_by_authenticated_sender() {
     let router = OpenMessageRouter::new();
     let registry = router.register_instance(21036);
-    pin_rbc_relay_slot(&registry, 1);
-
-    let rejected_payload = b"second-relayed-candidate".to_vec();
-    let error = registry
-        .insert_rbc_relay(
-            false,
-            0,
-            0,
-            1,
-            rbc_digest(&rejected_payload),
-            Some(rejected_payload),
-        )
-        .expect_err("one relay must not retain unlimited RBC candidates");
-    assert!(error.starts_with("RBC capacity:"), "{error}");
-    assert!(error.contains("relay 1 candidate quota"), "{error}");
+    for session_id in 0..4u64 {
+        let payload = format!("relayed-candidate-{session_id}").into_bytes();
+        registry
+            .insert_rbc_relay(false, session_id, 0, 1, rbc_digest(&payload), Some(payload))
+            .unwrap();
+    }
+    let relay_retained = registry
+        .rbc
+        .lock()
+        .candidate_owners
+        .values()
+        .filter(|owner| **owner == RbcCandidateOwner::Relay(1))
+        .count();
+    assert_eq!(
+        relay_retained, 1,
+        "one relay must not retain unlimited RBC candidates: each new one replaces its last"
+    );
 
     let honest_payload = b"honest-candidate".to_vec();
     registry
@@ -631,7 +630,10 @@ fn rbc_broadcaster_window_admits_back_to_back_broadcasts() {
         )
         .expect_err("the pending window must stay bounded");
     assert!(error.starts_with("RBC capacity:"), "{error}");
-    assert!(error.contains("broadcaster 1 pending window"), "{error}");
+    assert!(
+        error.contains("beyond this party's receive window"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -744,7 +746,7 @@ fn rbc_val_moves_the_charge_from_relay_to_broadcaster() {
 fn rbc_echo_vote_is_kept_when_its_payload_has_no_room() {
     let router = OpenMessageRouter::new();
     let registry = router.register_instance(21049);
-    pin_rbc_relay_slot(&registry, 3);
+    fill_rbc_aggregate_budget(&registry);
 
     let payload = b"b-broadcast".to_vec();
     let key = (0, 1, rbc_digest(&payload));
@@ -755,6 +757,7 @@ fn rbc_echo_vote_is_kept_when_its_payload_has_no_room() {
     assert!(error.contains("ECHO vote kept"), "{error}");
     assert!(!registry.rbc.lock().candidates.contains_key(&key));
 
+    release_one_rbc_candidate(&registry);
     registry.insert_rbc_broadcast(0, 1, payload).unwrap();
     let state = registry.rbc.lock();
     assert!(state.candidates.contains_key(&key));
@@ -768,7 +771,7 @@ fn rbc_echo_vote_is_kept_when_its_payload_has_no_room() {
 fn rbc_orphan_echo_votes_are_bounded_per_sender() {
     let router = OpenMessageRouter::new();
     let registry = router.register_instance(21050);
-    pin_rbc_relay_slot(&registry, 3);
+    fill_rbc_aggregate_budget(&registry);
 
     for session_id in 0..MAX_ORPHAN_ECHO_KEYS_PER_SENDER as u64 {
         let payload = vec![session_id as u8];
@@ -808,13 +811,27 @@ fn matching_broadcast_does_not_release_the_relay_candidate_quota() {
         );
     }
 
-    // With party 2's window full, the next takeover does not happen: the relay stays
-    // charged, and its following relay finds no room.
-    let key = relay_then_broadcast(MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64).unwrap();
-    assert_eq!(rbc_owner(&registry, key), Some(RbcCandidateOwner::Relay(1)));
-    let error = relay_then_broadcast(MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64 + 1)
-        .expect_err("a matching broadcast must not free the relay's candidate quota");
-    assert!(error.starts_with("RBC capacity:"), "{error}");
+    // Past party 2's window the broadcast is refused, so it neither takes over the
+    // relay's candidate nor vouches for it: the relay stays charged, and its next relay
+    // only replaces that candidate (VERIA-347: a refused VAL must not pin the relay slot).
+    for session_id in
+        [0, 1].map(|offset| MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64 + offset)
+    {
+        let error = relay_then_broadcast(session_id)
+            .expect_err("a broadcast past the receive window must be refused");
+        assert!(
+            error.contains("beyond this party's receive window"),
+            "{error}"
+        );
+        let relayed = registry
+            .rbc
+            .lock()
+            .candidate_owners
+            .iter()
+            .filter(|(key, owner)| **owner == RbcCandidateOwner::Relay(1) && key.0 == session_id)
+            .count();
+        assert_eq!(relayed, 1);
+    }
     assert_eq!(
         registry.rbc.lock().candidates.len(),
         MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER + 1
@@ -1677,4 +1694,72 @@ fn rbc_selective_earlier_val_holds_every_honest_receiver_back_alike() {
         let second = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
         assert_eq!(second, Some((1, b"second".to_vec())));
     }
+}
+
+/// VERIA-347: a Byzantine broadcaster withholds session 0 from the victim,
+/// sends it its later sessions to fill its pending window, and pins the honest
+/// relays' slots with payloads of still later sessions whose VALs it then sends
+/// too. The victim must still retain session 0's payload and deliver it once
+/// the honest parties do.
+#[test]
+fn future_sessions_cannot_keep_a_receiver_from_retaining_the_next_one() {
+    let router = OpenMessageRouter::new();
+    let victim = router.register_instance(21060);
+    let (byzantine, honest_relays) = (3, [1usize, 2]);
+    // The victim is party 0 of 4 (t = 1).
+    assert_eq!(
+        victim
+            .rbc_progress(0, Some(byzantine), 4, 1)
+            .unwrap()
+            .delivery,
+        None
+    );
+
+    // Sessions 1..=8: the victim's whole window for this broadcaster.
+    for session_id in 1..=8u64 {
+        let _ = victim.insert_rbc_broadcast(session_id, byzantine, vec![session_id as u8]);
+    }
+    // The honest relays echo payloads of sessions 9 and 10, which the
+    // broadcaster then also sends the victim.
+    for (relay, session_id) in honest_relays.into_iter().zip([9u64, 10]) {
+        let payload = vec![session_id as u8];
+        let _ = victim.insert_rbc_relay(
+            false,
+            session_id,
+            byzantine,
+            relay,
+            rbc_digest(&payload),
+            Some(payload.clone()),
+        );
+        let _ = victim.insert_rbc_broadcast(session_id, byzantine, payload);
+    }
+
+    // Session 0, which the honest parties deliver: the honest relays echo its
+    // payload and every party sends READY.
+    let first = b"session zero".to_vec();
+    let digest = rbc_digest(&first);
+    for relay in honest_relays {
+        let _ = victim.insert_rbc_relay(false, 0, byzantine, relay, digest, Some(first.clone()));
+    }
+    for sender in [1, 2, 3] {
+        victim
+            .insert_rbc_relay(true, 0, byzantine, sender, digest, None)
+            .unwrap();
+    }
+
+    let mut delivered = None;
+    for _ in 0..4 {
+        delivered = victim
+            .rbc_progress(0, Some(byzantine), 4, 1)
+            .unwrap()
+            .delivery;
+        if delivered.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        delivered,
+        Some((byzantine, first)),
+        "the victim must retain and deliver session 0 despite the broadcaster's later sessions"
+    );
 }

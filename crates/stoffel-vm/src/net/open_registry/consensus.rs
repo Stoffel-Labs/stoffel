@@ -12,7 +12,7 @@ const MAX_PENDING_RBC_CANDIDATES_PER_RELAY: usize = 1;
 const MAX_PENDING_RBC_PAYLOAD_BYTES_PER_RELAY: usize = MAX_RBC_PAYLOAD_LEN;
 /// Each authenticated party can hold at most one window plus one relay slot, so the
 /// aggregate limits below only bind once 9 * n exceeds them (n > 28).
-const MAX_PENDING_RBC_CANDIDATES: usize = 256;
+pub(super) const MAX_PENDING_RBC_CANDIDATES: usize = 256;
 const MAX_PENDING_RBC_PAYLOAD_BYTES: usize = 64 * MAX_WIRE_MESSAGE_LEN;
 const MAX_ORPHAN_READY_KEYS_PER_SENDER: usize = 16;
 pub(super) const MAX_ORPHAN_ECHO_KEYS_PER_SENDER: usize = 16;
@@ -76,6 +76,23 @@ fn owner_usage(
         .ok_or_else(|| "RBC retained payload byte count overflowed".to_string())
 }
 
+/// Candidate count and retained bytes charged to `owner`, ignoring every key in `except`.
+fn owner_usage_excluding(
+    registry: &RbcState,
+    owner: RbcCandidateOwner,
+    except: &[CandidateKey],
+) -> Result<(usize, usize), String> {
+    registry
+        .candidate_owners
+        .iter()
+        .filter(|(key, candidate_owner)| **candidate_owner == owner && !except.contains(key))
+        .try_fold((0usize, 0usize), |(count, bytes), (key, _)| {
+            let len = registry.candidates.get(key).map_or(0, Vec::len);
+            Some((count + 1, bytes.checked_add(len)?))
+        })
+        .ok_or_else(|| "RBC retained payload byte count overflowed".to_string())
+}
+
 /// A relay candidate that no VAL vouches for: either no VAL arrived for its session, or
 /// the VAL named a different digest. Evicting it never loses an honest broadcaster's
 /// payload, because that broadcaster's VAL re-supplies it.
@@ -89,6 +106,48 @@ fn evictable_relay_candidate(registry: &RbcState, relay: usize) -> Option<Candid
         })
         .map(|(key, _)| *key)
         .min()
+}
+
+/// A candidate charged to `broadcaster`'s own window that no VAL vouches for: a payload
+/// the broadcaster echoed itself under a digest its VAL did not name, or for a session
+/// whose VAL this party refused. Evicting it never loses a payload an honest party needs,
+/// because the VAL and the honest relays re-supply that. Of several, the one for the
+/// latest session goes first.
+fn evictable_broadcaster_candidate(
+    registry: &RbcState,
+    broadcaster: usize,
+    except: Option<&CandidateKey>,
+) -> Option<CandidateKey> {
+    registry
+        .candidate_owners
+        .iter()
+        .filter(|(key, owner)| {
+            **owner == RbcCandidateOwner::Broadcaster(broadcaster)
+                && Some(*key) != except
+                && registry.messages.get(&(key.0, key.1)) != Some(&key.2)
+        })
+        .map(|(key, _)| *key)
+        .max()
+}
+
+/// The first of `broadcaster`'s sessions that a local receiver has yet to deliver.
+///
+/// Sessions are delivered strictly in sequence, so a receiver only needs the payloads of
+/// the next [`MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER`] sessions from this point.
+fn receive_window_start(registry: &RbcState, broadcaster: usize) -> u64 {
+    registry
+        .receivers
+        .iter()
+        .filter(|receiver| **receiver != broadcaster)
+        .map(|receiver| {
+            registry
+                .next_deliveries
+                .get(&(*receiver, broadcaster))
+                .copied()
+                .unwrap_or(0)
+        })
+        .min()
+        .unwrap_or(0)
 }
 
 fn reclaim_delivered_rbc_state(registry: &mut RbcState) {
@@ -155,10 +214,11 @@ fn admit_rbc_candidate(
     }
     let (max_count, max_bytes) = owner_limits(owner);
     let evict = match owner {
-        RbcCandidateOwner::Relay(relay) if owner_usage(registry, owner, None)?.0 >= max_count => {
-            evictable_relay_candidate(registry, relay)
+        _ if owner_usage(registry, owner, None)?.0 < max_count => None,
+        RbcCandidateOwner::Relay(relay) => evictable_relay_candidate(registry, relay),
+        RbcCandidateOwner::Broadcaster(broadcaster) => {
+            evictable_broadcaster_candidate(registry, broadcaster, None)
         }
-        _ => None,
     };
     let evicted_len = evict
         .as_ref()
@@ -233,14 +293,33 @@ fn accept_broadcaster_payload(
 ) -> Result<(), String> {
     let owner = RbcCandidateOwner::Broadcaster(key.1);
     if registry.candidates.contains_key(&key) {
-        // A relay supplied this payload first. Move the charge to the broadcaster when its
-        // window has room, which frees the relay's slot; otherwise the relay keeps it.
+        // A relay supplied this payload first. Move the charge to the broadcaster, which
+        // frees the relay's slot. Without room in the window the VAL is refused rather
+        // than recorded: a recorded VAL would make the relay's copy unevictable, pinning
+        // the relay's only slot (VERIA-347).
         if registry.candidate_owners.get(&key) != Some(&owner) {
             let (max_count, max_bytes) = owner_limits(owner);
-            let (count, bytes) = owner_usage(registry, owner, Some(&key))?;
-            if count < max_count && bytes.saturating_add(message.len()) <= max_bytes {
-                registry.candidate_owners.insert(key, owner);
+            let fits = |registry: &RbcState, evict: Option<&CandidateKey>| {
+                let mut except = vec![key];
+                except.extend(evict.copied());
+                owner_usage_excluding(registry, owner, &except).map(|(count, bytes)| {
+                    count < max_count && bytes.saturating_add(message.len()) <= max_bytes
+                })
+            };
+            if !fits(registry, None)? {
+                let evict = evictable_broadcaster_candidate(registry, key.1, Some(&key));
+                if evict.is_none() || !fits(registry, evict.as_ref())? {
+                    return Err(capacity_error(format!(
+                        "{} is full (max {max_count})",
+                        owner_label(owner)
+                    )));
+                }
+                if let Some(evicted) = evict {
+                    registry.candidates.remove(&evicted);
+                    registry.candidate_owners.remove(&evicted);
+                }
             }
+            registry.candidate_owners.insert(key, owner);
         }
         return Ok(());
     }
@@ -275,6 +354,17 @@ impl InstanceRegistry {
             ));
         }
 
+        // Only the next sessions this party still has to deliver from the broadcaster
+        // take a place in its window. Otherwise a broadcaster could fill the window with
+        // later sessions and leave no room for the one every receiver must deliver first.
+        let window_start = receive_window_start(&registry, party_id);
+        let window_end =
+            window_start.saturating_add(MAX_PENDING_RBC_CANDIDATES_PER_BROADCASTER as u64);
+        if session_id >= window_end {
+            return Err(capacity_error(format!(
+                "RBC session {session_id} from party {party_id} is beyond this party's receive window (sessions {window_start}..{window_end})"
+            )));
+        }
         accept_broadcaster_payload(&mut registry, (session_id, party_id, digest), message)?;
         registry.messages.insert((session_id, party_id), digest);
         drop(registry);
