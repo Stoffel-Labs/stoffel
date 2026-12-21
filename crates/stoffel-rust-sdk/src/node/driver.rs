@@ -5247,7 +5247,8 @@ where
     spawn_execution_task(execution_tasks, async move {
         let _ = processor_ready_tx.send(());
         let mut pending_opens = OpenRetryBudget::default();
-        let mut inbound = stoffel_vm::net::mpc::honeybadger::HoneyBadgerInboundQueue::default();
+        let mut inbound =
+            stoffel_vm::net::mpc::honeybadger::HoneyBadgerInboundQueue::for_parties(n);
         let mut retry = tokio::time::interval(Duration::from_millis(2));
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
