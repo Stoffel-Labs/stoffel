@@ -39,6 +39,9 @@ x-common-env: &common-env
   STOFFEL_THRESHOLD: "1"
   STOFFEL_ENTRY: main
   STOFFEL_COORD_ADDR: "coordinator.stoffel-coord.local:31415"
+  STOFFEL_COORD_CERT: /app/ids/server_cert.crt
+  # Development fixture: its private key is in this repository.
+  STOFFEL_ALLOW_FIXTURE_COORD_CERT: "true"
   STOFFEL_ALLOW_SELF_SIGNED_COHORT: "true"
   STOFFEL_PROGRAM: "${STOFFEL_PROGRAM:-/app/programs/mpc_aes128_circuit.stflb}"
   STOFFEL_MPC_BACKEND: ${STOFFEL_MPC_BACKEND:-honeybadger}

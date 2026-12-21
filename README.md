@@ -626,6 +626,11 @@ defaults to accepting self-signed certificates. `stoffel run-node`, `stoffel coo
 `STOFFEL_COHORT_CA_ROOT` and `STOFFEL_ALLOW_SELF_SIGNED_COHORT`; the SDK's `OffChainClientConfig`
 and `OffChainServerConfig` have matching builder methods.
 
+The container pins the coordinator named by `STOFFEL_COORD_CERT`, which is required. The image's
+bundled `/app/ids/server_cert.crt` is a development fixture whose private key is in this repository,
+so `docker/entrypoint.sh` refuses it unless `STOFFEL_ALLOW_FIXTURE_COORD_CERT=true` is set; outside
+local development, give the coordinator its own identity.
+
 With `--cohort-ca-root`, address the coordinator and nodes (`--off-chain-coord`, `--servers`) by
 DNS name, for example `--servers party-0.cohort.example:16180,...`. IP addresses are accepted only
 together with self-signed certificates, because cohort certificates name their servers by DNS

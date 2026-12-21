@@ -39,6 +39,9 @@ x-party-common: &party-common
     STOFFEL_MPC_BACKEND: honeybadger
     STOFFEL_MPC_CURVE: bls12-381
     STOFFEL_COORD_ADDR: ${STOFFEL_COORD_NET_PREFIX:-172.32.0}.5:31415
+    STOFFEL_COORD_CERT: /app/ids/server_cert.crt
+    # Development fixture: its private key is in this repository.
+    STOFFEL_ALLOW_FIXTURE_COORD_CERT: "true"
     STOFFEL_EXPECTED_CLIENTS: /app/ids/clients/cert0.crt,/app/ids/clients/cert1.crt
     STOFFEL_CLIENT_INPUT_COUNT: ${STOFFEL_CLIENT_INPUT_COUNT:-1}
     RUST_LOG: ${RUST_LOG:-info}
@@ -66,6 +69,9 @@ x-client-common: &client-common
     # not exist until it has been asked to mint one.
     STOFFEL_EXECUTION_ID: "${STOFFEL_EXECUTION_ID:-}"
     STOFFEL_COORD_ADDR: ${STOFFEL_COORD_NET_PREFIX:-172.32.0}.5:31415
+    STOFFEL_COORD_CERT: /app/ids/server_cert.crt
+    # Development fixture: its private key is in this repository.
+    STOFFEL_ALLOW_FIXTURE_COORD_CERT: "true"
     STOFFEL_OUTPUTS: ${STOFFEL_OUTPUTS:-1}
     STOFFEL_OUTPUT_FIXED_POINT_FRACTIONAL_BITS: ${STOFFEL_OUTPUT_FIXED_POINT_FRACTIONAL_BITS:-}
     STOFFEL_CLIENT_DELAY: ${STOFFEL_CLIENT_DELAY:-20}

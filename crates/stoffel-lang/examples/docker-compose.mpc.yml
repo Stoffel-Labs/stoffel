@@ -36,6 +36,8 @@ x-party-common: &party-common
     STOFFEL_MPC_CURVE: ${STOFFEL_MPC_CURVE:-bls12-381}
     STOFFEL_LOCAL_STORE: /app/local-store/party-${STOFFEL_PARTY_ID:-0}.redb
     STOFFEL_COORD_ADDR: 172.29.0.5:31415
+    # Development fixture: its private key is in this repository.
+    STOFFEL_ALLOW_FIXTURE_COORD_CERT: "true"
     STOFFEL_COORD_CERT: /app/ids/server_cert.crt
     RUST_LOG: ${RUST_LOG:-info}
     RUST_BACKTRACE: "1"

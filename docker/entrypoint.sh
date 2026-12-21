@@ -13,7 +13,37 @@ set -e
 # identity the coordinator minted and passes it on. Every client is a
 # coordinator client — the coordinator is what tells it which nodes exist and
 # which certificates they must prove — so STOFFEL_COORD_ADDR is required.
+# The coordinator a party or client pins. There is no default: the image bundles
+# /app/ids/server_cert.crt only as a development fixture, and its private key is
+# in the source repository, so anyone can present it. Pinning it outside local
+# development would let whoever diverts the coordinator connection serve the
+# roster that decides which peers this party accepts.
+BUNDLED_FIXTURE_COORD_CERT=/app/ids/server_cert.crt
+
+validate_coord_cert() {
+    if [ -z "${STOFFEL_COORD_CERT:-}" ]; then
+        echo "ERROR: STOFFEL_COORD_CERT is required: the certificate of the coordinator"
+        echo "       this ${STOFFEL_ROLE:-party} trusts. The image no longer falls back to the bundled"
+        echo "       ${BUNDLED_FIXTURE_COORD_CERT}, whose private key is public."
+        exit 2
+    fi
+    if [ ! -r "${STOFFEL_COORD_CERT}" ]; then
+        echo "ERROR: STOFFEL_COORD_CERT=${STOFFEL_COORD_CERT} is not a readable file."
+        exit 2
+    fi
+    if [ -r "${BUNDLED_FIXTURE_COORD_CERT}" ] \
+        && cmp -s "${STOFFEL_COORD_CERT}" "${BUNDLED_FIXTURE_COORD_CERT}" \
+        && [ "${STOFFEL_ALLOW_FIXTURE_COORD_CERT:-}" != "true" ]; then
+        echo "ERROR: STOFFEL_COORD_CERT is the bundled development fixture. Its private key"
+        echo "       is in the source repository, so anyone can impersonate that coordinator."
+        echo "       Provision the coordinator its own identity, or set"
+        echo "       STOFFEL_ALLOW_FIXTURE_COORD_CERT=true for local development only."
+        exit 2
+    fi
+}
+
 validate_env() {
+    validate_coord_cert
     if [ "${STOFFEL_ROLE:-}" = "client" ]; then
         if [ -z "${STOFFEL_COORD_ADDR:-}" ]; then
             echo "ERROR: STOFFEL_COORD_ADDR is required for a client. A client is given its"
@@ -197,7 +227,7 @@ build_command() {
             cmd="${cmd} --output-fixed-point-fractional-bits ${STOFFEL_OUTPUT_FIXED_POINT_FRACTIONAL_BITS}"
         fi
         cmd="${cmd} --off-chain-coord ${STOFFEL_COORD_ADDR}"
-        cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}$(cohort_trust_args)"
+        cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT}$(cohort_trust_args)"
         cmd="${cmd} --execution-id ${STOFFEL_EXECUTION_ID}"
         cmd="${cmd} --cert ${STOFFEL_CERT}"
         cmd="${cmd} --key ${STOFFEL_KEY}"
@@ -235,7 +265,7 @@ build_command() {
     fi
 
     cmd="${cmd} --off-chain-coord ${STOFFEL_COORD_ADDR}"
-    cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT:-/app/ids/server_cert.crt}$(cohort_trust_args)"
+    cmd="${cmd} --coord-cert ${STOFFEL_COORD_CERT}$(cohort_trust_args)"
     cmd="${cmd} --cert ${STOFFEL_CERT}"
     cmd="${cmd} --key ${STOFFEL_KEY}"
 

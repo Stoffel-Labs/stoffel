@@ -31,6 +31,7 @@ All notable changes to the Stoffel crates are tracked here.
 - The `stoffel-run` and `stoffel-coord-ctl` binaries are now subcommands of the `stoffel` CLI: `stoffel run-node` (one MPC party, client, or local run; same flags) and `stoffel coord-ctl` (submit or abort an execution). The Docker images ship one `/app/stoffel` binary.
 - The `stoffel-vm-runner` crate is merged into `stoffel-rust-sdk` as `stoffel::node` (`LocalCoordinatorRunner`, the execution stream, returned shares, and the node driver) and is no longer published. `STOFFEL_RUN_BIN` keeps its name and now names a `stoffel` binary; `stoffel run --local`, `dev` and `test --local` run their parties from the `stoffel` executable itself.
 - `install.sh` installs only `stoffel`; `--runner-only` and `--component` are gone, and the `stoffel-run-v*` and `stoffel-vm-runner` release workflows are deleted.
+- The Docker image no longer falls back to its bundled coordinator certificate: `docker/entrypoint.sh` requires `STOFFEL_COORD_CERT` for parties and clients, and refuses the bundled `/app/ids/server_cert.crt`, whose private key is in this repository, unless `STOFFEL_ALLOW_FIXTURE_COORD_CERT=true` marks a local development setup. The repository's compose files set both.
 
 #### Fixed
 
