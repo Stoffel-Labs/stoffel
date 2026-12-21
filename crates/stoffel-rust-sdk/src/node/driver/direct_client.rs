@@ -53,6 +53,11 @@ pub(super) struct DirectClientArgs {
 const DIRECT_DIAL_PATIENCE: Duration = Duration::from_secs(300);
 /// How often a hello is repeated until the party answers it.
 const DIRECT_HELLO_RETRY: Duration = Duration::from_secs(2);
+/// How many messages, and payload bytes, one party may have deferred while the client waits for
+/// the parties' slot and instance answers. An honest party sends only a few protocol messages
+/// before those answers; the bound keeps a party that sends more from growing the client's memory.
+const MAX_DEFERRED_PER_PARTY_MESSAGES: usize = 1024;
+const MAX_DEFERRED_PER_PARTY_BYTES: usize = stoffel_vm::net::MAX_EXECUTION_PAYLOAD_LEN;
 
 pub(super) async fn run_direct_client(args: DirectClientArgs) {
     rustls::crypto::ring::default_provider()
@@ -372,9 +377,9 @@ async fn await_direct_client_slot(
     messages: &mut mpsc::Receiver<DirectClientInboundMessage>,
     n: usize,
     t: usize,
-) -> Result<(u8, u32, Vec<DirectClientInboundMessage>), String> {
+) -> Result<(u8, u32, DeferredMessages), String> {
     let mut answers: BTreeMap<usize, (u8, u32)> = BTreeMap::new();
-    let mut pending = Vec::new();
+    let mut pending = DeferredMessages::default();
     let mut retry = tokio::time::interval(DIRECT_HELLO_RETRY);
     let deadline = tokio::time::Instant::now() + DIRECT_DIAL_PATIENCE;
     loop {
@@ -394,12 +399,12 @@ async fn await_direct_client_slot(
             }
             message = messages.recv() => {
                 let message = message.ok_or("the parties' connections closed")?;
-                match decode_direct_client_slot(&message.message.payload) {
+                match decode_direct_client_slot(&message.payload) {
                     Some(answer) if message.sender_id < n => {
                         answers.insert(message.sender_id, answer);
                     }
                     Some(_) => {}
-                    None => pending.push(message),
+                    None => pending.defer(message, n),
                 }
                 let mut counts = BTreeMap::new();
                 for answer in answers.values() {
@@ -453,15 +458,15 @@ fn record_client_instance(
 /// client a wrong instance or protocol index.
 async fn await_client_instance(
     messages: &mut mpsc::Receiver<DirectClientInboundMessage>,
-    buffered: Vec<DirectClientInboundMessage>,
+    buffered: DeferredMessages,
     n: usize,
     t: usize,
 ) -> Result<(u64, u8, Vec<DirectClientInboundMessage>), String> {
     let mut votes = BTreeMap::new();
-    let mut pending = Vec::with_capacity(buffered.len());
+    let mut pending = DeferredMessages::default();
     let mut agreed = None;
-    for message in buffered {
-        match decode_client_instance(&message.message.payload) {
+    for message in buffered.into_messages() {
+        match decode_client_instance(&message.payload) {
             Some(instance) => {
                 if let Some(instance) =
                     record_client_instance(&mut votes, message.sender_id, instance, n, t)
@@ -469,11 +474,11 @@ async fn await_client_instance(
                     agreed.get_or_insert(instance);
                 }
             }
-            None => pending.push(message),
+            None => pending.defer(message, n),
         }
     }
     if let Some((id, index)) = agreed {
-        return Ok((id, index, pending));
+        return Ok((id, index, pending.into_messages()));
     }
     let deadline = tokio::time::Instant::now() + honeybadger_protocol_timeout();
     loop {
@@ -488,14 +493,14 @@ async fn await_client_instance(
                 )
             })?
             .ok_or("the parties' connections closed")?;
-        if let Some(instance) = decode_client_instance(&message.message.payload) {
+        if let Some(instance) = decode_client_instance(&message.payload) {
             if let Some((id, index)) =
                 record_client_instance(&mut votes, message.sender_id, instance, n, t)
             {
-                return Ok((id, index, pending));
+                return Ok((id, index, pending.into_messages()));
             }
-        } else if decode_direct_client_slot(&message.message.payload).is_none() {
-            pending.push(message);
+        } else if decode_direct_client_slot(&message.payload).is_none() {
+            pending.defer(message, n);
         }
     }
 }
@@ -536,7 +541,7 @@ async fn send_hb_direct_inputs<F: SupportedMpcField>(
         .map_err(|_| "the parties did not store the inputs in time".to_owned())?
     {
         let sender = message.sender_id;
-        let payload = std::mem::take(&mut message.message.payload);
+        let payload = std::mem::take(&mut message.payload);
         if payload == DIRECT_CLIENT_INPUTS_STORED_V1 {
             if sender < n {
                 stored.insert(sender);
@@ -587,7 +592,7 @@ where
         .map_err(|_| "the parties did not store the inputs in time".to_owned())?
     {
         let sender = message.sender_id;
-        let payload = std::mem::take(&mut message.message.payload);
+        let payload = std::mem::take(&mut message.payload);
         if payload == DIRECT_CLIENT_INPUTS_STORED_V1 {
             if sender < n {
                 stored.insert(sender);
@@ -610,21 +615,72 @@ where
 /// A message from a party, with the party's protocol ID.
 pub(super) struct DirectClientInboundMessage {
     sender_id: usize,
-    message: ExecutionInboundMessage,
+    payload: Vec<u8>,
+    /// The transport message the payload came in, kept for its ingress lease: the execution's
+    /// transport budget counts the payload until this is dropped. `None` once the message is
+    /// deferred, where [`DeferredMessages`] bounds it instead.
+    lease: Option<ExecutionInboundMessage>,
+}
+
+/// Messages a client keeps for its input protocol while it waits for the parties' slot and
+/// instance answers.
+///
+/// Deferring a message gives back its transport lease. The execution's transport budget is
+/// shared by all parties, so leases kept here would let one party's messages fill it and the
+/// honest parties' answers, which need room in the same budget, would be dropped. Each party
+/// instead gets its own bound here, and a party that sends more loses only its own messages.
+#[derive(Default)]
+pub(super) struct DeferredMessages {
+    messages: Vec<DirectClientInboundMessage>,
+    per_party: HashMap<usize, (usize, usize)>,
+    warned: HashSet<usize>,
+}
+
+impl DeferredMessages {
+    fn defer(&mut self, mut message: DirectClientInboundMessage, n: usize) {
+        message.lease = None;
+        if message.sender_id >= n {
+            return;
+        }
+        let (count, bytes) = self.per_party.entry(message.sender_id).or_default();
+        if *count >= MAX_DEFERRED_PER_PARTY_MESSAGES
+            || message.payload.len() > MAX_DEFERRED_PER_PARTY_BYTES - *bytes
+        {
+            if self.warned.insert(message.sender_id) {
+                eprintln!(
+                    "[client] party {} sent more messages before its handshake answers than a \
+                     client keeps; dropping the rest",
+                    message.sender_id
+                );
+            }
+            return;
+        }
+        *count += 1;
+        *bytes += message.payload.len();
+        self.messages.push(message);
+    }
+
+    fn into_messages(self) -> Vec<DirectClientInboundMessage> {
+        self.messages
+    }
 }
 
 /// The client's own certificate sorts among the parties', so the transport numbers the parties
 /// around it; the protocol numbers them `0..n`.
 fn direct_client_inbound_message(
     local_position: usize,
-    message: ExecutionInboundMessage,
+    mut message: ExecutionInboundMessage,
 ) -> DirectClientInboundMessage {
     let sender_id = match message.source {
         ExecutionTransportSource::Party(id) if id > local_position => id - 1,
         ExecutionTransportSource::Party(id) => id,
         ExecutionTransportSource::Client(id) => id,
     };
-    DirectClientInboundMessage { sender_id, message }
+    DirectClientInboundMessage {
+        sender_id,
+        payload: std::mem::take(&mut message.payload),
+        lease: Some(message),
+    }
 }
 
 fn client_transport_recipient(recipient: PartyId, local_position: usize) -> Option<PartyId> {
@@ -713,6 +769,7 @@ impl Network for ScopedClientNetworkAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stoffel_vm::net::{encode_execution_frame, ExecutionIngressLimits};
 
     fn inst(id: u64, index: u8) -> Vec<u8> {
         let mut payload = b"INST".to_vec();
@@ -774,5 +831,74 @@ mod tests {
         long.push(0);
         assert_eq!(decode_client_instance(&long), None);
         assert_eq!(decode_client_instance(&inst(1, 2)), Some((1, 2)));
+    }
+
+    /// Veria #342: one party floods the client during the handshake. Its deferred messages must
+    /// not hold the execution's transport budget, so the honest parties' answers still get in,
+    /// and the client keeps only a bounded number of the flood's messages.
+    #[test]
+    fn a_flooding_party_cannot_starve_the_handshake_answers() {
+        let execution_id = ExecutionId::from_bytes([7; 32]);
+        let budget = 64 * 1024;
+        let mux = ExecutionTransportMux::new_with_limits(ExecutionIngressLimits {
+            inbox_capacity: 64,
+            execution_byte_capacity: budget,
+            global_byte_capacity: budget,
+        })
+        .unwrap();
+        let mut inbox = mux.register(execution_id).unwrap();
+        let (n, local_position) = (4, 4);
+        let mut deferred = DeferredMessages::default();
+        let junk = vec![0xab; 16 * 1024];
+        let flood = MAX_DEFERRED_PER_PARTY_BYTES / junk.len() + 16;
+        assert!(flood * junk.len() > 100 * budget);
+        for _ in 0..flood {
+            let frame =
+                encode_execution_frame(execution_id, ExecutionMessageKind::Mpc, &junk).unwrap();
+            mux.route_party_frame(0, &frame)
+                .expect("the flood's deferred messages gave their budget back");
+            let message = inbox.party.try_recv().unwrap();
+            deferred.defer(direct_client_inbound_message(local_position, message), n);
+        }
+
+        let honest =
+            encode_execution_frame(execution_id, ExecutionMessageKind::Mpc, b"share").unwrap();
+        mux.route_party_frame(1, &honest)
+            .expect("an honest party's message still fits in the budget");
+        let message = inbox.party.try_recv().unwrap();
+        deferred.defer(direct_client_inbound_message(local_position, message), n);
+
+        let messages = deferred.into_messages();
+        let flooded: usize = messages
+            .iter()
+            .filter(|message| message.sender_id == 0)
+            .map(|message| message.payload.len())
+            .sum();
+        assert!(flooded <= MAX_DEFERRED_PER_PARTY_BYTES);
+        assert!(flooded > MAX_DEFERRED_PER_PARTY_BYTES - junk.len());
+        assert!(messages.iter().all(|message| message.lease.is_none()));
+        let last = messages.last().unwrap();
+        assert_eq!(
+            (last.sender_id, last.payload.as_slice()),
+            (1, b"share".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_party_has_a_message_bound_as_well_as_a_byte_bound() {
+        let mut deferred = DeferredMessages::default();
+        let message = |sender_id| DirectClientInboundMessage {
+            sender_id,
+            payload: vec![1],
+            lease: None,
+        };
+        for _ in 0..MAX_DEFERRED_PER_PARTY_MESSAGES + 10 {
+            deferred.defer(message(2), 4);
+        }
+        deferred.defer(message(3), 4);
+        deferred.defer(message(9), 4);
+        let messages = deferred.into_messages();
+        assert_eq!(messages.len(), MAX_DEFERRED_PER_PARTY_MESSAGES + 1);
+        assert_eq!(messages.last().unwrap().sender_id, 3);
     }
 }
