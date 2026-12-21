@@ -4951,19 +4951,35 @@ impl PartyPreprocessing {
 /// one authenticated party can send copies of rejected (but retryable)
 /// open frames until every shared permit is held by a retry task, stalling
 /// every other execution and client on the node.
-#[derive(Default)]
+///
+/// The execution's cap is sized for its whole roster, so every sender can use
+/// its full per-sender allowance at once: senders that saturate their own
+/// allowance cannot use up another sender's, and an honest party's frame is
+/// never dropped because others filled the execution's retry slots. Memory
+/// stays bounded by the per-sender cap and by the mux's retry reservation each
+/// retained frame takes (`ExecutionInboundMessage::try_reserve_retry`).
 struct OpenRetryBudget {
     tasks: tokio::task::JoinSet<()>,
     task_senders: HashMap<tokio::task::Id, usize>,
     per_sender: HashMap<usize, usize>,
+    max_total: usize,
 }
 
 impl OpenRetryBudget {
     /// Per-sender cap: well above the registry's per-sender retention quota,
     /// so honest parties running ahead are not dropped.
     const MAX_PER_SENDER: usize = 64;
-    /// Per-execution cap, a small fraction of the shared mux budget.
-    const MAX_TOTAL: usize = 256;
+
+    /// A budget for an execution with `n` parties: every party's full
+    /// per-sender allowance at once.
+    fn for_parties(n: usize) -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            task_senders: HashMap::new(),
+            per_sender: HashMap::new(),
+            max_total: n.max(1).saturating_mul(Self::MAX_PER_SENDER),
+        }
+    }
 
     fn is_empty(&self) -> bool {
         self.tasks.is_empty()
@@ -4977,7 +4993,7 @@ impl OpenRetryBudget {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let pending = self.per_sender.get(&sender_id).copied().unwrap_or(0);
-        if pending >= Self::MAX_PER_SENDER || self.tasks.len() >= Self::MAX_TOTAL {
+        if pending >= Self::MAX_PER_SENDER || self.tasks.len() >= self.max_total {
             return false;
         }
         self.per_sender.insert(sender_id, pending + 1);
@@ -5246,7 +5262,7 @@ where
     let (processor_ready_tx, processor_ready_rx) = oneshot::channel();
     spawn_execution_task(execution_tasks, async move {
         let _ = processor_ready_tx.send(());
-        let mut pending_opens = OpenRetryBudget::default();
+        let mut pending_opens = OpenRetryBudget::for_parties(n);
         let mut inbound =
             stoffel_vm::net::mpc::honeybadger::HoneyBadgerInboundQueue::for_parties(n);
         let mut retry = tokio::time::interval(Duration::from_millis(2));
@@ -5791,7 +5807,7 @@ where
     let (processor_ready_tx, processor_ready_rx) = oneshot::channel();
     spawn_execution_task(execution_tasks, async move {
         let _ = processor_ready_tx.send(());
-        let mut pending_opens = OpenRetryBudget::default();
+        let mut pending_opens = OpenRetryBudget::for_parties(n);
         loop {
             tokio::select! {
                 _ = pending_opens.join_next(), if !pending_opens.is_empty() => {}
@@ -11142,7 +11158,8 @@ mod tests {
         let parked = |gate: std::sync::Arc<tokio::sync::Semaphore>| async move {
             let _ = gate.acquire().await;
         };
-        let mut budget = OpenRetryBudget::default();
+        let parties = 5;
+        let mut budget = OpenRetryBudget::for_parties(parties);
         // One flooding sender is capped before it can hold the shared budget.
         for _ in 0..OpenRetryBudget::MAX_PER_SENDER {
             assert!(budget.try_spawn(1, parked(gate.clone())));
@@ -11155,7 +11172,10 @@ mod tests {
         while budget.try_spawn(sender, parked(gate.clone())) {
             sender += 1;
         }
-        assert_eq!(budget.tasks.len(), OpenRetryBudget::MAX_TOTAL);
+        assert_eq!(
+            budget.tasks.len(),
+            parties * OpenRetryBudget::MAX_PER_SENDER
+        );
 
         // Finished retries release their sender's slot.
         gate.close();
@@ -11164,6 +11184,36 @@ mod tests {
         }
         assert!(budget.per_sender.is_empty());
         assert!(budget.try_spawn(1, async {}));
+    }
+
+    /// VERIA-348: four parties saturating their own retry allowance must not
+    /// leave a fifth party's retryable frame without a slot.
+    #[tokio::test]
+    async fn saturated_senders_do_not_use_up_another_senders_retry_slots() {
+        use super::OpenRetryBudget;
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let parked = |gate: std::sync::Arc<tokio::sync::Semaphore>| async move {
+            let _ = gate.acquire().await;
+        };
+        // 17 parties, threshold 4: four Byzantine senders.
+        let mut budget = OpenRetryBudget::for_parties(17);
+        for attacker in 1..=4 {
+            for _ in 0..OpenRetryBudget::MAX_PER_SENDER {
+                assert!(budget.try_spawn(attacker, parked(gate.clone())));
+            }
+            assert!(!budget.try_spawn(attacker, parked(gate.clone())));
+        }
+        // Every honest party still has its whole allowance.
+        for honest in std::iter::once(0).chain(5..17) {
+            for _ in 0..OpenRetryBudget::MAX_PER_SENDER {
+                assert!(
+                    budget.try_spawn(honest, parked(gate.clone())),
+                    "honest party {honest} lost a retry slot to the saturated senders"
+                );
+            }
+        }
+        assert_eq!(budget.tasks.len(), 17 * OpenRetryBudget::MAX_PER_SENDER);
+        gate.close();
     }
 
     #[test]
