@@ -1019,6 +1019,44 @@ fn batch_registry_has_an_aggregate_entry_ceiling() {
     assert!(error.contains("aggregate entry budget"));
 }
 
+/// VERIA-349: in a 129-party, threshold-32 execution, 32 Byzantine parties
+/// each fill their own entry quota with keys this party never opens. That must
+/// not block this party's own opens, nor honest shares for them.
+#[test]
+fn byzantine_entries_do_not_block_this_partys_own_batch_opens() {
+    let router = OpenMessageRouter::new();
+    let registry = router.register_instance(21043);
+    for attacker in 97..129 {
+        for sequence in 0..super::instance::MAX_PENDING_BATCH_ENTRIES_PER_SENDER {
+            registry
+                .insert_batch(
+                    sequence,
+                    &format!("junk-{attacker}"),
+                    attacker,
+                    vec![vec![0x01]],
+                )
+                .unwrap();
+        }
+    }
+    // The aggregate entry budget is full for remote contributions ...
+    let error = registry
+        .insert_batch(0, "not-opened-here-yet", 1, vec![vec![0x02]])
+        .expect_err("the aggregate entry budget still bounds remote contributions");
+    assert!(
+        OpenMessageRouter::is_retryable_capacity_error(&error),
+        "{error}"
+    );
+
+    // ... but this party's own open still starts ...
+    let seq = registry
+        .insert_batch_next("not-opened-here-yet", 0, vec![vec![0x03]])
+        .expect("Byzantine entries must not block this party's own batch open");
+    // ... and the refused honest share is admitted when it is retried.
+    registry
+        .insert_batch(seq, "not-opened-here-yet", 1, vec![vec![0x02]])
+        .expect("an honest share for an open this party started must be admitted");
+}
+
 #[test]
 fn completed_batch_entries_release_sender_quota_and_payloads() {
     let router = OpenMessageRouter::new();
