@@ -528,20 +528,26 @@ impl InstanceRegistry {
                 let ready_count = registry.readies.get(&relay_key).map_or(0, |senders| {
                     senders.iter().filter(|sender| **sender < n_parties).count()
                 });
-                // Deliver one broadcaster's sessions in order. Only earlier sessions known
-                // from the broadcaster's own VAL hold a later one back, so relayed junk
-                // cannot stall delivery.
-                let earlier_pending = registry.messages.keys().any(|(earlier, sender)| {
-                    *sender == party
-                        && *earlier < session_id
-                        && !registry
-                            .delivered
-                            .contains(&(receiver_party_id, party, *earlier))
-                });
-                if ready_count > 2 * threshold && !earlier_pending {
+                // Deliver one broadcaster's sessions strictly in sequence: session s
+                // only after this receiver has delivered sessions 0..s. Every honest
+                // receiver applies the same rule, whatever VALs it happened to see,
+                // so a broadcaster that sends an earlier VAL to only some parties
+                // holds every honest receiver back alike instead of stranding the
+                // ones it chose while the others deliver. RBC totality then gives
+                // all of them the same sequence.
+                let next_delivery_key = (receiver_party_id, party);
+                let next_session = registry
+                    .next_deliveries
+                    .get(&next_delivery_key)
+                    .copied()
+                    .unwrap_or(0);
+                if ready_count > 2 * threshold && session_id == next_session {
                     registry
                         .delivered
                         .insert((receiver_party_id, party, session_id));
+                    registry
+                        .next_deliveries
+                        .insert(next_delivery_key, next_session + 1);
                     tracing::info!(
                         instance_id = self.instance_id(),
                         session_id,

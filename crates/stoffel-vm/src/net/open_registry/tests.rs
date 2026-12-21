@@ -373,11 +373,11 @@ fn rbc_equivocation_converges_on_the_only_value_with_an_honest_quorum() {
         })
         .collect::<Vec<_>>();
     registries[0]
-        .insert_rbc_broadcast(7, 0, b"payload-a".to_vec())
+        .insert_rbc_broadcast(0, 0, b"payload-a".to_vec())
         .unwrap();
     for registry in &registries[1..] {
         registry
-            .insert_rbc_broadcast(7, 0, b"payload-b".to_vec())
+            .insert_rbc_broadcast(0, 0, b"payload-b".to_vec())
             .unwrap();
     }
 
@@ -414,10 +414,10 @@ fn rbc_equivocation_converges_on_the_only_value_with_an_honest_quorum() {
         let digest = *blake3::hash(payload).as_bytes();
         for registry in &registries {
             registry
-                .insert_rbc_relay(false, 7, 0, 0, digest, Some(payload.to_vec()))
+                .insert_rbc_relay(false, 0, 0, 0, digest, Some(payload.to_vec()))
                 .unwrap();
             registry
-                .insert_rbc_relay(true, 7, 0, 0, digest, None)
+                .insert_rbc_relay(true, 0, 0, 0, digest, None)
                 .unwrap();
         }
     }
@@ -475,7 +475,7 @@ fn rbc_receive_any_skips_an_incomplete_lower_sorted_candidate() {
         registry
             .insert_rbc_relay(
                 false,
-                1,
+                0,
                 2,
                 sender,
                 deliverable_digest,
@@ -483,7 +483,7 @@ fn rbc_receive_any_skips_an_incomplete_lower_sorted_candidate() {
             )
             .unwrap();
         registry
-            .insert_rbc_relay(true, 1, 2, sender, deliverable_digest, None)
+            .insert_rbc_relay(true, 0, 2, sender, deliverable_digest, None)
             .unwrap();
     }
 
@@ -1589,9 +1589,54 @@ fn rbc_junk_echo_for_an_earlier_session_does_not_hold_back_delivery() {
         .unwrap();
 
     registry
+        .insert_rbc_broadcast(0, 1, b"first".to_vec())
+        .unwrap();
+    registry
         .insert_rbc_broadcast(1, 1, b"second".to_vec())
         .unwrap();
+    give_rbc_quorum(&registry, 0, b"first");
     give_rbc_quorum(&registry, 1, b"second");
-    let delivery = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
-    assert_eq!(delivery, Some((1, b"second".to_vec())));
+    let first = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+    assert_eq!(first, Some((1, b"first".to_vec())));
+    let second = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+    assert_eq!(second, Some((1, b"second".to_vec())));
+}
+
+/// Veria #344: the broadcaster sends session 0's VAL to only one honest party,
+/// then lets session 1 reach quorum everywhere. Each honest party has its own
+/// registry, as in separate processes. Neither may deliver session 1 before
+/// session 0, whether or not it saw session 0's VAL; once session 0 completes,
+/// both deliver the same sequence.
+#[test]
+fn rbc_selective_earlier_val_holds_every_honest_receiver_back_alike() {
+    let router_saw_val = OpenMessageRouter::new();
+    let saw_val = router_saw_val.register_instance(21053);
+    let router_missed_val = OpenMessageRouter::new();
+    let missed_val = router_missed_val.register_instance(21053);
+
+    saw_val
+        .insert_rbc_broadcast(0, 1, b"first".to_vec())
+        .unwrap();
+    for registry in [&saw_val, &missed_val] {
+        registry
+            .insert_rbc_broadcast(1, 1, b"second".to_vec())
+            .unwrap();
+        give_rbc_quorum(registry, 1, b"second");
+    }
+
+    for (name, registry) in [("saw the VAL", &saw_val), ("missed the VAL", &missed_val)] {
+        let progress = registry.rbc_progress(2, Some(1), 5, 1).unwrap();
+        assert_eq!(
+            progress.delivery, None,
+            "the party that {name} must not deliver session 1 before session 0"
+        );
+    }
+
+    for registry in [&saw_val, &missed_val] {
+        give_rbc_quorum(registry, 0, b"first");
+        let first = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+        assert_eq!(first, Some((1, b"first".to_vec())));
+        let second = registry.rbc_progress(2, Some(1), 5, 1).unwrap().delivery;
+        assert_eq!(second, Some((1, b"second".to_vec())));
+    }
 }

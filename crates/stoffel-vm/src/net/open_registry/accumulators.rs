@@ -102,6 +102,10 @@ pub struct RbcState {
     pub candidate_owners: HashMap<(u64, usize, [u8; 32]), RbcCandidateOwner>,
     /// Tracks deliveries: (receiver_party, from_party, session_id)
     pub delivered: HashSet<(usize, usize, u64)>,
+    /// The next session each receiver delivers from each broadcaster, keyed by
+    /// (receiver_party, from_party). Sessions are delivered strictly in sequence,
+    /// so this is also how many of that broadcaster's sessions it has delivered.
+    pub next_deliveries: HashMap<(usize, usize), u64>,
     /// Local receiver identities that share this registry (normally exactly one in production).
     pub receivers: HashSet<usize>,
     /// Authenticated ECHO relays keyed by (session, broadcaster, digest).
