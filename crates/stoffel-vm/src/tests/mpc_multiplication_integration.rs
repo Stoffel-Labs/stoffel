@@ -574,6 +574,104 @@ impl<F: FftField + PrimeField + 'static> HoneyBadgerQuicServer<F> {
     /// Spawns receive handlers for all server connections currently in the
     /// DashMap.  Must be called AFTER `finalize_network()` so that
     /// `remote_party_id()` is set on the canonical connections.
+    /// Dispatches this party's incoming frames from `rx` the way `hb_server`
+    /// does in production. `instance_id` names the one-shot envelope the
+    /// frames arrive in, if any.
+    ///
+    /// Open-registry frames are routed on a task per sender. A frame that
+    /// arrives before this party's VM has drained earlier opens waits for
+    /// registry capacity (see `OpenMessageRouter::handle_wire_message`), and
+    /// that wait must hold up only its own sender: the VM frees the capacity
+    /// only after it has the other parties' shares for its current open.
+    /// Routing every sender through one loop let a single waiting frame block
+    /// those shares too, so the open stalled until the router's wait timed out
+    /// and dropped the frame.
+    ///
+    /// Every other frame is processed by one task, in the order each sender
+    /// sent it.
+    pub fn spawn_party_dispatch(
+        &self,
+        party: usize,
+        instance_id: Option<u64>,
+        mut rx: Receiver<(PartyId, Vec<u8>)>,
+    ) {
+        let mut node = self.node.clone();
+        let network = self
+            .routed_network
+            .clone()
+            .expect("routed_network should be set after finalize_network()");
+        let open_message_router = self.open_message_router.clone();
+
+        let (process_tx, mut process_rx) = mpsc::unbounded_channel::<(PartyId, Vec<u8>)>();
+        tokio::spawn(async move {
+            while let Some((sender_id, raw_msg)) = process_rx.recv().await {
+                if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
+                    tracing::error!("Node {party} failed to process message: {e:?}");
+                }
+            }
+            tracing::info!("Receiver task for node {party} ended");
+        });
+
+        tokio::spawn(async move {
+            let mut senders: HashMap<PartyId, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
+            while let Some((sender_id, raw_msg)) = rx.recv().await {
+                let raw_msg = match instance_id {
+                    Some(instance_id) => {
+                        let Some(raw_msg) = crate::tests::test_utils::decode_one_shot_party_message(
+                            instance_id,
+                            &raw_msg,
+                        ) else {
+                            continue;
+                        };
+                        raw_msg
+                    }
+                    None => raw_msg,
+                };
+                let sender = senders.entry(sender_id).or_insert_with(|| {
+                    let (tx, mut sender_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let open_message_router = open_message_router.clone();
+                    let process_tx = process_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(raw_msg) = sender_rx.recv().await {
+                            match open_message_router
+                                .handle_wire_message(sender_id, &raw_msg)
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Node {party} failed to handle open wire message: {e}"
+                                    );
+                                    continue;
+                                }
+                                Ok(false) => {}
+                            }
+                            match open_message_router
+                                .try_handle_hb_open_exp_wire_message(sender_id, &raw_msg)
+                            {
+                                Ok(true) => continue,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Node {party} failed to handle open_exp wire message: {e}"
+                                    );
+                                    continue;
+                                }
+                                Ok(false) => {}
+                            }
+                            if process_tx.send((sender_id, raw_msg)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    tx
+                });
+                if sender.send(raw_msg).is_err() {
+                    senders.remove(&sender_id);
+                }
+            }
+        });
+    }
+
     pub fn spawn_server_receive_loops(&self) {
         let network = self
             .network
@@ -1283,48 +1381,7 @@ mod tests {
 
         // Spawn receive-loop tasks with updated nodes and routed networks
         for (i, server) in servers.iter().enumerate() {
-            let mut node = server.node.clone();
-            let network: Arc<RoutedNetwork> = server
-                .routed_network
-                .clone()
-                .expect("routed_network should be set after finalize_network()");
-            let open_message_router = server.open_message_router.clone();
-            let mut rx = recv.remove(0);
-            tokio::spawn(async move {
-                while let Some((sender_id, raw_msg)) = rx.recv().await {
-                    let Some(raw_msg) = crate::tests::test_utils::decode_one_shot_party_message(
-                        instance_id,
-                        &raw_msg,
-                    ) else {
-                        continue;
-                    };
-                    match open_message_router
-                        .handle_wire_message(sender_id, &raw_msg)
-                        .await
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    match open_message_router
-                        .try_handle_hb_open_exp_wire_message(sender_id, &raw_msg)
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                        tracing::error!("Node {i} failed to process message: {e:?}");
-                    }
-                }
-                tracing::info!("Receiver task for node {i} ended");
-            });
+            server.spawn_party_dispatch(i, Some(instance_id), recv.remove(0));
         }
 
         // Step 5: Verify client connectivity
@@ -1665,48 +1722,7 @@ mod tests {
 
         // Spawn receive-loop tasks with updated nodes and routed networks
         for (i, server) in servers.iter().enumerate() {
-            let mut node = server.node.clone();
-            let network: Arc<RoutedNetwork> = server
-                .routed_network
-                .clone()
-                .expect("routed_network should be set after finalize_network()");
-            let open_message_router = server.open_message_router.clone();
-            let mut rx = recv.remove(0);
-            tokio::spawn(async move {
-                while let Some((sender_id, raw_msg)) = rx.recv().await {
-                    let Some(raw_msg) = crate::tests::test_utils::decode_one_shot_party_message(
-                        instance_id,
-                        &raw_msg,
-                    ) else {
-                        continue;
-                    };
-                    match open_message_router
-                        .handle_wire_message(sender_id, &raw_msg)
-                        .await
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    match open_message_router
-                        .try_handle_hb_open_exp_wire_message(sender_id, &raw_msg)
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                        tracing::error!("Node {i} failed to process message: {e:?}");
-                    }
-                }
-                tracing::info!("Receiver task for node {i} ended");
-            });
+            server.spawn_party_dispatch(i, Some(instance_id), recv.remove(0));
         }
 
         // Step 5: Verify client connectivity
@@ -1922,48 +1938,7 @@ mod tests {
 
         // Spawn receive-loop tasks with updated nodes and routed networks
         for (i, server) in servers.iter().enumerate() {
-            let mut node = server.node.clone();
-            let network: Arc<RoutedNetwork> = server
-                .routed_network
-                .clone()
-                .expect("routed_network should be set after finalize_network()");
-            let open_message_router = server.open_message_router.clone();
-            let mut rx = recv.remove(0);
-            tokio::spawn(async move {
-                while let Some((sender_id, raw_msg)) = rx.recv().await {
-                    let Some(raw_msg) = crate::tests::test_utils::decode_one_shot_party_message(
-                        instance_id,
-                        &raw_msg,
-                    ) else {
-                        continue;
-                    };
-                    match open_message_router
-                        .handle_wire_message(sender_id, &raw_msg)
-                        .await
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    match open_message_router
-                        .try_handle_hb_open_exp_wire_message(sender_id, &raw_msg)
-                    {
-                        Ok(true) => continue,
-                        Err(e) => {
-                            tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                            continue;
-                        }
-                        Ok(false) => {}
-                    }
-                    if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                        tracing::error!("Node {i} failed to process message: {e:?}");
-                    }
-                }
-                tracing::info!("Receiver task for node {i} ended");
-            });
+            server.spawn_party_dispatch(i, Some(instance_id), recv.remove(0));
         }
 
         // Step 4: Verify network connectivity with a simple ping-pong test

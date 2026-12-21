@@ -10,7 +10,7 @@ use ark_serialize::CanonicalSerialize;
 use std::sync::Arc;
 use std::time::Duration;
 use stoffel_vm_types::core_types::ShareType;
-use stoffelmpc_mpc::common::{MPCProtocol, SecretSharingScheme};
+use stoffelmpc_mpc::common::SecretSharingScheme;
 use stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::RobustShare;
 
 use crate::net::hb_engine::HoneyBadgerMpcEngine;
@@ -83,44 +83,7 @@ async fn test_open_share_in_exp_known_value() {
     }
 
     for (i, server) in servers.iter().enumerate() {
-        let mut node = server.node.clone();
-        let network = server
-            .routed_network
-            .clone()
-            .expect("routed_network should be set after finalize_network()");
-        let open_message_router = server.open_message_router.clone();
-        let mut rx = recv.remove(0);
-        tokio::spawn(async move {
-            while let Some((sender_id, raw_msg)) = rx.recv().await {
-                let Some(raw_msg) =
-                    crate::tests::test_utils::decode_one_shot_party_message(instance_id, &raw_msg)
-                else {
-                    continue;
-                };
-                match open_message_router
-                    .handle_wire_message(sender_id, &raw_msg)
-                    .await
-                {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                match open_message_router.try_handle_hb_open_exp_wire_message(sender_id, &raw_msg) {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                    tracing::error!("Node {i} failed to process message: {e:?}");
-                }
-            }
-        });
+        server.spawn_party_dispatch(i, Some(instance_id), recv.remove(0));
     }
 
     // Create engines from existing nodes
@@ -284,44 +247,7 @@ async fn test_simulated_dkg_flow() {
     }
 
     for (i, server) in servers.iter().enumerate() {
-        let mut node = server.node.clone();
-        let network = server
-            .routed_network
-            .clone()
-            .expect("routed_network should be set after finalize_network()");
-        let open_message_router = server.open_message_router.clone();
-        let mut rx = recv.remove(0);
-        tokio::spawn(async move {
-            while let Some((sender_id, raw_msg)) = rx.recv().await {
-                let Some(raw_msg) =
-                    crate::tests::test_utils::decode_one_shot_party_message(instance_id, &raw_msg)
-                else {
-                    continue;
-                };
-                match open_message_router
-                    .handle_wire_message(sender_id, &raw_msg)
-                    .await
-                {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                match open_message_router.try_handle_hb_open_exp_wire_message(sender_id, &raw_msg) {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        tracing::warn!("Node {i} failed to handle open_exp wire message: {e}");
-                        continue;
-                    }
-                    Ok(false) => {}
-                }
-                if let Err(e) = node.process(sender_id, raw_msg, network.clone()).await {
-                    tracing::error!("Node {i} failed to process message: {e:?}");
-                }
-            }
-        });
+        server.spawn_party_dispatch(i, Some(instance_id), recv.remove(0));
     }
 
     // Create engines from existing nodes
