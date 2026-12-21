@@ -4,6 +4,8 @@ All notable changes to the Stoffel crates are tracked here.
 
 ## [0.2.0] - Unreleased
 
+Everything since 0.1.x, including what `0.2.0-alpha.1` (2026-11-17) already shipped.
+
 #### Added
 
 - Added `stoffel start-mesh`, `stoffel stop-mesh` and `stoffel run --mesh`: start a named standing mesh of local MPC parties once and run any number of executions on it, including in parallel.
@@ -62,6 +64,19 @@ All notable changes to the Stoffel crates are tracked here.
 - Fixed public secret-multiplication batching edge cases by localizing provably public operands to local `mul_scalar` operations where appropriate.
 - Fixed AVSS runner preprocessing so it no longer depends on receiving a client input.
 - Fixed MPC runtime cloning so independent clones preserve client-store counts.
+
+## [stoffel-wasm-client 0.1.0-alpha.1] - 2026-11-17
+
+First published release of `stoffel-wasm-client`, the browser-side private
+client I/O crate. Clear client values stay in the browser; mask shares and
+encrypted output shares move through the coordinator's browser RPC. One
+long-lived `StoffelWasmClient` holds identity, topology, and execution
+lifecycle state; per-execution handles sign requests with fresh random
+nonces, mask typed inputs (booleans, signed/unsigned integers, fixed-point,
+full-width field scalars), and decrypt typed outputs.
+
+`stoffel-wasm-client` releases on its own schedule, independent of the other
+workspace crates.
 
 ## [0.1.3] - 2026-10-08
 

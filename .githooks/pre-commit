@@ -19,7 +19,7 @@ git grep -n -E "(git|branch|rev|tag)[[:space:]]*=[[:space:]]*\"" -- \
   # Restrict the package match to content after git grep's file:line prefix.
   # Otherwise every match below crates/stoffel-* looks like a package reference.
   grep -E ":[[:digit:]]+:.*(${published_package_pattern}|StoffelVM|Stoffel-Labs/stoffel)" | \
-  grep -v -E '^(Cargo\.toml|docker/coordinator-wrapper/Cargo\.toml):[[:digit:]]+:stoffel-mpc-coordinator-(off-chain|shared) = \{ version = "=0\.2\.2", git = "https://github\.com/Stoffel-Labs/stoffel-mpc-coordinator\.git", rev = "[0-9a-f]{40}" \}$' \
+  grep -v -E '^(Cargo\.toml|docker/coordinator-wrapper/Cargo\.toml):[[:digit:]]+:stoffel-mpc-coordinator-(off-chain|shared) = \{ version = "=[0-9]+\.[0-9]+\.[0-9]+", git = "https://github\.com/Stoffel-Labs/stoffel-mpc-coordinator\.git", rev = "[0-9a-f]{40}" \}$' \
     >>"$stale_package_refs" || true
 
 git grep -n -E "(package[[:space:]]*=[[:space:]]*\"(${published_package_pattern})\"[^}]*path[[:space:]]*=|(${published_package_pattern})[[:space:]]*=[[:space:]]*\\{[^}]*path[[:space:]]*=)" -- \
