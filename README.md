@@ -1063,8 +1063,9 @@ in progress and are **not yet supported**:
 - **Solidity / EVM integration** — `solidity-foundry` and `solidity-hardhat`
   project templates, and tooling for using Stoffel MPC outputs from on-chain
   smart contracts. Referenced in some docs, but not yet shipped.
-- **Additional SDKs** — Python and TypeScript/WASM SDKs to complement the Rust
-  SDK. The C FFI surface exists today; higher-level language bindings are still
+- **Additional SDKs** — Python and TypeScript SDKs to complement the Rust SDK.
+  The C FFI surface exists today, and `stoffel-wasm-client` gives browsers
+  private client inputs and outputs; higher-level language bindings are still
   in progress.
 - **Hosted / managed deployment** — turnkey deployment of MPC party networks
   beyond the local runner and Docker Compose stacks.

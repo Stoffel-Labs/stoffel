@@ -42,6 +42,15 @@ Everything since 0.1.x, including what `0.2.0-alpha.1` (2026-11-17) already ship
 - Preprocessing material can no longer serve two executions through `--preproc-store`: the parties agree on their inventories, refill them, and remove an execution's whole bundle from the store before using any of it.
 - Local coordinator runs passed the curve as `--curve`, which the party driver does not parse, so a party never saw the runner's curve: it took its program manifest's curve (or the default, for a binary without one) and never checked the two against each other. Runs now pass `--mpc-curve`, which the party checks against the manifest.
 - The die-with-parent watchdog no longer needs `unsafe`: a party exits once the stdin its runner holds reaches EOF, so a SIGKILLed runner cannot orphan its parties, and a failed stderr write can no longer stop the exit.
+- With sparse client slots such as `[0, 2, 3]`, every per-client `ClientStore` read, including `sum_shares*` columns and `client_id_at`, now resolves a client number through the run's slot table, so the same number always names the same client.
+- Fixed several ways an authenticated party could stall another party's HoneyBadger computation by flooding shared limits:
+  - Reliable broadcast keeps separate candidate quotas for a party's own broadcasts and for payloads it relays, so an unfinished relayed payload no longer blocks the relay's later ones.
+  - A broadcaster's RBC sessions are delivered strictly in sequence at every party, so it can't make honest parties disagree about a session by choosing who sees its VAL.
+  - A party accepts a VAL only for the next 8 sessions it still has to deliver from that broadcaster, and a VAL that can't take over a relay's copy of its payload is refused, so future sessions can't keep a party from retaining the next one.
+  - Each party gets its own 1/n share of the inbound queue, so flooding parties have only their own messages refused.
+  - The open retry budget is sized for the whole roster, so senders at their own limit can't take another sender's retry slots.
+  - The batch-open registry's shared budgets apply only to shares from other parties, so they can't stop a party from starting its own opens.
+  - A party-direct client returns the transport lease of every message it sets aside while waiting for the parties' answers, and bounds what it keeps per party, so one party can't fill the budget the others' answers need.
 
 
 #### Added
