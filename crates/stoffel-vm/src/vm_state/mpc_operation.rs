@@ -4,7 +4,9 @@ use crate::foreign_functions::ForeignFunctionError;
 use crate::mpc_values::clear_share_input;
 use crate::net::client_store::ClientOutputShareCount;
 use crate::net::curve::clear_share_value_to_vm_value;
-use crate::net::mpc_engine::{AsyncMpcEngine, MpcEngine, MpcExponentGroup, MpcPartyId};
+use crate::net::mpc_engine::{
+    AsyncMpcEngine, MpcEngine, MpcExponentGroup, MpcPartyId, SecretBinaryOp,
+};
 use crate::net::share_runtime::ensure_matching_share_data_format;
 use crate::runtime_hooks::{HookCallTarget, HookEvent};
 #[cfg(test)]
@@ -109,6 +111,13 @@ pub(crate) enum PendingMpcBuiltinOperation {
         clear: ClearShareInput,
     },
     Mul {
+        share_type: ShareType,
+        left_data: ShareData,
+        right_data: ShareData,
+    },
+    /// Secret division or comparison.
+    SecretBinary {
+        op: SecretBinaryOp,
         share_type: ShareType,
         left_data: ShareData,
         right_data: ShareData,
@@ -434,6 +443,26 @@ impl PendingMpcBuiltinCall {
                     share_data,
                 }
             }
+            PendingMpcBuiltinOperation::SecretBinary {
+                op,
+                share_type,
+                left_data,
+                right_data,
+            } => {
+                let share_data = engine
+                    .secret_binary_op_async(
+                        op,
+                        share_type,
+                        left_data.as_bytes(),
+                        right_data.as_bytes(),
+                    )
+                    .await
+                    .map_mpc_backend_err(op.function_name())?;
+                CompletedMpcBuiltinResult::ShareValue {
+                    share_type: op.result_type(share_type),
+                    share_data,
+                }
+            }
             PendingMpcBuiltinOperation::BatchMul {
                 share_type,
                 left_data,
@@ -642,6 +671,7 @@ impl PendingMpcBuiltinCall {
             PendingMpcBuiltinOperation::InputShare { .. } => {}
             PendingMpcBuiltinOperation::LocalShare { .. } => {}
             PendingMpcBuiltinOperation::Mul { .. }
+            | PendingMpcBuiltinOperation::SecretBinary { .. }
             | PendingMpcBuiltinOperation::BatchMul { .. } => {
                 engine
                     .multiplication_ops()

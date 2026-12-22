@@ -61,6 +61,11 @@ fn use_workspace_crates(project: &std::path::Path) {
         manifest["dependencies"][name] =
             workspace_manifest["workspace"]["dependencies"][name].clone();
     }
+    // A patch applies only in the workspace that is built, here the project.
+    manifest
+        .as_table_mut()
+        .unwrap()
+        .insert("patch".to_owned(), workspace_manifest["patch"].clone());
     fs::write(&cargo_toml_path, toml::to_string(&manifest).unwrap()).unwrap();
     fs::copy(workspace.join("Cargo.lock"), project.join("Cargo.lock")).unwrap();
 }

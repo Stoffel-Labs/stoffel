@@ -1,4 +1,5 @@
 use super::{ForeignFunctionCallbackResult, ForeignFunctionContext};
+use crate::net::mpc_engine::SecretBinaryOp;
 use stoffel_vm_types::core_types::{ShareData, ShareType, Value};
 
 impl<'a> ForeignFunctionContext<'a> {
@@ -18,6 +19,17 @@ impl<'a> ForeignFunctionContext<'a> {
         Ok(self
             .services
             .extract_matching_share_pair(left, right, context)?)
+    }
+
+    pub(crate) fn extract_secret_binary_operands(
+        &mut self,
+        op: SecretBinaryOp,
+        left: &Value,
+        right: &Value,
+    ) -> ForeignFunctionCallbackResult<(ShareType, ShareData, ShareData)> {
+        Ok(self
+            .services
+            .extract_secret_binary_operands(op, left, right)?)
     }
 
     pub(crate) fn extract_homogeneous_share_array(

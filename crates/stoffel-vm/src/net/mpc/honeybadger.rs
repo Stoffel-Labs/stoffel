@@ -28,6 +28,9 @@ mod inbound;
 mod operations;
 mod preprocessing;
 mod reservation;
+mod secret_ops;
+#[cfg(all(test, feature = "hb_itest", feature = "avss_itest"))]
+pub(crate) use secret_ops::run_secret_binary_op;
 #[cfg(test)]
 mod tests;
 pub use config::{HoneyBadgerEngineConfig, HoneyBadgerPreprocessingConfig};
@@ -51,9 +54,10 @@ pub fn configure_session_history<F: SupportedMpcField>(node: &mut HoneyBadgerMPC
     use stoffelmpc_mpc::common::session_store::{SessionStore, DEFAULT_RETIRED_CAP};
     let sessions = node
         .params
-        .n_triples
-        .saturating_add(node.params.n_randbit)
-        .saturating_add(node.params.n_prandint)
+        .extra_demand
+        .triples
+        .saturating_add(node.params.extra_demand.randbit)
+        .saturating_add(node.params.extra_demand.prandint)
         .max(DEFAULT_RETIRED_CAP);
     for multiplication in [&mut node.operations.mul, &mut node.type_ops.fpmul.mult_node] {
         multiplication.mult_storage = Arc::new(Mutex::new(SessionStore::new(sessions)));
@@ -297,14 +301,18 @@ where
         &self,
         new_instance_id: u64,
     ) -> Result<HoneyBadgerMPCNode<F, RBCImpl>, String> {
-        let (n_triples, n_random_shares, n_randbit, n_prandint, n_zero_shares) = {
+        let (n_triples, n_random_shares, n_randbit, n_prandint, n_zero_shares, ltz, eqz, fpdiv) = {
             let node = self.node.lock().await;
+            let demand = &node.params.extra_demand;
             (
-                node.params.n_triples,
-                node.params.n_random_shares,
-                node.params.n_randbit,
-                node.params.n_prandint,
-                node.params.n_zero_shares,
+                demand.triples,
+                demand.random_shares,
+                demand.randbit,
+                demand.prandint,
+                demand.zero_shares,
+                node.params.ltz_ops.clone(),
+                node.params.eqz_ops.clone(),
+                node.params.fpdiv_ops.clone(),
             )
         };
         let mut mpc_opts = honeybadger_node_opts_with_truncation(
@@ -316,7 +324,12 @@ where
             n_prandint,
             new_instance_id,
         )?;
-        mpc_opts.set_n_zero_shares(n_zero_shares);
+        mpc_opts.extra_demand.zero_shares = n_zero_shares;
+        // The program's declared comparisons and divisions (see
+        // `declare_secret_op_demand`) carry over like the pool sizes above.
+        mpc_opts.ltz_ops = ltz;
+        mpc_opts.eqz_ops = eqz;
+        mpc_opts.fpdiv_ops = fpdiv;
         let mut node = <HoneyBadgerMPCNode<F, RBCImpl> as MPCProtocol<
             F,
             RobustShare<F>,

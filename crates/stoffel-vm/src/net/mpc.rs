@@ -14,7 +14,7 @@ pub mod session_config;
 
 pub use helpers::NetEnvelope;
 pub use helpers::{
-    avss_protocol_instance_id, default_node_opts, honeybadger_node_opts,
+    avss_protocol_instance_id, declare_secret_op_demand, default_node_opts, honeybadger_node_opts,
     honeybadger_node_opts_with_truncation, honeybadger_protocol_instance_id,
     honeybadger_protocol_timeout,
 };

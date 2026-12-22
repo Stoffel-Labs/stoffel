@@ -54,7 +54,7 @@ stoffel-mpc-coordinator-shared.workspace = true
 stoffel-mpc-coordinator-off-chain.workspace = true
 stoffel-vm = { version = "=0.2.0", path = "../stoffel-vm" }
 stoffel-vm-types = { version = "=0.2.0", path = "../stoffel-vm-types" }
-stoffelmpc-mpc = { package = "stoffelcrypto", version = "=0.1.2", features = ["statistics"] }
+stoffelmpc-mpc = { package = "stoffelcrypto", git = "https://github.com/Stoffel-Labs/mpc-protocols.git", branch = "dev", features = ["statistics"] }
 
 [features]
 # Protocol-round statistics in `stoffel run-node` (stoffel::node), printed when

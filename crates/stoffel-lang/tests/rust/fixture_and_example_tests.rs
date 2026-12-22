@@ -5,6 +5,7 @@ use stoffel_vm_types::compiled_binary::{
     utils::{load_from_file, try_to_vm_functions},
     MpcBackend,
 };
+use stoffel_vm_types::core_types::ShareType;
 use stoffel_vm_types::instructions::Instruction;
 use stoffellang::{compile_file, convert_to_binary, save_to_file, CompilerOptions};
 
@@ -156,6 +157,46 @@ fn canonical_examples_compile_to_vm_bytecode_impl() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn secret_fixed_division_example_preserves_client_precision_and_calls_the_protocol() {
+    let path = manifest_dir().join("examples/mpc_secret_fixed_division/main.stfl");
+    let source = fs::read_to_string(&path).expect("read fixed-point example");
+    let fixed = ShareType::default_secret_fixed_point();
+    for level in 0..=3 {
+        let options = CompilerOptions {
+            optimize: level > 0,
+            optimization_level: level,
+            ..compiler_options_for(&path)
+        };
+        let program = compile_file(&path, &source, &options).expect("example compiles");
+        let [client] = program.client_io_manifest.clients.as_slice() else {
+            panic!("O{level}: expected one input client");
+        };
+        assert_eq!(client.client_slot, 0, "O{level}");
+        assert_eq!(client.inputs, [fixed, fixed], "O{level}");
+        assert!(client.outputs.is_empty(), "O{level}");
+
+        assert_eq!(
+            program.main_chunk.return_type,
+            stoffel_vm_types::compiled_binary::FunctionType::Fixed { bits: 64 },
+            "O{level}"
+        );
+        let instructions = &program.main_chunk.instructions;
+        assert!(
+            instructions.iter().any(
+                |instruction| matches!(instruction, Instruction::CALL(name) if name == "Share.div")
+            ),
+            "O{level}: expected secret division call"
+        );
+        assert!(
+            !instructions
+                .iter()
+                .any(|instruction| matches!(instruction, Instruction::DIV(..))),
+            "O{level}: division must use the two-share protocol"
+        );
+    }
 }
 
 #[test]
